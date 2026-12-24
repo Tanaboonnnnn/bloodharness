@@ -1,6 +1,6 @@
 // OpenAI-compatible Chat Completions wire adapter: POST <base>/chat/completions with
 // stream:true, SSE chunks with delta.content / delta.tool_calls / finish_reason / usage and a
-// final data: [DONE]. Wave 2 (S1) implements build_request and OpenAiStream.feed.
+// final data: [DONE].
 
 namespace bloodharness.wire_openai
 
@@ -42,12 +42,265 @@ pub struct OpenAiStream {
 pub fn OpenAiStream.new() -> OpenAiStream {
     OpenAiStream {
         model: "", text: "", thinking: "", tool_calls: Vec.new(), usage: bloodharness.types.Usage {},
-        stop: .Stop, response_id: "", done: false, error: .None,
+        stop: .Pending, response_id: "", done: false, error: .None,
     }
 }
 
+fn get_str(v: std.json.Value, key: str) -> str {
+    match v.get_view(key) {
+        .Some(x) => x.as_str() ?? "",
+        .None => "",
+    }
+}
+
+fn get_u64(v: std.json.Value, key: str) -> u64 {
+    match v.get_view(key) {
+        .Some(x) => x.as_u64() ?? 0,
+        .None => 0,
+    }
+}
+
+fn get_opt_u64(v: std.json.Value, key: str) -> Option<u64> {
+    match v.get_view(key) {
+        .Some(x) => x.as_u64(),
+        .None => .None,
+    }
+}
+
+fn get_obj(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v.get_view(key) {
+        .Some(x) => {
+            let owned = x.to_owned()
+            if owned.is_object() { .Some(owned) } else { .None }
+        },
+        .None => .None,
+    }
+}
+
+fn get_arr(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v.get_view(key) {
+        .Some(x) => {
+            let owned = x.to_owned()
+            if owned.is_array() { .Some(owned) } else { .None }
+        },
+        .None => .None,
+    }
+}
+
+fn first_reasoning(delta: std.json.Value) -> str {
+    let r = get_str(delta, "reasoning_content")
+    if !r.is_empty() {
+        return r
+    }
+    let r2 = get_str(delta, "reasoning")
+    if !r2.is_empty() {
+        return r2
+    }
+    get_str(delta, "reasoning_text")
+}
+
+fn parse_usage(u: std.json.Value) -> bloodharness.types.Usage {
+    let prompt = get_u64(u, "prompt_tokens")
+    let completion = get_u64(u, "completion_tokens")
+    let cached = get_opt_u64(u, "prompt_cache_hit_tokens") ?? 0
+    if get_obj(u, "prompt_tokens_details") is .Some(d) {
+        if get_opt_u64(d, "cached_tokens") is .Some(c) {
+            cached = c
+        }
+    }
+    let input = if prompt >= cached { prompt - cached } else { 0 }
+    bloodharness.types.Usage {
+        input: input,
+        output: completion,
+        cache_read: cached,
+        cache_write: 0,
+        total: prompt + completion,
+    }
+}
+
+fn map_finish_reason(fr: str) -> bloodharness.types.StopReason {
+    if fr == "stop" || fr == "end" {
+        return .Stop
+    }
+    if fr == "length" {
+        return .Length
+    }
+    if fr == "tool_calls" || fr == "function_call" {
+        return .ToolUse
+    }
+    .Error
+}
+
+fn find_tool_call(calls: Vec<bloodharness.types.PartialToolCall>, index: u64) -> Option<u64> {
+    let i: u64 = 0
+    while i < calls.len() {
+        if calls[i].index == index {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+fn insert_tool_call(mut calls: Vec<bloodharness.types.PartialToolCall>, tc: bloodharness.types.PartialToolCall) {
+    let pos = calls.len()
+    let i: u64 = 0
+    while i < calls.len() {
+        if calls[i].index > tc.index {
+            pos = i
+            break
+        }
+        i += 1
+    }
+    try { calls.insert(pos, tc.clone())? } catch {
+        std.NotFound { .. } => calls.push(tc.clone()),
+    }
+}
+
+fn apply_tool_call_delta(mut s: OpenAiStream, tc: std.json.Value, mut out: Vec<bloodharness.types.StreamEvent>) {
+    let index = get_opt_u64(tc, "index") ?? 0
+    let id = get_str(tc, "id")
+    let name = if get_obj(tc, "function") is .Some(f) { get_str(f, "name") } else { "" }
+    let args = if get_obj(tc, "function") is .Some(f) { get_str(f, "arguments") } else { "" }
+    if find_tool_call(s.tool_calls, index) is .Some(pos) {
+        if !id.is_empty() && s.tool_calls[pos].id.is_empty() {
+            s.tool_calls[pos].id = id
+        }
+        if !name.is_empty() && s.tool_calls[pos].name.is_empty() {
+            s.tool_calls[pos].name = name
+        }
+        if !args.is_empty() {
+            s.tool_calls[pos].arguments.push(args)
+            out.push(bloodharness.types.StreamEvent.ToolCallDelta { index: index, arguments: args })
+        }
+    } else {
+        let fresh = bloodharness.types.PartialToolCall { index: index, id: id.clone(), name: name.clone(), arguments: "" }
+        insert_tool_call(mut s.tool_calls, fresh)
+        out.push(bloodharness.types.StreamEvent.ToolCallStart { index: index, id: id, name: name })
+        if !args.is_empty() {
+            if find_tool_call(s.tool_calls, index) is .Some(pos) {
+                s.tool_calls[pos].arguments.push(args)
+            }
+            out.push(bloodharness.types.StreamEvent.ToolCallDelta { index: index, arguments: args })
+        }
+    }
+}
+
+fn error_from_event(v: std.json.Value) -> bloodharness.types.ProviderError {
+    let err = get_obj(v, "error") ?? v
+    let msg = get_str(err, "message")
+    let text = if msg.is_empty() { "OpenAI stream error" } else { msg }
+    let kind = get_str(err, "type")
+    let lower = std.text.lower("${kind} ${text}")
+    if lower.contains("invalid_api_key") || lower.contains("authentication") || lower.contains("unauthorized") {
+        return bloodharness.types.ProviderError.Auth { message: text }
+    }
+    if lower.contains("rate_limit") || lower.contains("rate limit") || lower.contains("overloaded") || lower.contains("timeout") || lower.contains("server_error") {
+        return bloodharness.types.ProviderError.Network { message: text }
+    }
+    bloodharness.types.ProviderError.Protocol { message: text }
+}
+
 pub fn OpenAiStream.feed(mut s: OpenAiStream, event_name: str, data: str) -> Vec<bloodharness.types.StreamEvent> {
-    Vec.new()
+    let out = Vec.new<bloodharness.types.StreamEvent>()
+    let trimmed = data.trim()
+    if trimmed == "[DONE]" {
+        s.done = true
+        return out
+    }
+    if trimmed.is_empty() {
+        return out
+    }
+    let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(trimmed)?) } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(v) = parsed else {
+        let msg = "invalid OpenAI SSE JSON: ${trimmed}"
+        s.error = .Some(bloodharness.types.ProviderError.Protocol { message: msg.clone() })
+        out.push(bloodharness.types.StreamEvent.Error { message: msg, retryable: false, overflow: false })
+        return out
+    }
+    if get_obj(v, "error") is .Some(_) {
+        let e = error_from_event(v)
+        let msg = bloodharness.types.ProviderError.message(e)
+        let retryable = bloodharness.types.ProviderError.is_retryable(e)
+        s.error = .Some(e)
+        s.stop = .Error
+        s.done = true
+        out.push(bloodharness.types.StreamEvent.Error { message: msg, retryable: retryable, overflow: false })
+        return out
+    }
+    let id = get_str(v, "id")
+    if !id.is_empty() {
+        s.response_id = id
+    }
+    let model = get_str(v, "model")
+    if !model.is_empty() {
+        s.model = model
+    }
+    let usage_opt: Option<std.json.Value> = get_obj(v, "usage")
+    let choices = get_arr(v, "choices")
+    let choice_opt: Option<std.json.Value> = if choices is .Some(cs) {
+        if cs.len() > 0 {
+            match cs.at_view(0) {
+                .Some(c) => .Some(c.to_owned()),
+                .None => .None,
+            }
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+    if choice_opt is .Some(choice) {
+        if get_obj(choice, "delta") is .Some(delta) {
+            let content = get_str(delta, "content")
+            if !content.is_empty() {
+                s.text.push(content)
+                out.push(bloodharness.types.StreamEvent.TextDelta { text: content })
+            }
+            let reasoning = first_reasoning(delta)
+            if !reasoning.is_empty() {
+                s.thinking.push(reasoning)
+                out.push(bloodharness.types.StreamEvent.ThinkingDelta { text: reasoning })
+            }
+            if get_arr(delta, "tool_calls") is .Some(tcs) {
+                let i: u64 = 0
+                while i < tcs.len() {
+                    if tcs.at_view(i) is .Some(tc) {
+                        apply_tool_call_delta(mut s, tc.to_owned(), mut out)
+                    }
+                    i += 1
+                }
+            }
+        }
+        let fr = get_str(choice, "finish_reason")
+        if !fr.is_empty() {
+            let was_pending = s.stop == .Pending
+            s.stop = map_finish_reason(fr)
+            if s.stop == .Error && s.error is .None {
+                let msg = "OpenAI finish_reason: ${fr}"
+                s.error = .Some(bloodharness.types.ProviderError.Protocol { message: msg.clone() })
+                out.push(bloodharness.types.StreamEvent.Error { message: msg, retryable: false, overflow: false })
+            }
+            if was_pending {
+                for tc in s.tool_calls {
+                    out.push(bloodharness.types.StreamEvent.ToolCallEnd { index: tc.index })
+                }
+            }
+        }
+        if usage_opt is .None {
+            if get_obj(choice, "usage") is .Some(u) {
+                usage_opt = .Some(u)
+            }
+        }
+    }
+    if usage_opt is .Some(u) {
+        let usage = parse_usage(u)
+        s.usage = usage.clone()
+        out.push(bloodharness.types.StreamEvent.Usage { usage: usage })
+    }
+    out
 }
 
 pub fn OpenAiStream.finish(s: OpenAiStream) -> bloodharness.types.ChatResult {
@@ -64,9 +317,9 @@ pub fn OpenAiStream.finish(s: OpenAiStream) -> bloodharness.types.ChatResult {
     let stop = if s.error is .Some(_) {
         bloodharness.types.StopReason.Error
     } else if s.stop == .Pending {
-        bloodharness.types.StopReason.Stop
+        if s.tool_calls.len() > 0 { bloodharness.types.StopReason.ToolUse } else { bloodharness.types.StopReason.Stop }
     } else {
-        s.stop.clone()
+        s.stop
     }
     bloodharness.types.ChatResult {
         message: bloodharness.types.Message { role: .Assistant, content: blocks },
@@ -78,5 +331,96 @@ pub fn OpenAiStream.finish(s: OpenAiStream) -> bloodharness.types.ChatResult {
 }
 
 pub fn build_request(req: bloodharness.types.ChatRequest, auth: bloodharness.types.ProviderAuth) -> bloodharness.types.WireRequest {
-    bloodharness.types.WireRequest { url: endpoint(req.options.base_url), headers: Vec.new(), body: "{}" }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("model", req.model)
+    w.field_bool("stream", true)
+    w.key("stream_options")
+    w.begin_object()
+    w.field_bool("include_usage", true)
+    w.end_object()
+    w.key("messages")
+    w.begin_array()
+    w.begin_object()
+    w.field_str("role", "system")
+    w.field_str("content", req.system)
+    w.end_object()
+    for m in req.messages {
+        match m.role {
+            .User => {
+                w.begin_object()
+                w.field_str("role", "user")
+                w.field_str("content", m.text())
+                w.end_object()
+            },
+            .Assistant => {
+                w.begin_object()
+                w.field_str("role", "assistant")
+                w.field_str("content", m.text())
+                let calls = m.tool_calls()
+                if calls.len() > 0 {
+                    w.key("tool_calls")
+                    w.begin_array()
+                    for tc in calls {
+                        w.begin_object()
+                        w.field_str("id", tc.id)
+                        w.field_str("type", "function")
+                        w.key("function")
+                        w.begin_object()
+                        w.field_str("name", tc.name)
+                        w.field_str("arguments", tc.arguments)
+                        w.end_object()
+                        w.end_object()
+                    }
+                    w.end_array()
+                }
+                w.end_object()
+            },
+            .Tool => {
+                for r in m.tool_results() {
+                    w.begin_object()
+                    w.field_str("role", "tool")
+                    w.field_str("tool_call_id", r.call_id)
+                    w.field_str("content", r.content)
+                    w.end_object()
+                }
+            },
+            .System => {
+                w.begin_object()
+                w.field_str("role", "system")
+                w.field_str("content", m.text())
+                w.end_object()
+            },
+        }
+    }
+    w.end_array()
+    if req.tools.len() > 0 {
+        w.key("tools")
+        w.begin_array()
+        for t in req.tools {
+            w.begin_object()
+            w.field_str("type", "function")
+            w.key("function")
+            w.begin_object()
+            w.field_str("name", t.name)
+            w.field_str("description", t.description)
+            w.field("parameters", t.parameters)
+            w.end_object()
+            w.end_object()
+        }
+        w.end_array()
+        w.field_str("tool_choice", "auto")
+    }
+    let max_tokens = if req.options.max_tokens > 0 { req.options.max_tokens } else { 8192 }
+    w.field_u64("max_tokens", max_tokens)
+    if req.options.temperature is .Some(t) {
+        w.field_f64("temperature", t)
+    }
+    w.end_object()
+    let body = w.finish()
+    let headers = Vec.new<(str, str)>()
+    headers.push(("Content-Type", "application/json"))
+    headers.push(("Accept", "text/event-stream"))
+    headers.push(("Authorization", "Bearer ${auth.bearer()}"))
+    bloodharness.types.WireRequest { url: endpoint(req.options.base_url), headers: headers, body: body }
 }

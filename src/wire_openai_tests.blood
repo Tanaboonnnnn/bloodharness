@@ -1,6 +1,82 @@
-// Tests for bloodharness.wire_openai: endpoint resolution and empty-stream finish.
+// Tests for bloodharness.wire_openai: endpoint resolution, request JSON shape, SSE delta and
+// tool-call accumulation, usage mapping, finish reasons and error events.
 
 namespace bloodharness.wire_openai_tests
+
+fn jstr(v: std.json.Value, key: str) -> str {
+    match v.get_view(key) {
+        .Some(x) => x.as_str() ?? "",
+        .None => "",
+    }
+}
+
+fn ju64(v: std.json.Value, key: str) -> u64 {
+    match v.get_view(key) {
+        .Some(x) => x.as_u64() ?? 0,
+        .None => 0,
+    }
+}
+
+fn jbool(v: std.json.Value, key: str) -> bool {
+    match v.get_view(key) {
+        .Some(x) => x.as_bool() ?? false,
+        .None => false,
+    }
+}
+
+fn jobj(v: std.json.Value, key: str) -> std.json.Value {
+    match v.get_view(key) {
+        .Some(x) => x.to_owned(),
+        .None => std.json.Value.Null,
+    }
+}
+
+fn jidx(v: std.json.Value, i: u64) -> std.json.Value {
+    match v.at_view(i) {
+        .Some(x) => x.to_owned(),
+        .None => std.json.Value.Null,
+    }
+}
+
+fn has_key(v: std.json.Value, key: str) -> bool {
+    v.get_view(key) is .Some(_)
+}
+
+fn header(w: bloodharness.types.WireRequest, name: str) -> str {
+    for h in w.headers {
+        if h.0 == name {
+            return h.1.clone()
+        }
+    }
+    ""
+}
+
+fn sample_req() -> bloodharness.types.ChatRequest {
+    let msgs = Vec.new<bloodharness.types.Message>()
+    msgs.push(bloodharness.types.Message.user("hello"))
+    let blocks = Vec.new<bloodharness.types.Block>()
+    blocks.push(bloodharness.types.Block.text("hi"))
+    blocks.push(bloodharness.types.Block.thinking("secret"))
+    blocks.push(bloodharness.types.Block.tool_call("c1", "read", "{\"path\":\"a\"}"))
+    msgs.push(bloodharness.types.Message.assistant(blocks))
+    let results = Vec.new<bloodharness.types.Block>()
+    results.push(bloodharness.types.Block.tool_result("c1", "read", "ok", false))
+    msgs.push(bloodharness.types.Message.tool(results))
+    let tools = Vec.new<bloodharness.types.ToolSpec>()
+    let params = std.json.Value.parse(r#"{"type":"object","properties":{"path":{"type":"string"}}}"#) ?? std.json.Value.Null
+    tools.push(bloodharness.types.ToolSpec { name: "read", description: "Read a file", parameters: params })
+    let opts = bloodharness.types.ProviderOptions.for_base_url("http://127.0.0.1:8765/v1/", "sess")
+    opts.max_tokens = 1024
+    opts.temperature = .Some(0.2)
+    bloodharness.types.ChatRequest {
+        provider: .OpenAi,
+        model: "m1",
+        system: "sys",
+        messages: msgs,
+        tools: tools,
+        options: opts,
+    }
+}
 
 test "openai endpoint joins base and chat completions" {
     assert bloodharness.wire_openai.endpoint("") == "https://api.openai.com/v1/chat/completions"
@@ -15,4 +91,244 @@ test "openai empty stream finishes with stop" {
     assert r.stop == .Stop
     assert r.message.content.len() == 0
     assert bloodharness.types.ChatResult.ok(r)
+}
+
+test "openai request json carries messages tools and options" {
+    let req = sample_req()
+    let auth = bloodharness.types.ProviderAuth.api_key("sk-test")
+    let w = bloodharness.wire_openai.build_request(req, auth)
+    assert w.url == "http://127.0.0.1:8765/v1/chat/completions"
+    assert header(w, "Content-Type") == "application/json"
+    assert header(w, "Accept") == "text/event-stream"
+    assert header(w, "Authorization") == "Bearer sk-test"
+    let v = std.json.Value.parse(w.body)?
+    assert jstr(v, "model") == "m1"
+    assert jbool(v, "stream")
+    assert jbool(jobj(v, "stream_options"), "include_usage")
+    assert ju64(v, "max_tokens") == 1024
+    assert jstr(v, "tool_choice") == "auto"
+    assert has_key(v, "temperature")
+    let msgs = jobj(v, "messages")
+    assert msgs.len() == 4
+    assert jstr(jidx(msgs, 0), "role") == "system"
+    assert jstr(jidx(msgs, 0), "content") == "sys"
+    assert jstr(jidx(msgs, 1), "role") == "user"
+    assert jstr(jidx(msgs, 1), "content") == "hello"
+    let asst = jidx(msgs, 2)
+    assert jstr(asst, "role") == "assistant"
+    assert jstr(asst, "content") == "hi"
+    let calls = jobj(asst, "tool_calls")
+    assert calls.len() == 1
+    let call0 = jidx(calls, 0)
+    assert jstr(call0, "id") == "c1"
+    assert jstr(call0, "type") == "function"
+    assert jstr(jobj(call0, "function"), "name") == "read"
+    assert jstr(jobj(call0, "function"), "arguments") == "{\"path\":\"a\"}"
+    let tool = jidx(msgs, 3)
+    assert jstr(tool, "role") == "tool"
+    assert jstr(tool, "tool_call_id") == "c1"
+    assert jstr(tool, "content") == "ok"
+    let tools = jobj(v, "tools")
+    assert tools.len() == 1
+    let t0 = jidx(tools, 0)
+    assert jstr(t0, "type") == "function"
+    assert jstr(jobj(t0, "function"), "name") == "read"
+    assert jstr(jobj(t0, "function"), "description") == "Read a file"
+    assert jstr(jobj(jobj(t0, "function"), "parameters"), "type") == "object"
+}
+
+test "openai request omits tools and temperature when unset" {
+    let req = sample_req()
+    req.tools = Vec.new()
+    req.options.temperature = .None
+    let w = bloodharness.wire_openai.build_request(req, bloodharness.types.ProviderAuth.api_key("sk-test"))
+    let v = std.json.Value.parse(w.body)?
+    assert !has_key(v, "tools")
+    assert !has_key(v, "temperature")
+    assert !has_key(v, "tool_choice")
+    assert ju64(v, "max_tokens") == 1024
+}
+
+test "openai sse streams text reasoning usage and done" {
+    let s = bloodharness.wire_openai.OpenAiStream.new()
+    let e1 = bloodharness.wire_openai.OpenAiStream.feed(mut s, "message", r#"{"id":"c1","model":"m1","choices":[{"index":0,"delta":{"content":"Hel"},"finish_reason":null}]}"#)
+    assert e1.len() == 1
+    if e1[0] is .TextDelta { text } {
+        assert text == "Hel"
+    } else {
+        assert false
+    }
+    let e2 = bloodharness.wire_openai.OpenAiStream.feed(mut s, "message", r#"{"choices":[{"index":0,"delta":{"reasoning_content":"think"},"finish_reason":null}]}"#)
+    assert e2.len() == 1
+    if e2[0] is .ThinkingDelta { text } {
+        assert text == "think"
+    } else {
+        assert false
+    }
+    let e3 = bloodharness.wire_openai.OpenAiStream.feed(mut s, "message", r#"{"choices":[{"index":0,"delta":{"reasoning":"more"},"finish_reason":null}]}"#)
+    assert e3.len() == 1
+    if e3[0] is .ThinkingDelta { text } {
+        assert text == "more"
+    } else {
+        assert false
+    }
+    let e4 = bloodharness.wire_openai.OpenAiStream.feed(mut s, "message", r#"{"choices":[{"index":0,"delta":{"content":"lo"},"finish_reason":null}]}"#)
+    if e4[0] is .TextDelta { text } {
+        assert text == "lo"
+    } else {
+        assert false
+    }
+    let e5 = bloodharness.wire_openai.OpenAiStream.feed(mut s, "message", r#"{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":100,"completion_tokens":20,"prompt_tokens_details":{"cached_tokens":40},"completion_tokens_details":{"reasoning_tokens":5}}}"#)
+    assert e5.len() == 1
+    if e5[0] is .Usage { usage } {
+        assert usage.input == 60
+        assert usage.output == 20
+        assert usage.cache_read == 40
+        assert usage.cache_write == 0
+        assert usage.total == 120
+    } else {
+        assert false
+    }
+    let e6 = bloodharness.wire_openai.OpenAiStream.feed(mut s, "message", "[DONE]")
+    assert e6.len() == 0
+    assert s.done
+    assert s.response_id == "c1"
+    assert s.model == "m1"
+    let r = bloodharness.wire_openai.OpenAiStream.finish(s)
+    assert r.stop == .Stop
+    assert r.response_id == "c1"
+    assert r.message.thinking() == "thinkmore"
+    assert r.message.text() == "Hello"
+    assert r.usage.input == 60
+    assert r.usage.total == 120
+}
+
+test "openai sse accumulates tool call fragments by index" {
+    let s = bloodharness.wire_openai.OpenAiStream.new()
+    let e1 = bloodharness.wire_openai.OpenAiStream.feed(mut s, "message", r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"read","arguments":""}}]},"finish_reason":null}]}"#)
+    assert e1.len() == 1
+    if e1[0] is .ToolCallStart { index, id, name } {
+        assert index == 0
+        assert id == "call_1"
+        assert name == "read"
+    } else {
+        assert false
+    }
+    let e2 = bloodharness.wire_openai.OpenAiStream.feed(mut s, "message", r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"path\":"}}]},"finish_reason":null}]}"#)
+    assert e2.len() == 1
+    if e2[0] is .ToolCallDelta { index, arguments } {
+        assert index == 0
+        assert arguments == "{\"path\":"
+    } else {
+        assert false
+    }
+    let e3 = bloodharness.wire_openai.OpenAiStream.feed(mut s, "message", r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"a\"}"}}]},"finish_reason":null}]}"#)
+    if e3[0] is .ToolCallDelta { arguments, .. } {
+        assert arguments == "\"a\"}"
+    } else {
+        assert false
+    }
+    let e4 = bloodharness.wire_openai.OpenAiStream.feed(mut s, "message", r#"{"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#)
+    assert e4.len() == 1
+    if e4[0] is .ToolCallEnd { index } {
+        assert index == 0
+    } else {
+        assert false
+    }
+    let r = bloodharness.wire_openai.OpenAiStream.finish(s)
+    assert r.stop == .ToolUse
+    let calls = r.message.tool_calls()
+    assert calls.len() == 1
+    assert calls[0].id == "call_1"
+    assert calls[0].name == "read"
+    assert calls[0].arguments == "{\"path\":\"a\"}"
+}
+
+test "openai sse orders tool calls by index and infers tool use" {
+    let s = bloodharness.wire_openai.OpenAiStream.new()
+    let _ = bloodharness.wire_openai.OpenAiStream.feed(mut s, "message", r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"id":"c2","function":{"name":"bash","arguments":"{}"}}]},"finish_reason":null}]}"#)
+    let _ = bloodharness.wire_openai.OpenAiStream.feed(mut s, "message", r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"read","arguments":"{}"}}]},"finish_reason":null}]}"#)
+    let r = bloodharness.wire_openai.OpenAiStream.finish(s)
+    assert r.stop == .ToolUse
+    let calls = r.message.tool_calls()
+    assert calls.len() == 2
+    assert calls[0].id == "c1"
+    assert calls[1].id == "c2"
+}
+
+test "openai finish reason mapping and errors" {
+    let s = bloodharness.wire_openai.OpenAiStream.new()
+    let _ = bloodharness.wire_openai.OpenAiStream.feed(mut s, "message", r#"{"choices":[{"index":0,"delta":{"content":"x"},"finish_reason":"length"}]}"#)
+    let r = bloodharness.wire_openai.OpenAiStream.finish(s)
+    assert r.stop == .Length
+
+    let s2 = bloodharness.wire_openai.OpenAiStream.new()
+    let e = bloodharness.wire_openai.OpenAiStream.feed(mut s2, "message", r#"{"choices":[{"index":0,"delta":{},"finish_reason":"content_filter"}]}"#)
+    assert e.len() == 1
+    if e[0] is .Error { retryable, overflow, .. } {
+        assert !retryable
+        assert !overflow
+    } else {
+        assert false
+    }
+    let r2 = bloodharness.wire_openai.OpenAiStream.finish(s2)
+    assert r2.stop == .Error
+    assert r2.error is .Some(.Protocol { .. })
+
+    let s3 = bloodharness.wire_openai.OpenAiStream.new()
+    let e3 = bloodharness.wire_openai.OpenAiStream.feed(mut s3, "message", r#"{"choices":[{"index":0,"delta":{},"finish_reason":"weird"}]}"#)
+    assert e3.len() == 1
+    assert e3[0] is .Error { .. }
+    let r3 = bloodharness.wire_openai.OpenAiStream.finish(s3)
+    assert r3.stop == .Error
+}
+
+test "openai usage falls back to choice usage and cache hit tokens" {
+    let s = bloodharness.wire_openai.OpenAiStream.new()
+    let e = bloodharness.wire_openai.OpenAiStream.feed(mut s, "message", r#"{"choices":[{"index":0,"delta":{},"finish_reason":"stop","usage":{"prompt_tokens":50,"completion_tokens":10,"prompt_cache_hit_tokens":20}}]}"#)
+    let usage_ok = false
+    for ev in e {
+        if ev is .Usage { usage } {
+            assert usage.input == 30
+            assert usage.output == 10
+            assert usage.cache_read == 20
+            assert usage.total == 60
+            usage_ok = true
+        }
+    }
+    assert usage_ok
+}
+
+test "openai invalid json and error events map to provider errors" {
+    let s = bloodharness.wire_openai.OpenAiStream.new()
+    let e = bloodharness.wire_openai.OpenAiStream.feed(mut s, "message", "{not json")
+    assert e.len() == 1
+    if e[0] is .Error { retryable, overflow, .. } {
+        assert !retryable
+        assert !overflow
+    } else {
+        assert false
+    }
+    assert s.error is .Some(.Protocol { .. })
+
+    let s2 = bloodharness.wire_openai.OpenAiStream.new()
+    let e2 = bloodharness.wire_openai.OpenAiStream.feed(mut s2, "message", r#"{"error":{"message":"Rate limit reached","type":"rate_limit_exceeded"}}"#)
+    assert e2.len() == 1
+    if e2[0] is .Error { retryable, .. } {
+        assert retryable
+    } else {
+        assert false
+    }
+    assert s2.done
+    assert s2.error is .Some(.Network { .. })
+
+    let s3 = bloodharness.wire_openai.OpenAiStream.new()
+    let e3 = bloodharness.wire_openai.OpenAiStream.feed(mut s3, "message", r#"{"error":{"message":"Incorrect API key","type":"invalid_api_key"}}"#)
+    assert e3.len() == 1
+    if e3[0] is .Error { retryable, .. } {
+        assert !retryable
+    } else {
+        assert false
+    }
+    assert s3.error is .Some(.Auth { .. })
 }

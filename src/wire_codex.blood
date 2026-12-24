@@ -1,7 +1,6 @@
 // OpenAI Responses (Codex) wire adapter for the openai-codex provider: POST
 // <base>/responses with store:false, stream:true, input items (message / function_call /
 // function_call_output), function tools, and SSE response.* events.
-// Wave 2 (S1) implements build_request and CodexStream.feed.
 
 namespace bloodharness.wire_codex
 
@@ -39,17 +38,361 @@ pub struct CodexStream {
     pub response_id: str,
     pub done: bool,
     pub error: Option<bloodharness.types.ProviderError>,
+    pub ended: Vec<u64>,
 }
 
 pub fn CodexStream.new() -> CodexStream {
     CodexStream {
         model: "", text: "", thinking: "", tool_calls: Vec.new(), usage: bloodharness.types.Usage {},
-        stop: .Stop, response_id: "", done: false, error: .None,
+        stop: .Pending, response_id: "", done: false, error: .None, ended: Vec.new(),
     }
 }
 
+fn get_str(v: std.json.Value, key: str) -> str {
+    match v.get_view(key) {
+        .Some(x) => x.as_str() ?? "",
+        .None => "",
+    }
+}
+
+fn get_u64(v: std.json.Value, key: str) -> u64 {
+    match v.get_view(key) {
+        .Some(x) => x.as_u64() ?? 0,
+        .None => 0,
+    }
+}
+
+fn get_opt_u64(v: std.json.Value, key: str) -> Option<u64> {
+    match v.get_view(key) {
+        .Some(x) => x.as_u64(),
+        .None => .None,
+    }
+}
+
+fn get_obj(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v.get_view(key) {
+        .Some(x) => {
+            let owned = x.to_owned()
+            if owned.is_object() { .Some(owned) } else { .None }
+        },
+        .None => .None,
+    }
+}
+
+fn get_arr(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v.get_view(key) {
+        .Some(x) => {
+            let owned = x.to_owned()
+            if owned.is_array() { .Some(owned) } else { .None }
+        },
+        .None => .None,
+    }
+}
+
+fn find_tool_call(calls: Vec<bloodharness.types.PartialToolCall>, index: u64) -> Option<u64> {
+    let i: u64 = 0
+    while i < calls.len() {
+        if calls[i].index == index {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+fn find_codex_call(calls: Vec<bloodharness.types.PartialToolCall>, output_index: Option<u64>, item_id: str) -> Option<u64> {
+    if output_index is .Some(oi) {
+        let i: u64 = 0
+        while i < calls.len() {
+            if calls[i].index == oi {
+                return .Some(i)
+            }
+            i += 1
+        }
+    }
+    if !item_id.is_empty() {
+        let j: u64 = 0
+        while j < calls.len() {
+            if calls[j].id == item_id {
+                return .Some(j)
+            }
+            j += 1
+        }
+    }
+    .None
+}
+
+fn insert_tool_call(mut calls: Vec<bloodharness.types.PartialToolCall>, tc: bloodharness.types.PartialToolCall) {
+    let pos = calls.len()
+    let i: u64 = 0
+    while i < calls.len() {
+        if calls[i].index > tc.index {
+            pos = i
+            break
+        }
+        i += 1
+    }
+    try { calls.insert(pos, tc.clone())? } catch {
+        std.NotFound { .. } => calls.push(tc.clone()),
+    }
+}
+
+fn parse_usage(u: std.json.Value) -> bloodharness.types.Usage {
+    let input_tokens = get_u64(u, "input_tokens")
+    let output_tokens = get_u64(u, "output_tokens")
+    let cached = if get_obj(u, "input_tokens_details") is .Some(d) { get_u64(d, "cached_tokens") } else { 0 }
+    let input = if input_tokens >= cached { input_tokens - cached } else { 0 }
+    let total = get_opt_u64(u, "total_tokens") ?? (input_tokens + output_tokens)
+    bloodharness.types.Usage {
+        input: input,
+        output: output_tokens,
+        cache_read: cached,
+        cache_write: 0,
+        total: total,
+    }
+}
+
+fn is_retryable_message(msg: str) -> bool {
+    let lower = std.text.lower(msg)
+    lower.contains("overloaded") || lower.contains("rate limit") || lower.contains("rate_limit") || lower.contains("timeout") || lower.contains("timed out")
+}
+
 pub fn CodexStream.feed(mut s: CodexStream, event_name: str, data: str) -> Vec<bloodharness.types.StreamEvent> {
-    Vec.new()
+    let out = Vec.new<bloodharness.types.StreamEvent>()
+    let trimmed = data.trim()
+    if trimmed.is_empty() {
+        return out
+    }
+    let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(trimmed)?) } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(v) = parsed else {
+        let msg = "invalid Codex SSE JSON: ${trimmed}"
+        s.error = .Some(bloodharness.types.ProviderError.Protocol { message: msg.clone() })
+        out.push(bloodharness.types.StreamEvent.Error { message: msg, retryable: false, overflow: false })
+        return out
+    }
+    let ev = if event_name.is_empty() || event_name == "message" {
+        let t = get_str(v, "type")
+        if t.is_empty() { event_name.clone() } else { t }
+    } else {
+        event_name.clone()
+    }
+    if ev == "response.created" {
+        if get_obj(v, "response") is .Some(resp) {
+            let id = get_str(resp, "id")
+            if !id.is_empty() {
+                s.response_id = id
+            }
+            let model = get_str(resp, "model")
+            if !model.is_empty() {
+                s.model = model
+            }
+        }
+        return out
+    }
+    if ev == "response.output_item.added" {
+        let output_index = get_u64(v, "output_index")
+        if get_obj(v, "item") is .Some(item) {
+            if get_str(item, "type") == "function_call" {
+                let cid = get_str(item, "call_id")
+                let id_fallback = get_str(item, "id")
+                let call_id = if cid.is_empty() { id_fallback } else { cid }
+                let name = get_str(item, "name")
+                let args = get_str(item, "arguments")
+                if find_tool_call(s.tool_calls, output_index) is .Some(pos) {
+                    if !call_id.is_empty() && s.tool_calls[pos].id.is_empty() {
+                        s.tool_calls[pos].id = call_id.clone()
+                    }
+                    if !name.is_empty() && s.tool_calls[pos].name.is_empty() {
+                        s.tool_calls[pos].name = name.clone()
+                    }
+                    if !args.is_empty() {
+                        s.tool_calls[pos].arguments.push(args.clone())
+                        out.push(bloodharness.types.StreamEvent.ToolCallDelta { index: output_index, arguments: args })
+                    }
+                } else {
+                    let fresh = bloodharness.types.PartialToolCall { index: output_index, id: call_id.clone(), name: name.clone(), arguments: "" }
+                    insert_tool_call(mut s.tool_calls, fresh)
+                    out.push(bloodharness.types.StreamEvent.ToolCallStart { index: output_index, id: call_id, name: name })
+                    if !args.is_empty() {
+                        if find_tool_call(s.tool_calls, output_index) is .Some(pos) {
+                            s.tool_calls[pos].arguments.push(args.clone())
+                        }
+                        out.push(bloodharness.types.StreamEvent.ToolCallDelta { index: output_index, arguments: args })
+                    }
+                }
+            }
+        }
+        return out
+    }
+    if ev == "response.output_text.delta" {
+        let delta = get_str(v, "delta")
+        if !delta.is_empty() {
+            s.text.push(delta.clone())
+            out.push(bloodharness.types.StreamEvent.TextDelta { text: delta })
+        }
+        return out
+    }
+    if ev == "response.reasoning_summary_text.delta" || ev == "response.reasoning_text.delta" {
+        let delta = get_str(v, "delta")
+        if !delta.is_empty() {
+            s.thinking.push(delta.clone())
+            out.push(bloodharness.types.StreamEvent.ThinkingDelta { text: delta })
+        }
+        return out
+    }
+    if ev == "response.function_call_arguments.delta" {
+        let oi = get_opt_u64(v, "output_index")
+        let item_id = get_str(v, "item_id")
+        let delta = get_str(v, "delta")
+        if find_codex_call(s.tool_calls, oi, item_id) is .Some(pos) {
+            if !delta.is_empty() {
+                let idx = s.tool_calls[pos].index
+                s.tool_calls[pos].arguments.push(delta)
+                out.push(bloodharness.types.StreamEvent.ToolCallDelta { index: idx, arguments: delta })
+            }
+        }
+        return out
+    }
+    if ev == "response.function_call_arguments.done" {
+        let oi = get_opt_u64(v, "output_index")
+        let item_id = get_str(v, "item_id")
+        if find_codex_call(s.tool_calls, oi, item_id) is .Some(pos) {
+            let idx = s.tool_calls[pos].index
+            if !s.ended.contains(idx) {
+                s.ended.push(idx)
+                out.push(bloodharness.types.StreamEvent.ToolCallEnd { index: idx })
+            }
+        }
+        return out
+    }
+    if ev == "response.output_item.done" {
+        let output_index = get_u64(v, "output_index")
+        if get_obj(v, "item") is .Some(item) {
+            if get_str(item, "type") == "function_call" {
+                let cid = get_str(item, "call_id")
+                let id_fallback = get_str(item, "id")
+                let call_id = if cid.is_empty() { id_fallback } else { cid }
+                let name = get_str(item, "name")
+                let args_opt: Option<str> = match item.get_view("arguments") {
+                    .Some(x) => x.as_str(),
+                    .None => .None,
+                }
+                if find_codex_call(s.tool_calls, .Some(output_index), call_id) is .Some(pos) {
+                    if args_opt is .Some(a) {
+                        s.tool_calls[pos].arguments = a.clone()
+                    }
+                    if s.tool_calls[pos].id.is_empty() && !call_id.is_empty() {
+                        s.tool_calls[pos].id = call_id
+                    }
+                    if s.tool_calls[pos].name.is_empty() && !name.is_empty() {
+                        s.tool_calls[pos].name = name
+                    }
+                    let idx = s.tool_calls[pos].index
+                    if !s.ended.contains(idx) {
+                        s.ended.push(idx)
+                        out.push(bloodharness.types.StreamEvent.ToolCallEnd { index: idx })
+                    }
+                } else {
+                    let args = args_opt ?? ""
+                    let fresh = bloodharness.types.PartialToolCall { index: output_index, id: call_id.clone(), name: name.clone(), arguments: args }
+                    insert_tool_call(mut s.tool_calls, fresh)
+                    out.push(bloodharness.types.StreamEvent.ToolCallStart { index: output_index, id: call_id, name: name })
+                    if !s.ended.contains(output_index) {
+                        s.ended.push(output_index)
+                        out.push(bloodharness.types.StreamEvent.ToolCallEnd { index: output_index })
+                    }
+                }
+            }
+        }
+        return out
+    }
+    if ev == "response.completed" {
+        let has_function_call = s.tool_calls.len() > 0
+        if get_obj(v, "response") is .Some(resp) {
+            let id = get_str(resp, "id")
+            if !id.is_empty() {
+                s.response_id = id
+            }
+            let model = get_str(resp, "model")
+            if !model.is_empty() {
+                s.model = model
+            }
+            if get_obj(resp, "usage") is .Some(u) {
+                s.usage = parse_usage(u)
+            }
+            if get_arr(resp, "output") is .Some(items) {
+                let i: u64 = 0
+                while i < items.len() {
+                    if items.at_view(i) is .Some(it) {
+                        if get_str(it.to_owned(), "type") == "function_call" {
+                            has_function_call = true
+                        }
+                    }
+                    i += 1
+                }
+            }
+        }
+        s.stop = if has_function_call { .ToolUse } else { .Stop }
+        s.done = true
+        out.push(bloodharness.types.StreamEvent.Usage { usage: s.usage.clone() })
+        return out
+    }
+    if ev == "response.incomplete" {
+        let stop: bloodharness.types.StopReason = .Stop
+        if get_obj(v, "response") is .Some(resp) {
+            let id = get_str(resp, "id")
+            if !id.is_empty() {
+                s.response_id = id
+            }
+            if get_obj(resp, "incomplete_details") is .Some(d) {
+                if get_str(d, "reason") == "max_output_tokens" {
+                    stop = .Length
+                }
+            }
+            if get_obj(resp, "usage") is .Some(u) {
+                s.usage = parse_usage(u)
+            }
+        }
+        s.stop = stop
+        s.done = true
+        out.push(bloodharness.types.StreamEvent.Usage { usage: s.usage.clone() })
+        return out
+    }
+    if ev == "response.failed" {
+        let msg = if get_obj(v, "response") is .Some(resp) {
+            if get_obj(resp, "error") is .Some(err) {
+                let m = get_str(err, "message")
+                if m.is_empty() { "response failed" } else { m }
+            } else {
+                "response failed"
+            }
+        } else {
+            "response failed"
+        }
+        let retryable = is_retryable_message(msg)
+        let e = if retryable {
+            bloodharness.types.ProviderError.Network { message: msg.clone() }
+        } else {
+            bloodharness.types.ProviderError.Protocol { message: msg.clone() }
+        }
+        s.error = .Some(e)
+        s.stop = .Error
+        s.done = true
+        out.push(bloodharness.types.StreamEvent.Error { message: msg, retryable: retryable, overflow: false })
+        return out
+    }
+    if ev == "error" {
+        let msg = get_str(v, "message")
+        let text = if msg.is_empty() { "Codex stream error" } else { msg }
+        s.error = .Some(bloodharness.types.ProviderError.Protocol { message: text.clone() })
+        s.stop = .Error
+        s.done = true
+        out.push(bloodharness.types.StreamEvent.Error { message: text, retryable: false, overflow: false })
+        return out
+    }
+    out
 }
 
 pub fn CodexStream.finish(s: CodexStream) -> bloodharness.types.ChatResult {
@@ -66,9 +409,9 @@ pub fn CodexStream.finish(s: CodexStream) -> bloodharness.types.ChatResult {
     let stop = if s.error is .Some(_) {
         bloodharness.types.StopReason.Error
     } else if s.stop == .Pending {
-        bloodharness.types.StopReason.Stop
+        if s.tool_calls.len() > 0 { bloodharness.types.StopReason.ToolUse } else { bloodharness.types.StopReason.Stop }
     } else {
-        s.stop.clone()
+        s.stop
     }
     bloodharness.types.ChatResult {
         message: bloodharness.types.Message { role: .Assistant, content: blocks },
@@ -80,5 +423,131 @@ pub fn CodexStream.finish(s: CodexStream) -> bloodharness.types.ChatResult {
 }
 
 pub fn build_request(req: bloodharness.types.ChatRequest, auth: bloodharness.types.ProviderAuth) -> bloodharness.types.WireRequest {
-    bloodharness.types.WireRequest { url: endpoint(req.options.base_url), headers: Vec.new(), body: "{}" }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("model", req.model)
+    w.field_bool("store", false)
+    w.field_bool("stream", true)
+    w.key("input")
+    w.begin_array()
+    w.begin_object()
+    w.field_str("type", "message")
+    w.field_str("role", "developer")
+    w.key("content")
+    w.begin_array()
+    w.begin_object()
+    w.field_str("type", "input_text")
+    w.field_str("text", req.system)
+    w.end_object()
+    w.end_array()
+    w.end_object()
+    for m in req.messages {
+        match m.role {
+            .User => {
+                w.begin_object()
+                w.field_str("type", "message")
+                w.field_str("role", "user")
+                w.key("content")
+                w.begin_array()
+                w.begin_object()
+                w.field_str("type", "input_text")
+                w.field_str("text", m.text())
+                w.end_object()
+                w.end_array()
+                w.end_object()
+            },
+            .Assistant => {
+                let text = m.text()
+                if !text.is_empty() {
+                    w.begin_object()
+                    w.field_str("type", "message")
+                    w.field_str("role", "assistant")
+                    w.key("content")
+                    w.begin_array()
+                    w.begin_object()
+                    w.field_str("type", "output_text")
+                    w.field_str("text", text)
+                    w.end_object()
+                    w.end_array()
+                    w.end_object()
+                }
+                for tc in m.tool_calls() {
+                    w.begin_object()
+                    w.field_str("type", "function_call")
+                    w.field_str("call_id", tc.id)
+                    w.field_str("name", tc.name)
+                    w.field_str("arguments", tc.arguments)
+                    w.end_object()
+                }
+            },
+            .Tool => {
+                for r in m.tool_results() {
+                    w.begin_object()
+                    w.field_str("type", "function_call_output")
+                    w.field_str("call_id", r.call_id)
+                    w.field_str("output", r.content)
+                    w.end_object()
+                }
+            },
+            .System => {
+                w.begin_object()
+                w.field_str("type", "message")
+                w.field_str("role", "developer")
+                w.key("content")
+                w.begin_array()
+                w.begin_object()
+                w.field_str("type", "input_text")
+                w.field_str("text", m.text())
+                w.end_object()
+                w.end_array()
+                w.end_object()
+            },
+        }
+    }
+    w.end_array()
+    w.key("text")
+    w.begin_object()
+    w.field_str("verbosity", "low")
+    w.end_object()
+    w.key("include")
+    w.begin_array()
+    w.str("reasoning.encrypted_content")
+    w.end_array()
+    if !req.options.session_id.is_empty() {
+        w.field_str("prompt_cache_key", req.options.session_id)
+    }
+    if req.tools.len() > 0 {
+        w.key("tools")
+        w.begin_array()
+        for t in req.tools {
+            w.begin_object()
+            w.field_str("type", "function")
+            w.field_str("name", t.name)
+            w.field_str("description", t.description)
+            w.field("parameters", t.parameters)
+            w.end_object()
+        }
+        w.end_array()
+        w.field_str("tool_choice", "auto")
+        w.field_bool("parallel_tool_calls", true)
+    }
+    let max_tokens = if req.options.max_tokens > 0 { req.options.max_tokens } else { 8192 }
+    w.field_u64("max_output_tokens", max_tokens)
+    if req.options.temperature is .Some(t) {
+        w.field_f64("temperature", t)
+    }
+    w.end_object()
+    let body = w.finish()
+    let headers = Vec.new<(str, str)>()
+    headers.push(("Content-Type", "application/json"))
+    headers.push(("Accept", "text/event-stream"))
+    headers.push(("Authorization", "Bearer ${auth.bearer()}"))
+    headers.push(("chatgpt-account-id", auth.account_id.clone()))
+    headers.push(("OpenAI-Beta", "responses=experimental"))
+    headers.push(("originator", ORIGINATOR.clone()))
+    if !req.options.session_id.is_empty() {
+        headers.push(("session-id", req.options.session_id.clone()))
+        headers.push(("x-client-request-id", req.options.session_id.clone()))
+    }
+    bloodharness.types.WireRequest { url: endpoint(req.options.base_url), headers: headers, body: body }
 }

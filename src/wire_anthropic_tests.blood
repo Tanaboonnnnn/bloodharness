@@ -1,6 +1,91 @@
-// Tests for bloodharness.wire_anthropic: endpoint resolution and empty-stream finish.
+// Tests for bloodharness.wire_anthropic: endpoint resolution, request JSON shape (tool_use /
+// tool_result mapping, id normalization, OAuth headers), SSE event dispatch, stop reasons and
+// error mapping.
 
 namespace bloodharness.wire_anthropic_tests
+
+fn jstr(v: std.json.Value, key: str) -> str {
+    match v.get_view(key) {
+        .Some(x) => x.as_str() ?? "",
+        .None => "",
+    }
+}
+
+fn ju64(v: std.json.Value, key: str) -> u64 {
+    match v.get_view(key) {
+        .Some(x) => x.as_u64() ?? 0,
+        .None => 0,
+    }
+}
+
+fn jbool(v: std.json.Value, key: str) -> bool {
+    match v.get_view(key) {
+        .Some(x) => x.as_bool() ?? false,
+        .None => false,
+    }
+}
+
+fn jobj(v: std.json.Value, key: str) -> std.json.Value {
+    match v.get_view(key) {
+        .Some(x) => x.to_owned(),
+        .None => std.json.Value.Null,
+    }
+}
+
+fn jidx(v: std.json.Value, i: u64) -> std.json.Value {
+    match v.at_view(i) {
+        .Some(x) => x.to_owned(),
+        .None => std.json.Value.Null,
+    }
+}
+
+fn has_key(v: std.json.Value, key: str) -> bool {
+    v.get_view(key) is .Some(_)
+}
+
+fn header(w: bloodharness.types.WireRequest, name: str) -> str {
+    for h in w.headers {
+        if h.0 == name {
+            return h.1.clone()
+        }
+    }
+    ""
+}
+
+fn sample_req() -> bloodharness.types.ChatRequest {
+    let msgs = Vec.new<bloodharness.types.Message>()
+    msgs.push(bloodharness.types.Message.user("hello"))
+    let blocks = Vec.new<bloodharness.types.Block>()
+    blocks.push(bloodharness.types.Block.text("hi"))
+    blocks.push(bloodharness.types.Block.thinking("secret"))
+    blocks.push(bloodharness.types.Block.tool_call("call:1/abc", "read", "{\"path\":\"a\"}"))
+    msgs.push(bloodharness.types.Message.assistant(blocks))
+    let r1 = Vec.new<bloodharness.types.Block>()
+    r1.push(bloodharness.types.Block.tool_result("call:1/abc", "read", "ok", false))
+    r1.push(bloodharness.types.Block.tool_result("call_2", "bash", "err", true))
+    msgs.push(bloodharness.types.Message.tool(r1))
+    let r2 = Vec.new<bloodharness.types.Block>()
+    r2.push(bloodharness.types.Block.tool_result("call_3", "read", "more", false))
+    msgs.push(bloodharness.types.Message.tool(r2))
+    let bad = Vec.new<bloodharness.types.Block>()
+    bad.push(bloodharness.types.Block.tool_call("call_4", "read", "not json"))
+    bad.push(bloodharness.types.Block.tool_call("call_5", "read", "[1,2]"))
+    msgs.push(bloodharness.types.Message.assistant(bad))
+    let tools = Vec.new<bloodharness.types.ToolSpec>()
+    let params = std.json.Value.parse(r#"{"type":"object","properties":{"path":{"type":"string"}}}"#) ?? std.json.Value.Null
+    tools.push(bloodharness.types.ToolSpec { name: "read", description: "Read a file", parameters: params })
+    let opts = bloodharness.types.ProviderOptions.for_base_url("http://127.0.0.1:8765", "sess")
+    opts.max_tokens = 2048
+    opts.temperature = .Some(0.5)
+    bloodharness.types.ChatRequest {
+        provider: .Anthropic,
+        model: "claude-x",
+        system: "sys",
+        messages: msgs,
+        tools: tools,
+        options: opts,
+    }
+}
 
 test "anthropic endpoint joins base and v1 messages" {
     assert bloodharness.wire_anthropic.endpoint("") == "https://api.anthropic.com/v1/messages"
@@ -15,4 +100,316 @@ test "anthropic empty stream finishes with stop" {
     let r = bloodharness.wire_anthropic.AnthropicStream.finish(s)
     assert r.stop == .Stop
     assert r.message.content.len() == 0
+}
+
+test "anthropic request json maps transcript tools and headers" {
+    let req = sample_req()
+    let auth = bloodharness.types.ProviderAuth.api_key("sk-ant-api")
+    let w = bloodharness.wire_anthropic.build_request(req, auth)
+    assert w.url == "http://127.0.0.1:8765/v1/messages"
+    assert header(w, "Content-Type") == "application/json"
+    assert header(w, "Accept") == "text/event-stream"
+    assert header(w, "x-api-key") == "sk-ant-api"
+    assert header(w, "anthropic-version") == "2023-06-01"
+    assert header(w, "Authorization") == ""
+    let v = std.json.Value.parse(w.body)?
+    assert jstr(v, "model") == "claude-x"
+    assert ju64(v, "max_tokens") == 2048
+    assert jbool(v, "stream")
+    assert has_key(v, "temperature")
+    let sys = jobj(v, "system")
+    assert sys.len() == 1
+    assert jstr(jidx(sys, 0), "type") == "text"
+    assert jstr(jidx(sys, 0), "text") == "sys"
+    let msgs = jobj(v, "messages")
+    assert msgs.len() == 4
+    let u0 = jidx(msgs, 0)
+    assert jstr(u0, "role") == "user"
+    let u0c = jobj(u0, "content")
+    assert jstr(jidx(u0c, 0), "type") == "text"
+    assert jstr(jidx(u0c, 0), "text") == "hello"
+    let a0 = jidx(msgs, 1)
+    assert jstr(a0, "role") == "assistant"
+    let a0c = jobj(a0, "content")
+    assert a0c.len() == 2
+    assert jstr(jidx(a0c, 0), "type") == "text"
+    assert jstr(jidx(a0c, 0), "text") == "hi"
+    let tu = jidx(a0c, 1)
+    assert jstr(tu, "type") == "tool_use"
+    assert jstr(tu, "id") == "call_1_abc"
+    assert jstr(tu, "name") == "read"
+    assert jstr(jobj(tu, "input"), "path") == "a"
+    let tmsg = jidx(msgs, 2)
+    assert jstr(tmsg, "role") == "user"
+    let tc = jobj(tmsg, "content")
+    assert tc.len() == 3
+    let tr0 = jidx(tc, 0)
+    assert jstr(tr0, "type") == "tool_result"
+    assert jstr(tr0, "tool_use_id") == "call_1_abc"
+    assert jstr(tr0, "content") == "ok"
+    assert !jbool(tr0, "is_error")
+    let tr1 = jidx(tc, 1)
+    assert jstr(tr1, "tool_use_id") == "call_2"
+    assert jstr(tr1, "content") == "err"
+    assert jbool(tr1, "is_error")
+    let tr2 = jidx(tc, 2)
+    assert jstr(tr2, "tool_use_id") == "call_3"
+    assert jstr(tr2, "content") == "more"
+    let a1 = jidx(msgs, 3)
+    assert jstr(a1, "role") == "assistant"
+    let a1c = jobj(a1, "content")
+    assert a1c.len() == 2
+    let bad0 = jobj(jidx(a1c, 0), "input")
+    assert bad0.is_object()
+    assert bad0.len() == 0
+    let bad1 = jobj(jidx(a1c, 1), "input")
+    assert bad1.is_object()
+    assert bad1.len() == 0
+    let tools = jobj(v, "tools")
+    assert tools.len() == 1
+    let t0 = jidx(tools, 0)
+    assert jstr(t0, "name") == "read"
+    assert jstr(t0, "description") == "Read a file"
+    assert jstr(jobj(t0, "input_schema"), "type") == "object"
+}
+
+test "anthropic request omits tools and uses oauth headers for oat tokens" {
+    let req = sample_req()
+    req.tools = Vec.new()
+    req.options.temperature = .None
+    let auth = bloodharness.types.ProviderAuth.api_key("sk-ant-oat-xyz")
+    let w = bloodharness.wire_anthropic.build_request(req, auth)
+    assert header(w, "Authorization") == "Bearer sk-ant-oat-xyz"
+    assert header(w, "anthropic-beta") == "claude-code-20250219,oauth-2025-04-20"
+    assert header(w, "x-api-key") == ""
+    assert header(w, "anthropic-version") == "2023-06-01"
+    let v = std.json.Value.parse(w.body)?
+    assert !has_key(v, "tools")
+    assert !has_key(v, "temperature")
+}
+
+test "anthropic tool ids normalize to allowed chars and 64 bytes" {
+    let long = "abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789"
+    let msgs = Vec.new<bloodharness.types.Message>()
+    let blocks = Vec.new<bloodharness.types.Block>()
+    blocks.push(bloodharness.types.Block.tool_call("id with spaces:and/slashes!${long}", "read", "{}"))
+    msgs.push(bloodharness.types.Message.assistant(blocks))
+    let req = bloodharness.types.ChatRequest {
+        provider: .Anthropic,
+        model: "claude-x",
+        system: "sys",
+        messages: msgs,
+        tools: Vec.new(),
+        options: bloodharness.types.ProviderOptions.new(),
+    }
+    let w = bloodharness.wire_anthropic.build_request(req, bloodharness.types.ProviderAuth.api_key("sk-ant-api"))
+    let v = std.json.Value.parse(w.body)?
+    let content = jobj(jidx(jobj(v, "messages"), 0), "content")
+    let id = jstr(jidx(content, 0), "id")
+    assert id.len() == 64
+    assert !id.contains(" ")
+    assert !id.contains(":")
+    assert !id.contains("/")
+    assert !id.contains("!")
+}
+
+test "anthropic sse streams thinking text tool use and usage" {
+    let s = bloodharness.wire_anthropic.AnthropicStream.new()
+    let e1 = bloodharness.wire_anthropic.AnthropicStream.feed(mut s, "message_start", r#"{"type":"message_start","message":{"id":"msg_1","model":"claude-x","usage":{"input_tokens":100,"cache_read_input_tokens":20,"cache_creation_input_tokens":10,"output_tokens":1}}}"#)
+    assert e1.len() == 1
+    if e1[0] is .Usage { usage } {
+        assert usage.input == 100
+        assert usage.cache_read == 20
+        assert usage.cache_write == 10
+        assert usage.output == 0
+        assert usage.total == 130
+    } else {
+        assert false
+    }
+    let e2 = bloodharness.wire_anthropic.AnthropicStream.feed(mut s, "content_block_start", r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":"Hel"}}"#)
+    assert e2.len() == 1
+    if e2[0] is .TextDelta { text } {
+        assert text == "Hel"
+    } else {
+        assert false
+    }
+    let e3 = bloodharness.wire_anthropic.AnthropicStream.feed(mut s, "content_block_delta", r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"lo"}}"#)
+    if e3[0] is .TextDelta { text } {
+        assert text == "lo"
+    } else {
+        assert false
+    }
+    let e4 = bloodharness.wire_anthropic.AnthropicStream.feed(mut s, "content_block_stop", r#"{"type":"content_block_stop","index":0}"#)
+    assert e4.len() == 0
+    let e5 = bloodharness.wire_anthropic.AnthropicStream.feed(mut s, "content_block_start", r#"{"type":"content_block_start","index":1,"content_block":{"type":"thinking","thinking":"think"}}"#)
+    if e5[0] is .ThinkingDelta { text } {
+        assert text == "think"
+    } else {
+        assert false
+    }
+    let e6 = bloodharness.wire_anthropic.AnthropicStream.feed(mut s, "content_block_delta", r#"{"type":"content_block_delta","index":1,"delta":{"type":"thinking_delta","thinking":"ing"}}"#)
+    if e6[0] is .ThinkingDelta { text } {
+        assert text == "ing"
+    } else {
+        assert false
+    }
+    let e7 = bloodharness.wire_anthropic.AnthropicStream.feed(mut s, "content_block_delta", r#"{"type":"content_block_delta","index":1,"delta":{"type":"signature_delta","signature":"sig"}}"#)
+    assert e7.len() == 0
+    let e8 = bloodharness.wire_anthropic.AnthropicStream.feed(mut s, "content_block_stop", r#"{"type":"content_block_stop","index":1}"#)
+    assert e8.len() == 0
+    let e9 = bloodharness.wire_anthropic.AnthropicStream.feed(mut s, "content_block_start", r#"{"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"toolu_1","name":"read","input":{}}}"#)
+    assert e9.len() == 1
+    if e9[0] is .ToolCallStart { index, id, name } {
+        assert index == 2
+        assert id == "toolu_1"
+        assert name == "read"
+    } else {
+        assert false
+    }
+    let e10 = bloodharness.wire_anthropic.AnthropicStream.feed(mut s, "content_block_delta", r#"{"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\"path\":"}}"#)
+    if e10[0] is .ToolCallDelta { index, arguments } {
+        assert index == 2
+        assert arguments == "{\"path\":"
+    } else {
+        assert false
+    }
+    let e11 = bloodharness.wire_anthropic.AnthropicStream.feed(mut s, "content_block_delta", r#"{"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"\"a\"}"}}"#)
+    if e11[0] is .ToolCallDelta { arguments, .. } {
+        assert arguments == "\"a\"}"
+    } else {
+        assert false
+    }
+    let e12 = bloodharness.wire_anthropic.AnthropicStream.feed(mut s, "content_block_stop", r#"{"type":"content_block_stop","index":2}"#)
+    assert e12.len() == 1
+    if e12[0] is .ToolCallEnd { index } {
+        assert index == 2
+    } else {
+        assert false
+    }
+    let e13 = bloodharness.wire_anthropic.AnthropicStream.feed(mut s, "message_delta", r#"{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":50}}"#)
+    assert e13.len() == 1
+    if e13[0] is .Usage { usage } {
+        assert usage.output == 50
+        assert usage.total == 180
+    } else {
+        assert false
+    }
+    let e14 = bloodharness.wire_anthropic.AnthropicStream.feed(mut s, "message_stop", r#"{"type":"message_stop"}"#)
+    assert e14.len() == 0
+    assert s.done
+    let r = bloodharness.wire_anthropic.AnthropicStream.finish(s)
+    assert r.stop == .ToolUse
+    assert r.response_id == "msg_1"
+    assert r.message.thinking() == "thinking"
+    assert r.message.text() == "Hello"
+    let calls = r.message.tool_calls()
+    assert calls.len() == 1
+    assert calls[0].id == "toolu_1"
+    assert calls[0].name == "read"
+    assert calls[0].arguments == "{\"path\":\"a\"}"
+    assert r.usage.input == 100
+    assert r.usage.output == 50
+    assert r.usage.cache_read == 20
+    assert r.usage.cache_write == 10
+    assert r.usage.total == 180
+}
+
+test "anthropic stop reasons map to stop length tool use and errors" {
+    let cases = Vec.new<(str, bloodharness.types.StopReason)>()
+    cases.push(("end_turn", .Stop))
+    cases.push(("max_tokens", .Length))
+    cases.push(("tool_use", .ToolUse))
+    cases.push(("stop_sequence", .Stop))
+    cases.push(("pause_turn", .Stop))
+    cases.push(("refusal", .Error))
+    cases.push(("sensitive", .Error))
+    cases.push(("schema_enforcement_failed", .Error))
+    cases.push(("weird", .Error))
+    for c in cases {
+        let s = bloodharness.wire_anthropic.AnthropicStream.new()
+        let data = "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"${c.0}\"},\"usage\":{\"output_tokens\":1}}"
+        let _ = bloodharness.wire_anthropic.AnthropicStream.feed(mut s, "message_delta", data)
+        let r = bloodharness.wire_anthropic.AnthropicStream.finish(s)
+        assert r.stop == c.1
+    }
+    let s2 = bloodharness.wire_anthropic.AnthropicStream.new()
+    let e2 = bloodharness.wire_anthropic.AnthropicStream.feed(mut s2, "message_delta", r#"{"type":"message_delta","delta":{"stop_reason":"schema_enforcement_failed"},"usage":{"output_tokens":1}}"#)
+    let retryable = false
+    for ev in e2 {
+        if ev is .Error { retryable: r, .. } {
+            retryable = r
+        }
+    }
+    assert retryable
+    assert bloodharness.types.ProviderError.is_retryable(s2.error ?? bloodharness.types.ProviderError.Aborted)
+    let s3 = bloodharness.wire_anthropic.AnthropicStream.new()
+    let _ = bloodharness.wire_anthropic.AnthropicStream.feed(mut s3, "message_delta", r#"{"type":"message_delta","delta":{"stop_reason":"refusal"},"usage":{"output_tokens":1}}"#)
+    assert s3.error is .Some(.Protocol { .. })
+}
+
+test "anthropic error events classify retryable auth overflow and protocol" {
+    let s = bloodharness.wire_anthropic.AnthropicStream.new()
+    let e = bloodharness.wire_anthropic.AnthropicStream.feed(mut s, "error", r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#)
+    assert e.len() == 1
+    if e[0] is .Error { retryable, overflow, .. } {
+        assert retryable
+        assert !overflow
+    } else {
+        assert false
+    }
+    assert bloodharness.types.ProviderError.is_retryable(s.error ?? bloodharness.types.ProviderError.Aborted)
+
+    let s2 = bloodharness.wire_anthropic.AnthropicStream.new()
+    let e2 = bloodharness.wire_anthropic.AnthropicStream.feed(mut s2, "error", r#"{"type":"error","error":{"type":"rate_limit_error","message":"Slow down"}}"#)
+    if e2[0] is .Error { retryable, .. } {
+        assert retryable
+    } else {
+        assert false
+    }
+
+    let s3 = bloodharness.wire_anthropic.AnthropicStream.new()
+    let e3 = bloodharness.wire_anthropic.AnthropicStream.feed(mut s3, "error", r#"{"type":"error","error":{"type":"authentication_error","message":"bad key"}}"#)
+    if e3[0] is .Error { retryable, .. } {
+        assert !retryable
+    } else {
+        assert false
+    }
+    assert s3.error is .Some(.Auth { .. })
+
+    let s4 = bloodharness.wire_anthropic.AnthropicStream.new()
+    let e4 = bloodharness.wire_anthropic.AnthropicStream.feed(mut s4, "error", r#"{"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: 200000 tokens > 200000 maximum"}}"#)
+    if e4[0] is .Error { overflow, .. } {
+        assert overflow
+    } else {
+        assert false
+    }
+    assert s4.error is .Some(.Overflow { .. })
+
+    let s5 = bloodharness.wire_anthropic.AnthropicStream.new()
+    let e5 = bloodharness.wire_anthropic.AnthropicStream.feed(mut s5, "error", r#"{"type":"error","error":{"type":"invalid_request_error","message":"bad tool schema"}}"#)
+    if e5[0] is .Error { retryable, overflow, .. } {
+        assert !retryable
+        assert !overflow
+    } else {
+        assert false
+    }
+    assert s5.error is .Some(.Protocol { .. })
+}
+
+test "anthropic ping invalid json and type fallback dispatch" {
+    let s = bloodharness.wire_anthropic.AnthropicStream.new()
+    let e = bloodharness.wire_anthropic.AnthropicStream.feed(mut s, "ping", r#"{"type":"ping"}"#)
+    assert e.len() == 0
+    let e2 = bloodharness.wire_anthropic.AnthropicStream.feed(mut s, "message", r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"x"}}"#)
+    assert e2.len() == 1
+    if e2[0] is .TextDelta { text } {
+        assert text == "x"
+    } else {
+        assert false
+    }
+    let s2 = bloodharness.wire_anthropic.AnthropicStream.new()
+    let e3 = bloodharness.wire_anthropic.AnthropicStream.feed(mut s2, "content_block_delta", "{bad")
+    assert e3.len() == 1
+    assert e3[0] is .Error { retryable, .. } && !retryable
+    assert s2.error is .Some(.Protocol { .. })
 }

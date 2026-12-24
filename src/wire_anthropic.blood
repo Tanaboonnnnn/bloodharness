@@ -1,7 +1,6 @@
 // Anthropic Messages wire adapter: POST <base>/v1/messages with stream:true, SSE events
 // message_start / content_block_start / content_block_delta / content_block_stop /
 // message_delta / message_stop, tool_use blocks and tool_result user blocks.
-// Wave 2 (S1) implements build_request and AnthropicStream.feed.
 
 namespace bloodharness.wire_anthropic
 
@@ -47,12 +46,255 @@ pub struct AnthropicStream {
 pub fn AnthropicStream.new() -> AnthropicStream {
     AnthropicStream {
         model: "", text: "", thinking: "", tool_calls: Vec.new(), usage: bloodharness.types.Usage {},
-        stop: .Stop, response_id: "", done: false, error: .None,
+        stop: .Pending, response_id: "", done: false, error: .None,
     }
 }
 
+fn get_str(v: std.json.Value, key: str) -> str {
+    match v.get_view(key) {
+        .Some(x) => x.as_str() ?? "",
+        .None => "",
+    }
+}
+
+fn get_u64(v: std.json.Value, key: str) -> u64 {
+    match v.get_view(key) {
+        .Some(x) => x.as_u64() ?? 0,
+        .None => 0,
+    }
+}
+
+fn get_obj(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v.get_view(key) {
+        .Some(x) => {
+            let owned = x.to_owned()
+            if owned.is_object() { .Some(owned) } else { .None }
+        },
+        .None => .None,
+    }
+}
+
+fn find_tool_call(calls: Vec<bloodharness.types.PartialToolCall>, index: u64) -> Option<u64> {
+    let i: u64 = 0
+    while i < calls.len() {
+        if calls[i].index == index {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+fn insert_tool_call(mut calls: Vec<bloodharness.types.PartialToolCall>, tc: bloodharness.types.PartialToolCall) {
+    let pos = calls.len()
+    let i: u64 = 0
+    while i < calls.len() {
+        if calls[i].index > tc.index {
+            pos = i
+            break
+        }
+        i += 1
+    }
+    try { calls.insert(pos, tc.clone())? } catch {
+        std.NotFound { .. } => calls.push(tc.clone()),
+    }
+}
+
+fn map_stop_reason(sr: str) -> bloodharness.types.StopReason {
+    if sr == "end_turn" || sr == "stop_sequence" || sr == "pause_turn" {
+        return .Stop
+    }
+    if sr == "max_tokens" {
+        return .Length
+    }
+    if sr == "tool_use" {
+        return .ToolUse
+    }
+    .Error
+}
+
+fn stop_error(sr: str) -> Option<bloodharness.types.ProviderError> {
+    if sr == "refusal" || sr == "sensitive" {
+        return .Some(bloodharness.types.ProviderError.Protocol { message: "Anthropic stop_reason: ${sr}" })
+    }
+    if sr == "schema_enforcement_failed" {
+        return .Some(bloodharness.types.ProviderError.Network { message: "Anthropic stop_reason: ${sr}" })
+    }
+    if sr == "end_turn" || sr == "max_tokens" || sr == "tool_use" || sr == "stop_sequence" || sr == "pause_turn" {
+        return .None
+    }
+    .Some(bloodharness.types.ProviderError.Protocol { message: "Anthropic stop_reason: ${sr}" })
+}
+
+fn error_from_event(v: std.json.Value) -> bloodharness.types.ProviderError {
+    let err = get_obj(v, "error") ?? v
+    let kind = get_str(err, "type")
+    let msg = get_str(err, "message")
+    let text = if msg.is_empty() { kind.clone() } else { msg }
+    if kind == "overloaded_error" {
+        return bloodharness.types.ProviderError.Http { status: 529, message: text, retryable: true }
+    }
+    if kind == "rate_limit_error" {
+        return bloodharness.types.ProviderError.Http { status: 429, message: text, retryable: true }
+    }
+    if kind == "authentication_error" || kind == "permission_error" {
+        return bloodharness.types.ProviderError.Auth { message: text }
+    }
+    if kind == "invalid_request_error" && bloodharness.types.is_overflow_text(text) {
+        return bloodharness.types.ProviderError.Overflow { message: text }
+    }
+    bloodharness.types.ProviderError.Protocol { message: text }
+}
+
 pub fn AnthropicStream.feed(mut s: AnthropicStream, event_name: str, data: str) -> Vec<bloodharness.types.StreamEvent> {
-    Vec.new()
+    let out = Vec.new<bloodharness.types.StreamEvent>()
+    let trimmed = data.trim()
+    if trimmed.is_empty() {
+        return out
+    }
+    let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(trimmed)?) } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(v) = parsed else {
+        let msg = "invalid Anthropic SSE JSON: ${trimmed}"
+        s.error = .Some(bloodharness.types.ProviderError.Protocol { message: msg.clone() })
+        out.push(bloodharness.types.StreamEvent.Error { message: msg, retryable: false, overflow: false })
+        return out
+    }
+    let ev = if event_name.is_empty() || event_name == "message" {
+        let t = get_str(v, "type")
+        if t.is_empty() { event_name.clone() } else { t }
+    } else {
+        event_name.clone()
+    }
+    if ev == "ping" {
+        return out
+    }
+    if ev == "message_start" {
+        if get_obj(v, "message") is .Some(msg) {
+            let id = get_str(msg, "id")
+            if !id.is_empty() {
+                s.response_id = id
+            }
+            let model = get_str(msg, "model")
+            if !model.is_empty() {
+                s.model = model
+            }
+            if get_obj(msg, "usage") is .Some(u) {
+                s.usage.input = get_u64(u, "input_tokens")
+                s.usage.cache_read = get_u64(u, "cache_read_input_tokens")
+                s.usage.cache_write = get_u64(u, "cache_creation_input_tokens")
+            }
+        }
+        s.usage.total = s.usage.input + s.usage.output + s.usage.cache_read + s.usage.cache_write
+        out.push(bloodharness.types.StreamEvent.Usage { usage: s.usage.clone() })
+        return out
+    }
+    if ev == "content_block_start" {
+        let index = get_u64(v, "index")
+        if get_obj(v, "content_block") is .Some(cb) {
+            let kind = get_str(cb, "type")
+            if kind == "text" {
+                let text = get_str(cb, "text")
+                if !text.is_empty() {
+                    s.text.push(text.clone())
+                    out.push(bloodharness.types.StreamEvent.TextDelta { text: text })
+                }
+            } else if kind == "thinking" {
+                let text = get_str(cb, "thinking")
+                if !text.is_empty() {
+                    s.thinking.push(text.clone())
+                    out.push(bloodharness.types.StreamEvent.ThinkingDelta { text: text })
+                }
+            } else if kind == "tool_use" {
+                let id = get_str(cb, "id")
+                let name = get_str(cb, "name")
+                if find_tool_call(s.tool_calls, index) is .Some(pos) {
+                    if !id.is_empty() {
+                        s.tool_calls[pos].id = id.clone()
+                    }
+                    if !name.is_empty() {
+                        s.tool_calls[pos].name = name.clone()
+                    }
+                } else {
+                    let fresh = bloodharness.types.PartialToolCall { index: index, id: id.clone(), name: name.clone(), arguments: "" }
+                    insert_tool_call(mut s.tool_calls, fresh)
+                }
+                out.push(bloodharness.types.StreamEvent.ToolCallStart { index: index, id: id, name: name })
+            }
+        }
+        return out
+    }
+    if ev == "content_block_delta" {
+        let index = get_u64(v, "index")
+        if get_obj(v, "delta") is .Some(delta) {
+            let kind = get_str(delta, "type")
+            if kind == "text_delta" {
+                let text = get_str(delta, "text")
+                if !text.is_empty() {
+                    s.text.push(text.clone())
+                    out.push(bloodharness.types.StreamEvent.TextDelta { text: text })
+                }
+            } else if kind == "thinking_delta" {
+                let text = get_str(delta, "thinking")
+                if !text.is_empty() {
+                    s.thinking.push(text.clone())
+                    out.push(bloodharness.types.StreamEvent.ThinkingDelta { text: text })
+                }
+            } else if kind == "input_json_delta" {
+                let partial = get_str(delta, "partial_json")
+                if find_tool_call(s.tool_calls, index) is .Some(pos) {
+                    if !partial.is_empty() {
+                        s.tool_calls[pos].arguments.push(partial.clone())
+                        out.push(bloodharness.types.StreamEvent.ToolCallDelta { index: index, arguments: partial })
+                    }
+                }
+            }
+        }
+        return out
+    }
+    if ev == "content_block_stop" {
+        let index = get_u64(v, "index")
+        if find_tool_call(s.tool_calls, index) is .Some(_) {
+            out.push(bloodharness.types.StreamEvent.ToolCallEnd { index: index })
+        }
+        return out
+    }
+    if ev == "message_delta" {
+        if get_obj(v, "delta") is .Some(delta) {
+            let sr = get_str(delta, "stop_reason")
+            if !sr.is_empty() {
+                s.stop = map_stop_reason(sr)
+                if stop_error(sr) is .Some(e) {
+                    let msg = bloodharness.types.ProviderError.message(e)
+                    let retryable = bloodharness.types.ProviderError.is_retryable(e)
+                    s.error = .Some(e)
+                    out.push(bloodharness.types.StreamEvent.Error { message: msg, retryable: retryable, overflow: false })
+                }
+            }
+        }
+        if get_obj(v, "usage") is .Some(u) {
+            s.usage.output = get_u64(u, "output_tokens")
+        }
+        s.usage.total = s.usage.input + s.usage.output + s.usage.cache_read + s.usage.cache_write
+        out.push(bloodharness.types.StreamEvent.Usage { usage: s.usage.clone() })
+        return out
+    }
+    if ev == "message_stop" {
+        s.done = true
+        return out
+    }
+    if ev == "error" {
+        let e = error_from_event(v)
+        let msg = bloodharness.types.ProviderError.message(e)
+        let retryable = bloodharness.types.ProviderError.is_retryable(e)
+        let overflow = bloodharness.types.ProviderError.is_overflow(e)
+        s.error = .Some(e)
+        s.stop = .Error
+        out.push(bloodharness.types.StreamEvent.Error { message: msg, retryable: retryable, overflow: overflow })
+        return out
+    }
+    out
 }
 
 pub fn AnthropicStream.finish(s: AnthropicStream) -> bloodharness.types.ChatResult {
@@ -69,9 +311,9 @@ pub fn AnthropicStream.finish(s: AnthropicStream) -> bloodharness.types.ChatResu
     let stop = if s.error is .Some(_) {
         bloodharness.types.StopReason.Error
     } else if s.stop == .Pending {
-        bloodharness.types.StopReason.Stop
+        if s.tool_calls.len() > 0 { bloodharness.types.StopReason.ToolUse } else { bloodharness.types.StopReason.Stop }
     } else {
-        s.stop.clone()
+        s.stop
     }
     bloodharness.types.ChatResult {
         message: bloodharness.types.Message { role: .Assistant, content: blocks },
@@ -82,6 +324,153 @@ pub fn AnthropicStream.finish(s: AnthropicStream) -> bloodharness.types.ChatResu
     }
 }
 
+fn parse_input(args: str) -> std.json.Value {
+    let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(args)?) } catch {
+        std.json.Bad { .. } => .None,
+    }
+    match parsed {
+        .Some(v) => if v.is_object() { v } else { empty_object() },
+        .None => empty_object(),
+    }
+}
+
+fn empty_object() -> std.json.Value {
+    let ob = std.json.object()
+    ob.finish()
+}
+
+fn normalize_tool_id(id: str) -> str {
+    let out = ""
+    for c: u32 in id.chars() {
+        if out.len() >= 64 {
+            break
+        }
+        let keep = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || c == 45
+        if keep {
+            std.text.push(mut out, std.text.from_scalar(c))
+        } else {
+            out.push("_")
+        }
+    }
+    out
+}
+
 pub fn build_request(req: bloodharness.types.ChatRequest, auth: bloodharness.types.ProviderAuth) -> bloodharness.types.WireRequest {
-    bloodharness.types.WireRequest { url: endpoint(req.options.base_url), headers: Vec.new(), body: "{}" }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("model", req.model)
+    let max_tokens = if req.options.max_tokens > 0 { req.options.max_tokens } else { 8192 }
+    w.field_u64("max_tokens", max_tokens)
+    w.field_bool("stream", true)
+    w.key("system")
+    w.begin_array()
+    w.begin_object()
+    w.field_str("type", "text")
+    w.field_str("text", req.system)
+    w.end_object()
+    w.end_array()
+    w.key("messages")
+    w.begin_array()
+    let i: u64 = 0
+    while i < req.messages.len() {
+        let m = req.messages[i].clone()
+        match m.role {
+            .User => {
+                w.begin_object()
+                w.field_str("role", "user")
+                w.key("content")
+                w.begin_array()
+                w.begin_object()
+                w.field_str("type", "text")
+                w.field_str("text", m.text())
+                w.end_object()
+                w.end_array()
+                w.end_object()
+                i += 1
+            },
+            .Assistant => {
+                let calls = m.tool_calls()
+                let text = m.text()
+                if !text.is_empty() || calls.len() > 0 {
+                    w.begin_object()
+                    w.field_str("role", "assistant")
+                    w.key("content")
+                    w.begin_array()
+                    if !text.is_empty() {
+                        w.begin_object()
+                        w.field_str("type", "text")
+                        w.field_str("text", text)
+                        w.end_object()
+                    }
+                    for tc in calls {
+                        w.begin_object()
+                        w.field_str("type", "tool_use")
+                        w.field_str("id", normalize_tool_id(tc.id))
+                        w.field_str("name", tc.name)
+                        w.key("input")
+                        w.value(parse_input(tc.arguments))
+                        w.end_object()
+                    }
+                    w.end_array()
+                    w.end_object()
+                }
+                i += 1
+            },
+            .Tool => {
+                w.begin_object()
+                w.field_str("role", "user")
+                w.key("content")
+                w.begin_array()
+                let j = i
+                while j < req.messages.len() && req.messages[j].role == .Tool {
+                    for r in req.messages[j].tool_results() {
+                        w.begin_object()
+                        w.field_str("type", "tool_result")
+                        w.field_str("tool_use_id", normalize_tool_id(r.call_id))
+                        w.field_str("content", r.content)
+                        w.field_bool("is_error", r.is_error)
+                        w.end_object()
+                    }
+                    j += 1
+                }
+                w.end_array()
+                w.end_object()
+                i = j
+            },
+            .System => {
+                i += 1
+            },
+        }
+    }
+    w.end_array()
+    if req.tools.len() > 0 {
+        w.key("tools")
+        w.begin_array()
+        for t in req.tools {
+            w.begin_object()
+            w.field_str("name", t.name)
+            w.field_str("description", t.description)
+            w.key("input_schema")
+            w.value(t.parameters)
+            w.end_object()
+        }
+        w.end_array()
+    }
+    if req.options.temperature is .Some(t) {
+        w.field_f64("temperature", t)
+    }
+    w.end_object()
+    let body = w.finish()
+    let headers = Vec.new<(str, str)>()
+    headers.push(("Content-Type", "application/json"))
+    headers.push(("Accept", "text/event-stream"))
+    headers.push(("anthropic-version", ANTHROPIC_VERSION.clone()))
+    let key = auth.bearer()
+    if key.starts_with("sk-ant-oat") {
+        headers.push(("Authorization", "Bearer ${key}"))
+        headers.push(("anthropic-beta", "claude-code-20250219,oauth-2025-04-20"))
+    } else {
+        headers.push(("x-api-key", key))
+    }
+    bloodharness.types.WireRequest { url: endpoint(req.options.base_url), headers: headers, body: body }
 }

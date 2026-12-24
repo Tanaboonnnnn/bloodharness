@@ -1,7 +1,7 @@
 // Provider seam: one normalized streaming interface over the three wire adapters.
-// `StubProvider` is real (tests and the agent loop use it); `HttpProvider` is the Wave 2 (S1)
-// HTTP/SSE driver that resolves auth, builds a wire request, opens an HttpStream and feeds
-// the wire parser.
+// `StubProvider` is real (tests and the agent loop use it); `HttpProvider` is the HTTP/SSE
+// driver that resolves auth, builds a wire request, opens an HttpStream and feeds the wire
+// parser.
 
 namespace bloodharness.provider
 
@@ -76,11 +76,11 @@ pub layer StubProvider(reply: StubReply): Provider {
             idx += 1
         }
         on_event(bloodharness.types.StreamEvent.Usage { usage: reply.usage.clone() })
-        let stop = if reply.error is .Some(_) { bloodharness.types.StopReason.Error } else { reply.stop.clone() }
+        let stop = if reply.error is .Some(_) { bloodharness.types.StopReason.Error } else { reply.stop }
         if reply.error is .Some(e) {
             on_event(bloodharness.types.StreamEvent.Error { message: bloodharness.types.ProviderError.message(e), retryable: bloodharness.types.ProviderError.is_retryable(e), overflow: bloodharness.types.ProviderError.is_overflow(e) })
         }
-        on_event(bloodharness.types.StreamEvent.Done { stop: stop.clone() })
+        on_event(bloodharness.types.StreamEvent.Done { stop: stop })
         bloodharness.types.ChatResult {
             message: bloodharness.types.Message { role: .Assistant, content: blocks },
             usage: reply.usage.clone(),
@@ -91,9 +91,239 @@ pub layer StubProvider(reply: StubReply): Provider {
     }
 }
 
-pub layer HttpProvider: Provider needs { http.Client, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.sys.Fs, std.sys.Env } {
+fn build_http_request(wire: bloodharness.types.WireRequest) -> http.ClientRequest fails { bloodharness.types.ProviderError } {
+    let r = http.ClientRequest.post(wire.url)
+    for h in wire.headers {
+        let next: Option<http.ClientRequest> = try { .Some(r.with_header(h.0, h.1)?) } catch {
+            http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => .None,
+        }
+        let .Some(nr) = next else {
+            fail bloodharness.types.ProviderError.Protocol { message: "invalid HTTP header: ${h.0}" }
+        }
+        r = nr
+    }
+    r.with_text_body(wire.body).with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: 60_000, total_ms: 0, idle_ms: 120_000 })
+}
+
+fn aborted_result(st_usage: bloodharness.types.Usage, st_response_id: str) -> bloodharness.types.ChatResult {
+    bloodharness.types.ChatResult {
+        message: bloodharness.types.Message { role: .Assistant, content: Vec.new() },
+        usage: st_usage.clone(),
+        stop: .Aborted,
+        response_id: st_response_id.clone(),
+        error: .Some(bloodharness.types.ProviderError.Aborted),
+    }
+}
+
+fn run_openai_stream(mut stream: http.HttpStream, cancel: Option<std.tasks.CancelToken>, on_event: bloodharness.types.StreamEvent -> ()) -> bloodharness.types.ChatResult needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { bloodharness.types.ProviderError } {
+    let parser = http.SseParser.new()
+    let st = bloodharness.wire_openai.OpenAiStream.new()
+    let emitted_error = false
+    loop {
+        if cancel is .Some(tok) {
+            if std.tasks.CancelToken.is_cancelled(tok) {
+                on_event(bloodharness.types.StreamEvent.Done { stop: .Aborted })
+                return aborted_result(st.usage, st.response_id)
+            }
+        }
+        let next: Option<http.SseEvent> = try {
+            if cancel is .Some(tok) {
+                http.HttpStream.next_sse_with_cancel(mut stream, mut parser, tok)?
+            } else {
+                http.HttpStream.next_sse(mut stream, mut parser)?
+            }
+        } catch {
+            e => {
+                let msg = "stream error: ${std.text.show(e)}"
+                on_event(bloodharness.types.StreamEvent.Error { message: msg.clone(), retryable: true, overflow: false })
+                let partial = bloodharness.wire_openai.OpenAiStream.finish(st)
+                return bloodharness.types.ChatResult {
+                    message: partial.message,
+                    usage: partial.usage,
+                    stop: .Error,
+                    response_id: partial.response_id,
+                    error: .Some(bloodharness.types.ProviderError.Network { message: msg }),
+                }
+            },
+        }
+        if next is .Some(ev) {
+            let events = bloodharness.wire_openai.OpenAiStream.feed(mut st, ev.event, ev.data)
+            for e in events {
+                if e is .Error { .. } {
+                    emitted_error = true
+                }
+                on_event(e)
+            }
+            if st.done {
+                break
+            }
+        } else {
+            break
+        }
+    }
+    let result = bloodharness.wire_openai.OpenAiStream.finish(st)
+    if result.error is .Some(err) && !emitted_error {
+        on_event(bloodharness.types.StreamEvent.Error {
+            message: bloodharness.types.ProviderError.message(err),
+            retryable: bloodharness.types.ProviderError.is_retryable(err),
+            overflow: bloodharness.types.ProviderError.is_overflow(err),
+        })
+    }
+    on_event(bloodharness.types.StreamEvent.Done { stop: result.stop })
+    result
+}
+
+fn run_anthropic_stream(mut stream: http.HttpStream, cancel: Option<std.tasks.CancelToken>, on_event: bloodharness.types.StreamEvent -> ()) -> bloodharness.types.ChatResult needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { bloodharness.types.ProviderError } {
+    let parser = http.SseParser.new()
+    let st = bloodharness.wire_anthropic.AnthropicStream.new()
+    let emitted_error = false
+    loop {
+        if cancel is .Some(tok) {
+            if std.tasks.CancelToken.is_cancelled(tok) {
+                on_event(bloodharness.types.StreamEvent.Done { stop: .Aborted })
+                return aborted_result(st.usage, st.response_id)
+            }
+        }
+        let next: Option<http.SseEvent> = try {
+            if cancel is .Some(tok) {
+                http.HttpStream.next_sse_with_cancel(mut stream, mut parser, tok)?
+            } else {
+                http.HttpStream.next_sse(mut stream, mut parser)?
+            }
+        } catch {
+            e => {
+                let msg = "stream error: ${std.text.show(e)}"
+                on_event(bloodharness.types.StreamEvent.Error { message: msg.clone(), retryable: true, overflow: false })
+                let partial = bloodharness.wire_anthropic.AnthropicStream.finish(st)
+                return bloodharness.types.ChatResult {
+                    message: partial.message,
+                    usage: partial.usage,
+                    stop: .Error,
+                    response_id: partial.response_id,
+                    error: .Some(bloodharness.types.ProviderError.Network { message: msg }),
+                }
+            },
+        }
+        if next is .Some(ev) {
+            let events = bloodharness.wire_anthropic.AnthropicStream.feed(mut st, ev.event, ev.data)
+            for e in events {
+                if e is .Error { .. } {
+                    emitted_error = true
+                }
+                on_event(e)
+            }
+            if st.done {
+                break
+            }
+        } else {
+            break
+        }
+    }
+    let result = bloodharness.wire_anthropic.AnthropicStream.finish(st)
+    if result.error is .Some(err) && !emitted_error {
+        on_event(bloodharness.types.StreamEvent.Error {
+            message: bloodharness.types.ProviderError.message(err),
+            retryable: bloodharness.types.ProviderError.is_retryable(err),
+            overflow: bloodharness.types.ProviderError.is_overflow(err),
+        })
+    }
+    on_event(bloodharness.types.StreamEvent.Done { stop: result.stop })
+    result
+}
+
+fn run_codex_stream(mut stream: http.HttpStream, cancel: Option<std.tasks.CancelToken>, on_event: bloodharness.types.StreamEvent -> ()) -> bloodharness.types.ChatResult needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { bloodharness.types.ProviderError } {
+    let parser = http.SseParser.new()
+    let st = bloodharness.wire_codex.CodexStream.new()
+    let emitted_error = false
+    loop {
+        if cancel is .Some(tok) {
+            if std.tasks.CancelToken.is_cancelled(tok) {
+                on_event(bloodharness.types.StreamEvent.Done { stop: .Aborted })
+                return aborted_result(st.usage, st.response_id)
+            }
+        }
+        let next: Option<http.SseEvent> = try {
+            if cancel is .Some(tok) {
+                http.HttpStream.next_sse_with_cancel(mut stream, mut parser, tok)?
+            } else {
+                http.HttpStream.next_sse(mut stream, mut parser)?
+            }
+        } catch {
+            e => {
+                let msg = "stream error: ${std.text.show(e)}"
+                on_event(bloodharness.types.StreamEvent.Error { message: msg.clone(), retryable: true, overflow: false })
+                let partial = bloodharness.wire_codex.CodexStream.finish(st)
+                return bloodharness.types.ChatResult {
+                    message: partial.message,
+                    usage: partial.usage,
+                    stop: .Error,
+                    response_id: partial.response_id,
+                    error: .Some(bloodharness.types.ProviderError.Network { message: msg }),
+                }
+            },
+        }
+        if next is .Some(ev) {
+            let events = bloodharness.wire_codex.CodexStream.feed(mut st, ev.event, ev.data)
+            for e in events {
+                if e is .Error { .. } {
+                    emitted_error = true
+                }
+                on_event(e)
+            }
+            if st.done {
+                break
+            }
+        } else {
+            break
+        }
+    }
+    let result = bloodharness.wire_codex.CodexStream.finish(st)
+    if result.error is .Some(err) && !emitted_error {
+        on_event(bloodharness.types.StreamEvent.Error {
+            message: bloodharness.types.ProviderError.message(err),
+            retryable: bloodharness.types.ProviderError.is_retryable(err),
+            overflow: bloodharness.types.ProviderError.is_overflow(err),
+        })
+    }
+    on_event(bloodharness.types.StreamEvent.Done { stop: result.stop })
+    result
+}
+
+pub layer HttpProvider: Provider needs { http.Client, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.sys.Fs, std.sys.Env, std.tasks.Tasks } {
     fn stream(req: bloodharness.types.ChatRequest, cancel: Option<std.tasks.CancelToken>, on_event: bloodharness.types.StreamEvent -> ()) -> bloodharness.types.ChatResult fails { bloodharness.types.ProviderError } {
-        fail bloodharness.types.ProviderError.Protocol { message: "HttpProvider is not implemented yet (Wave 2 S1)" }
+        let auth = bloodharness.auth.resolve(req.provider, req.options)?
+        let wire = match req.provider {
+            .OpenAi => bloodharness.wire_openai.build_request(req, auth),
+            .Anthropic => bloodharness.wire_anthropic.build_request(req, auth),
+            .OpenAiCodex => bloodharness.wire_codex.build_request(req, auth),
+        }
+        let creq = build_http_request(wire)?
+        let cfg = http.StreamConfig {
+            allow_http: req.options.allow_insecure_http,
+            allow_private_ips: req.options.allow_insecure_http,
+            max_body_bytes: .None,
+        }
+        let stream: http.HttpStream = try {
+            http.HttpStream.open(creq, cfg)?
+        } catch {
+            e => {
+                fail bloodharness.types.ProviderError.Network { message: "stream open failed: ${std.text.show(e)}" }
+            },
+        }
+        defer http.HttpStream.close(move stream)
+        let status = http.HttpStream.status(stream).to_u64()
+        if status < 200 || status >= 300 {
+            let body: str = try { http.HttpStream.read_all_text(mut stream)? } catch {
+                http.ClientError.Request { .. } | http.ClientError.Response { .. } => "",
+            }
+            fail from_http(status, body)
+        }
+        on_event(bloodharness.types.StreamEvent.Start { model: req.model.clone() })
+        match req.provider {
+            .OpenAi => run_openai_stream(mut stream, cancel, on_event)?,
+            .Anthropic => run_anthropic_stream(mut stream, cancel, on_event)?,
+            .OpenAiCodex => run_codex_stream(mut stream, cancel, on_event)?,
+        }
     }
 }
 

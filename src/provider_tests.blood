@@ -1,9 +1,94 @@
-// Tests for bloodharness.provider: StubProvider streaming, retry backoff and HTTP error
-// classification.
+// Tests for bloodharness.provider: StubProvider streaming, retry backoff, HTTP error
+// classification, and HttpProvider against an in-process loopback http.App server.
 
 namespace bloodharness.provider_tests
 
-priv fn req() -> bloodharness.types.ChatRequest {
+priv const OPENAI_SSE: str = r#"data: {"id":"c1","model":"mock","choices":[{"index":0,"delta":{"content":"Hi"},"finish_reason":null}]}
+
+data: {"id":"c1","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"read","arguments":"{\"path\":\"a.txt\"}"}}]},"finish_reason":null}]}
+
+data: {"id":"c1","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
+
+data: {"id":"c1","choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5,"prompt_tokens_details":{"cached_tokens":2}}}
+
+data: [DONE]
+
+"#
+
+priv const ANTHROPIC_SSE: str = r#"event: message_start
+data: {"type":"message_start","message":{"id":"msg_1","model":"claude-mock","usage":{"input_tokens":12,"cache_read_input_tokens":2,"cache_creation_input_tokens":0}}}
+
+event: content_block_start
+data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hello"}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":0}
+
+event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":4}}
+
+event: message_stop
+data: {"type":"message_stop"}
+
+"#
+
+priv const CODEX_SSE: str = r#"event: response.created
+data: {"type":"response.created","response":{"id":"resp_1","model":"gpt-mock"}}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","delta":"Codex hi"}
+
+event: response.completed
+data: {"type":"response.completed","response":{"id":"resp_1","usage":{"input_tokens":8,"output_tokens":3,"total_tokens":11},"output":[{"type":"message","role":"assistant"}]}}
+
+"#
+
+priv layer MockApp: http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Post, "/v1/chat/completions", 0)?
+        b.add(.Post, "/v1/messages", 1)?
+        b.add(.Post, "/responses", 2)?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(r) {
+            return r
+        }
+        let id = req.route_id()
+        if id == 0 {
+            if req.header("authorization") != .Some("Bearer sk-test") {
+                return http.Response.text(401, "missing auth")
+            }
+            return http.Response.text(200, OPENAI_SSE.clone()).with_content_type("text/event-stream")
+        }
+        if id == 1 {
+            if req.header("x-api-key") != .Some("sk-ant-test") {
+                return http.Response.text(401, "missing key")
+            }
+            return http.Response.text(200, ANTHROPIC_SSE.clone()).with_content_type("text/event-stream")
+        }
+        if req.header("chatgpt-account-id") != .Some("acct_1") {
+            return http.Response.text(401, "missing account")
+        }
+        http.Response.text(200, CODEX_SSE.clone()).with_content_type("text/event-stream")
+    }
+}
+
+priv layer ErrorApp: http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Post, "/v1/chat/completions", 0)?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(r) {
+            return r
+        }
+        http.Response.text(401, "bad key")
+    }
+}
+
+fn req() -> bloodharness.types.ChatRequest {
     bloodharness.types.ChatRequest {
         provider: .OpenAi,
         model: "mock",
@@ -11,6 +96,30 @@ priv fn req() -> bloodharness.types.ChatRequest {
         messages: Vec.new(),
         tools: Vec.new(),
         options: bloodharness.types.ProviderOptions.new(),
+    }
+}
+
+fn chat_req(provider: bloodharness.types.ProviderKind, model: str, base_url: str, session_id: str) -> bloodharness.types.ChatRequest {
+    let msgs = Vec.new<bloodharness.types.Message>()
+    msgs.push(bloodharness.types.Message.user("hi"))
+    bloodharness.types.ChatRequest {
+        provider: provider,
+        model: model.clone(),
+        system: "sys",
+        messages: msgs,
+        tools: Vec.new(),
+        options: bloodharness.types.ProviderOptions.for_base_url(base_url, session_id),
+    }
+}
+
+fn stop_code(s: bloodharness.types.StopReason) -> u64 {
+    match s {
+        .Pending => 0,
+        .Stop => 1,
+        .Length => 2,
+        .ToolUse => 3,
+        .Error => 4,
+        .Aborted => 5,
     }
 }
 
@@ -53,7 +162,7 @@ test "stub provider fails before stream when asked" {
     provide { bloodharness.provider.StubProvider(reply) } {
         let failed = false
         try {
-            let _ = bloodharness.provider.Provider.stream(req(), .None, { ev => () })?;
+            let _ = bloodharness.provider.Provider.stream(req(), .None, { _ => () })?;
         } catch {
             bloodharness.types.ProviderError.Network { message } => {
                 assert message == "down"
@@ -85,4 +194,256 @@ test "http errors classify auth, retryable and overflow" {
     let e400 = bloodharness.provider.from_http(400, "invalid tool schema")
     assert !bloodharness.types.ProviderError.is_retryable(e400)
     assert !bloodharness.types.ProviderError.is_overflow(e400)
+}
+
+test "http provider reports missing auth before opening a stream" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Clock.Fixed,
+        http.Client.Stub(.empty()),
+        http.TlsNone,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Dns.Live,
+        http.DnsLookup,
+        std.tasks.PoolTasks,
+    } {
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/cfg")
+        provide { bloodharness.provider.HttpProvider } {
+            let r = chat_req(.OpenAi, "mock", "http://127.0.0.1:1/v1", "sess")
+            let auth_failed = false
+            try {
+                let _ = bloodharness.provider.Provider.stream(r, .None, { _ => () })?;
+            } catch {
+                bloodharness.types.ProviderError.Auth { .. } => auth_failed = true,
+                _ => (),
+            }
+            assert auth_failed
+        }
+    }
+}
+
+test "http provider streams all three providers over loopback" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Clock.Live,
+        http.Client.Stub(.empty()),
+        http.TlsNone,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Dns.Live,
+        http.DnsLookup,
+        std.tasks.PoolTasks,
+    } {
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/cfg")
+        std.sys.Env.Test.set("OPENAI_API_KEY", "sk-test")
+        std.sys.Env.Test.set("ANTHROPIC_API_KEY", "sk-ant-test")
+        bloodharness.auth.set_credential(.OpenAiCodex, bloodharness.auth.StoredCredential.oauth("tok", "", 0, "acct_1", "cid"))?
+        let listener = http.listen(0)?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let port = std.sys.Net.local_port(listener)?
+        let done = std.sync.Atomic.new<bool>(false)
+        let openai_text = std.sync.Atomic.new<u64>(0)
+        let openai_stop = std.sync.Atomic.new<u64>(0)
+        let openai_calls = std.sync.Atomic.new<u64>(0)
+        let openai_usage = std.sync.Atomic.new<u64>(0)
+        let anthropic_text = std.sync.Atomic.new<u64>(0)
+        let anthropic_stop = std.sync.Atomic.new<u64>(0)
+        let anthropic_usage = std.sync.Atomic.new<u64>(0)
+        let codex_text = std.sync.Atomic.new<u64>(0)
+        let codex_stop = std.sync.Atomic.new<u64>(0)
+        let codex_usage = std.sync.Atomic.new<u64>(0)
+        let errors = std.sync.Atomic.new<u64>(0)
+        let events = std.sync.Atomic.new<u64>(0)
+        provide { bloodharness.provider.HttpProvider } {
+            scope {
+                let client = fork {
+                    defer std.sync.Atomic.store(done, true, std.sync.Ordering.Release)
+                    let base = "http://127.0.0.1:${port}"
+                    let req_o = chat_req(.OpenAi, "mock", "${base}/v1", "sess")
+                    let r_o: Option<bloodharness.types.ChatResult> = try {
+                        .Some(bloodharness.provider.Provider.stream(req_o, .None, { _ => { let _ = events.fetch_add(1, std.sync.Ordering.AcqRel) } })?)
+                    } catch {
+                        _ => .None,
+                    }
+                    if r_o is .Some(r) {
+                        let _ = openai_text.store(r.message.text().len(), std.sync.Ordering.Release)
+                        let _ = openai_stop.store(stop_code(r.stop), std.sync.Ordering.Release)
+                        let _ = openai_calls.store(r.message.tool_calls().len(), std.sync.Ordering.Release)
+                        let _ = openai_usage.store(r.usage.total, std.sync.Ordering.Release)
+                    } else {
+                        let _ = errors.fetch_add(1, std.sync.Ordering.AcqRel)
+                    }
+                    let req_a = chat_req(.Anthropic, "claude-mock", base, "sess")
+                    let r_a: Option<bloodharness.types.ChatResult> = try {
+                        .Some(bloodharness.provider.Provider.stream(req_a, .None, { _ => { let _ = events.fetch_add(1, std.sync.Ordering.AcqRel) } })?)
+                    } catch {
+                        _ => .None,
+                    }
+                    if r_a is .Some(r) {
+                        let _ = anthropic_text.store(r.message.text().len(), std.sync.Ordering.Release)
+                        let _ = anthropic_stop.store(stop_code(r.stop), std.sync.Ordering.Release)
+                        let _ = anthropic_usage.store(r.usage.total, std.sync.Ordering.Release)
+                    } else {
+                        let _ = errors.fetch_add(1, std.sync.Ordering.AcqRel)
+                    }
+                    let req_c = chat_req(.OpenAiCodex, "gpt-mock", base, "sess")
+                    let r_c: Option<bloodharness.types.ChatResult> = try {
+                        .Some(bloodharness.provider.Provider.stream(req_c, .None, { _ => { let _ = events.fetch_add(1, std.sync.Ordering.AcqRel) } })?)
+                    } catch {
+                        _ => .None,
+                    }
+                    if r_c is .Some(r) {
+                        let _ = codex_text.store(r.message.text().len(), std.sync.Ordering.Release)
+                        let _ = codex_stop.store(stop_code(r.stop), std.sync.Ordering.Release)
+                        let _ = codex_usage.store(r.usage.total, std.sync.Ordering.Release)
+                    } else {
+                        let _ = errors.fetch_add(1, std.sync.Ordering.AcqRel)
+                    }
+                }
+                let serve_failed = false
+                try {
+                    provide { MockApp } {
+                        http.serve_on(listener, http.ServeOptions { tick_ms: .Some(2), drain_ms: 200 }, |_ms: u64| -> http.TickAction {
+                            if std.sync.Atomic.load(done, std.sync.Ordering.Acquire) { http.TickAction.Stop } else { http.TickAction.Continue }
+                        })?
+                    }
+                } catch {
+                    _ => serve_failed = true,
+                }
+                let _ = std.tasks.Task.join_ok(move client)
+                assert !serve_failed
+            }
+        }
+        assert std.sync.Atomic.load(errors, std.sync.Ordering.Acquire) == 0
+        assert std.sync.Atomic.load(openai_text, std.sync.Ordering.Acquire) == 2
+        assert std.sync.Atomic.load(openai_stop, std.sync.Ordering.Acquire) == 1
+        assert std.sync.Atomic.load(openai_calls, std.sync.Ordering.Acquire) == 1
+        assert std.sync.Atomic.load(openai_usage, std.sync.Ordering.Acquire) == 15
+        assert std.sync.Atomic.load(anthropic_text, std.sync.Ordering.Acquire) == 5
+        assert std.sync.Atomic.load(anthropic_stop, std.sync.Ordering.Acquire) == 1
+        assert std.sync.Atomic.load(anthropic_usage, std.sync.Ordering.Acquire) == 18
+        assert std.sync.Atomic.load(codex_text, std.sync.Ordering.Acquire) == 8
+        assert std.sync.Atomic.load(codex_stop, std.sync.Ordering.Acquire) == 1
+        assert std.sync.Atomic.load(codex_usage, std.sync.Ordering.Acquire) == 11
+        assert std.sync.Atomic.load(events, std.sync.Ordering.Acquire) == 16
+    }
+}
+
+test "http provider maps non-2xx status to provider error" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Clock.Live,
+        http.Client.Stub(.empty()),
+        http.TlsNone,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Dns.Live,
+        http.DnsLookup,
+        std.tasks.PoolTasks,
+    } {
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/cfg")
+        std.sys.Env.Test.set("OPENAI_API_KEY", "sk-bad")
+        let listener = http.listen(0)?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let port = std.sys.Net.local_port(listener)?
+        let done = std.sync.Atomic.new<bool>(false)
+        let auth_err = std.sync.Atomic.new<u64>(0)
+        let other_err = std.sync.Atomic.new<u64>(0)
+        provide { bloodharness.provider.HttpProvider } {
+            scope {
+                let client = fork {
+                    defer std.sync.Atomic.store(done, true, std.sync.Ordering.Release)
+                    let r = chat_req(.OpenAi, "mock", "http://127.0.0.1:${port}/v1", "sess")
+                    try {
+                        let _ = bloodharness.provider.Provider.stream(r, .None, { _ => () })?;
+                    } catch {
+                        bloodharness.types.ProviderError.Auth { .. } => { let _ = auth_err.fetch_add(1, std.sync.Ordering.AcqRel) },
+                        _ => { let _ = other_err.fetch_add(1, std.sync.Ordering.AcqRel) },
+                    }
+                }
+                let serve_failed = false
+                try {
+                    provide { ErrorApp } {
+                        http.serve_on(listener, http.ServeOptions { tick_ms: .Some(2), drain_ms: 200 }, |_ms: u64| -> http.TickAction {
+                            if std.sync.Atomic.load(done, std.sync.Ordering.Acquire) { http.TickAction.Stop } else { http.TickAction.Continue }
+                        })?
+                    }
+                } catch {
+                    _ => serve_failed = true,
+                }
+                let _ = std.tasks.Task.join_ok(move client)
+                assert !serve_failed
+            }
+        }
+        assert std.sync.Atomic.load(auth_err, std.sync.Ordering.Acquire) == 1
+        assert std.sync.Atomic.load(other_err, std.sync.Ordering.Acquire) == 0
+    }
+}
+
+test "http provider aborts when the cancel token is already cancelled" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Clock.Live,
+        http.Client.Stub(.empty()),
+        http.TlsNone,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Dns.Live,
+        http.DnsLookup,
+        std.tasks.PoolTasks,
+    } {
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/cfg")
+        std.sys.Env.Test.set("OPENAI_API_KEY", "sk-test")
+        let listener = http.listen(0)?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let port = std.sys.Net.local_port(listener)?
+        let done = std.sync.Atomic.new<bool>(false)
+        let aborted = std.sync.Atomic.new<u64>(0)
+        let done_aborted = std.sync.Atomic.new<u64>(0)
+        let errors = std.sync.Atomic.new<u64>(0)
+        provide { bloodharness.provider.HttpProvider } {
+            scope {
+                let client = fork {
+                    defer std.sync.Atomic.store(done, true, std.sync.Ordering.Release)
+                    let src = std.tasks.CancelSource.new()
+                    let tok = src.token()
+                    src.cancel()
+                    let r = chat_req(.OpenAi, "mock", "http://127.0.0.1:${port}/v1", "sess")
+                    let saw_done = false
+                    try {
+                        let res = bloodharness.provider.Provider.stream(r, .Some(tok), { ev => if ev is .Done { stop } { if stop == .Aborted { saw_done = true } } })?;
+                        if res.stop == .Aborted && res.error is .Some(.Aborted) {
+                            let _ = aborted.fetch_add(1, std.sync.Ordering.AcqRel)
+                        }
+                    } catch {
+                        _ => { let _ = errors.fetch_add(1, std.sync.Ordering.AcqRel) },
+                    }
+                    if saw_done {
+                        let _ = done_aborted.fetch_add(1, std.sync.Ordering.AcqRel)
+                    }
+                    std.tasks.CancelSource.close(move src)
+                }
+                let serve_failed = false
+                try {
+                    provide { MockApp } {
+                        http.serve_on(listener, http.ServeOptions { tick_ms: .Some(2), drain_ms: 200 }, |_ms: u64| -> http.TickAction {
+                            if std.sync.Atomic.load(done, std.sync.Ordering.Acquire) { http.TickAction.Stop } else { http.TickAction.Continue }
+                        })?
+                    }
+                } catch {
+                    _ => serve_failed = true,
+                }
+                let _ = std.tasks.Task.join_ok(move client)
+                assert !serve_failed
+            }
+        }
+        assert std.sync.Atomic.load(errors, std.sync.Ordering.Acquire) == 0
+        assert std.sync.Atomic.load(aborted, std.sync.Ordering.Acquire) == 1
+        assert std.sync.Atomic.load(done_aborted, std.sync.Ordering.Acquire) == 1
+    }
 }

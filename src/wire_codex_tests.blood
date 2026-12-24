@@ -1,6 +1,98 @@
-// Tests for bloodharness.wire_codex: endpoint resolution and empty-stream finish.
+// Tests for bloodharness.wire_codex: endpoint resolution, Responses request JSON shape,
+// response.* SSE events, function-call accumulation, usage mapping and failure mapping.
 
 namespace bloodharness.wire_codex_tests
+
+fn jstr(v: std.json.Value, key: str) -> str {
+    match v.get_view(key) {
+        .Some(x) => x.as_str() ?? "",
+        .None => "",
+    }
+}
+
+fn ju64(v: std.json.Value, key: str) -> u64 {
+    match v.get_view(key) {
+        .Some(x) => x.as_u64() ?? 0,
+        .None => 0,
+    }
+}
+
+fn jbool(v: std.json.Value, key: str) -> bool {
+    match v.get_view(key) {
+        .Some(x) => x.as_bool() ?? false,
+        .None => false,
+    }
+}
+
+fn jobj(v: std.json.Value, key: str) -> std.json.Value {
+    match v.get_view(key) {
+        .Some(x) => x.to_owned(),
+        .None => std.json.Value.Null,
+    }
+}
+
+fn jidx(v: std.json.Value, i: u64) -> std.json.Value {
+    match v.at_view(i) {
+        .Some(x) => x.to_owned(),
+        .None => std.json.Value.Null,
+    }
+}
+
+fn has_key(v: std.json.Value, key: str) -> bool {
+    v.get_view(key) is .Some(_)
+}
+
+fn header(w: bloodharness.types.WireRequest, name: str) -> str {
+    for h in w.headers {
+        if h.0 == name {
+            return h.1.clone()
+        }
+    }
+    ""
+}
+
+fn codex_auth() -> bloodharness.types.ProviderAuth {
+    bloodharness.types.ProviderAuth {
+        kind: "oauth",
+        api_key: "",
+        access_token: "tok",
+        refresh_token: "ref",
+        expires_at_ms: 0,
+        account_id: "acct_123",
+        client_id: "cid",
+        base_url: "",
+    }
+}
+
+fn sample_req() -> bloodharness.types.ChatRequest {
+    let msgs = Vec.new<bloodharness.types.Message>()
+    msgs.push(bloodharness.types.Message.user("hello"))
+    let blocks = Vec.new<bloodharness.types.Block>()
+    blocks.push(bloodharness.types.Block.text("hi"))
+    blocks.push(bloodharness.types.Block.thinking("secret"))
+    blocks.push(bloodharness.types.Block.tool_call("call_1", "read", "{\"path\":\"a\"}"))
+    msgs.push(bloodharness.types.Message.assistant(blocks))
+    let results = Vec.new<bloodharness.types.Block>()
+    results.push(bloodharness.types.Block.tool_result("call_1", "read", "ok", false))
+    msgs.push(bloodharness.types.Message.tool(results))
+    let only_call = Vec.new<bloodharness.types.Block>()
+    only_call.push(bloodharness.types.Block.tool_call("call_2", "bash", "{}"))
+    msgs.push(bloodharness.types.Message.assistant(only_call))
+    let tools = Vec.new<bloodharness.types.ToolSpec>()
+    let params = std.json.Value.parse(r#"{"type":"object","properties":{"path":{"type":"string"}}}"#) ?? std.json.Value.Null
+    tools.push(bloodharness.types.ToolSpec { name: "read", description: "Read a file", parameters: params })
+    let opts = bloodharness.types.ProviderOptions.for_base_url("http://127.0.0.1:8765", "sess_1")
+    opts.max_tokens = 4096
+    opts.temperature = .Some(0.3)
+    bloodharness.types.ChatRequest {
+        provider: .OpenAiCodex,
+        model: "gpt-5-codex",
+        system: "sys",
+        messages: msgs,
+        tools: tools,
+        options: opts,
+    }
+}
 
 test "codex endpoint joins base and responses" {
     assert bloodharness.wire_codex.endpoint("") == "https://chatgpt.com/backend-api/codex/responses"
@@ -14,4 +106,278 @@ test "codex empty stream finishes with stop" {
     let r = bloodharness.wire_codex.CodexStream.finish(s)
     assert r.stop == .Stop
     assert r.message.content.len() == 0
+}
+
+test "codex request json maps input items headers and tools" {
+    let req = sample_req()
+    let w = bloodharness.wire_codex.build_request(req, codex_auth())
+    assert w.url == "http://127.0.0.1:8765/responses"
+    assert header(w, "Content-Type") == "application/json"
+    assert header(w, "Accept") == "text/event-stream"
+    assert header(w, "Authorization") == "Bearer tok"
+    assert header(w, "chatgpt-account-id") == "acct_123"
+    assert header(w, "OpenAI-Beta") == "responses=experimental"
+    assert header(w, "originator") == "bloodharness"
+    assert header(w, "session-id") == "sess_1"
+    assert header(w, "x-client-request-id") == "sess_1"
+    let v = std.json.Value.parse(w.body)?
+    assert jstr(v, "model") == "gpt-5-codex"
+    assert !jbool(v, "store")
+    assert jbool(v, "stream")
+    assert jstr(jobj(v, "text"), "verbosity") == "low"
+    let inc = jobj(v, "include")
+    assert inc.len() == 1
+    if jidx(inc, 0) is .Str { value } {
+        assert value == "reasoning.encrypted_content"
+    } else {
+        assert false
+    }
+    assert jstr(v, "prompt_cache_key") == "sess_1"
+    assert jstr(v, "tool_choice") == "auto"
+    assert jbool(v, "parallel_tool_calls")
+    assert ju64(v, "max_output_tokens") == 4096
+    assert has_key(v, "temperature")
+    let tools = jobj(v, "tools")
+    assert tools.len() == 1
+    let t0 = jidx(tools, 0)
+    assert jstr(t0, "type") == "function"
+    assert jstr(t0, "name") == "read"
+    assert jstr(t0, "description") == "Read a file"
+    assert jstr(jobj(t0, "parameters"), "type") == "object"
+    let input = jobj(v, "input")
+    assert input.len() == 6
+    let i0 = jidx(input, 0)
+    assert jstr(i0, "type") == "message"
+    assert jstr(i0, "role") == "developer"
+    assert jstr(jidx(jobj(i0, "content"), 0), "type") == "input_text"
+    assert jstr(jidx(jobj(i0, "content"), 0), "text") == "sys"
+    let i1 = jidx(input, 1)
+    assert jstr(i1, "role") == "user"
+    assert jstr(jidx(jobj(i1, "content"), 0), "text") == "hello"
+    let i2 = jidx(input, 2)
+    assert jstr(i2, "type") == "message"
+    assert jstr(i2, "role") == "assistant"
+    assert jstr(jidx(jobj(i2, "content"), 0), "type") == "output_text"
+    assert jstr(jidx(jobj(i2, "content"), 0), "text") == "hi"
+    let i3 = jidx(input, 3)
+    assert jstr(i3, "type") == "function_call"
+    assert jstr(i3, "call_id") == "call_1"
+    assert jstr(i3, "name") == "read"
+    assert jstr(i3, "arguments") == "{\"path\":\"a\"}"
+    let i4 = jidx(input, 4)
+    assert jstr(i4, "type") == "function_call_output"
+    assert jstr(i4, "call_id") == "call_1"
+    assert jstr(i4, "output") == "ok"
+    let i5 = jidx(input, 5)
+    assert jstr(i5, "type") == "function_call"
+    assert jstr(i5, "call_id") == "call_2"
+    assert jstr(i5, "name") == "bash"
+}
+
+test "codex request omits session tools and temperature when unset" {
+    let req = sample_req()
+    req.tools = Vec.new()
+    req.options.temperature = .None
+    req.options.session_id = ""
+    let w = bloodharness.wire_codex.build_request(req, codex_auth())
+    assert header(w, "session-id") == ""
+    assert header(w, "x-client-request-id") == ""
+    assert header(w, "chatgpt-account-id") == "acct_123"
+    let v = std.json.Value.parse(w.body)?
+    assert !has_key(v, "prompt_cache_key")
+    assert !has_key(v, "tools")
+    assert !has_key(v, "tool_choice")
+    assert !has_key(v, "parallel_tool_calls")
+    assert !has_key(v, "temperature")
+}
+
+test "codex sse streams function call and completed usage" {
+    let s = bloodharness.wire_codex.CodexStream.new()
+    let e0 = bloodharness.wire_codex.CodexStream.feed(mut s, "response.created", r#"{"type":"response.created","response":{"id":"resp_1","model":"gpt-5-codex"}}"#)
+    assert e0.len() == 0
+    assert s.response_id == "resp_1"
+    assert s.model == "gpt-5-codex"
+    let e1 = bloodharness.wire_codex.CodexStream.feed(mut s, "response.output_item.added", r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"read","arguments":""}}"#)
+    assert e1.len() == 1
+    if e1[0] is .ToolCallStart { index, id, name } {
+        assert index == 0
+        assert id == "call_1"
+        assert name == "read"
+    } else {
+        assert false
+    }
+    let e2 = bloodharness.wire_codex.CodexStream.feed(mut s, "response.function_call_arguments.delta", r#"{"type":"response.function_call_arguments.delta","output_index":0,"item_id":"fc_1","delta":"{\"path\":"}"#)
+    assert e2.len() == 1
+    if e2[0] is .ToolCallDelta { index, arguments } {
+        assert index == 0
+        assert arguments == "{\"path\":"
+    } else {
+        assert false
+    }
+    let e3 = bloodharness.wire_codex.CodexStream.feed(mut s, "response.function_call_arguments.delta", r#"{"type":"response.function_call_arguments.delta","output_index":0,"item_id":"fc_1","delta":"\"a\"}"}"#)
+    if e3[0] is .ToolCallDelta { arguments, .. } {
+        assert arguments == "\"a\"}"
+    } else {
+        assert false
+    }
+    let e4 = bloodharness.wire_codex.CodexStream.feed(mut s, "response.function_call_arguments.done", r#"{"type":"response.function_call_arguments.done","output_index":0,"item_id":"fc_1"}"#)
+    assert e4.len() == 1
+    if e4[0] is .ToolCallEnd { index } {
+        assert index == 0
+    } else {
+        assert false
+    }
+    let e5 = bloodharness.wire_codex.CodexStream.feed(mut s, "response.output_item.done", r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"read","arguments":"{\"path\":\"a\"}"}}"#)
+    assert e5.len() == 0
+    let e6 = bloodharness.wire_codex.CodexStream.feed(mut s, "response.completed", r#"{"type":"response.completed","response":{"id":"resp_1","usage":{"input_tokens":100,"output_tokens":30,"total_tokens":130,"input_tokens_details":{"cached_tokens":40},"output_tokens_details":{"reasoning_tokens":10}},"output":[{"type":"function_call","id":"fc_1","call_id":"call_1","name":"read","arguments":"{\"path\":\"a\"}"}]}}"#)
+    assert e6.len() == 1
+    if e6[0] is .Usage { usage } {
+        assert usage.input == 60
+        assert usage.output == 30
+        assert usage.cache_read == 40
+        assert usage.cache_write == 0
+        assert usage.total == 130
+    } else {
+        assert false
+    }
+    assert s.done
+    let r = bloodharness.wire_codex.CodexStream.finish(s)
+    assert r.stop == .ToolUse
+    assert r.response_id == "resp_1"
+    let calls = r.message.tool_calls()
+    assert calls.len() == 1
+    assert calls[0].id == "call_1"
+    assert calls[0].name == "read"
+    assert calls[0].arguments == "{\"path\":\"a\"}"
+    assert r.usage.total == 130
+}
+
+test "codex sse streams text and reasoning and stops without tool calls" {
+    let s = bloodharness.wire_codex.CodexStream.new()
+    let e1 = bloodharness.wire_codex.CodexStream.feed(mut s, "response.output_text.delta", r#"{"type":"response.output_text.delta","delta":"Hel"}"#)
+    if e1[0] is .TextDelta { text } {
+        assert text == "Hel"
+    } else {
+        assert false
+    }
+    let e2 = bloodharness.wire_codex.CodexStream.feed(mut s, "response.output_text.delta", r#"{"type":"response.output_text.delta","delta":"lo"}"#)
+    if e2[0] is .TextDelta { text } {
+        assert text == "lo"
+    } else {
+        assert false
+    }
+    let e3 = bloodharness.wire_codex.CodexStream.feed(mut s, "response.reasoning_summary_text.delta", r#"{"type":"response.reasoning_summary_text.delta","delta":"think"}"#)
+    if e3[0] is .ThinkingDelta { text } {
+        assert text == "think"
+    } else {
+        assert false
+    }
+    let e4 = bloodharness.wire_codex.CodexStream.feed(mut s, "response.reasoning_text.delta", r#"{"type":"response.reasoning_text.delta","delta":"ing"}"#)
+    if e4[0] is .ThinkingDelta { text } {
+        assert text == "ing"
+    } else {
+        assert false
+    }
+    let e5 = bloodharness.wire_codex.CodexStream.feed(mut s, "response.completed", r#"{"type":"response.completed","response":{"id":"resp_2","usage":{"input_tokens":10,"output_tokens":5,"total_tokens":15},"output":[{"type":"message","role":"assistant"}]}}"#)
+    assert e5.len() == 1
+    assert s.done
+    let r = bloodharness.wire_codex.CodexStream.finish(s)
+    assert r.stop == .Stop
+    assert r.message.text() == "Hello"
+    assert r.message.thinking() == "thinking"
+    assert r.usage.input == 10
+    assert r.usage.output == 5
+    assert r.usage.total == 15
+}
+
+test "codex incomplete maps max output tokens to length" {
+    let s = bloodharness.wire_codex.CodexStream.new()
+    let e = bloodharness.wire_codex.CodexStream.feed(mut s, "response.incomplete", r#"{"type":"response.incomplete","response":{"id":"resp_3","incomplete_details":{"reason":"max_output_tokens"},"usage":{"input_tokens":20,"output_tokens":8,"total_tokens":28}}}"#)
+    assert e.len() == 1
+    assert s.done
+    let r = bloodharness.wire_codex.CodexStream.finish(s)
+    assert r.stop == .Length
+    assert r.usage.total == 28
+
+    let s2 = bloodharness.wire_codex.CodexStream.new()
+    let _ = bloodharness.wire_codex.CodexStream.feed(mut s2, "response.incomplete", r#"{"type":"response.incomplete","response":{"id":"resp_4","incomplete_details":{"reason":"content_filter"},"usage":{"input_tokens":20,"output_tokens":8,"total_tokens":28}}}"#)
+    let r2 = bloodharness.wire_codex.CodexStream.finish(s2)
+    assert r2.stop == .Stop
+}
+
+test "codex failed and error events classify retryable and protocol errors" {
+    let s = bloodharness.wire_codex.CodexStream.new()
+    let e = bloodharness.wire_codex.CodexStream.feed(mut s, "response.failed", r#"{"type":"response.failed","response":{"error":{"message":"The model is overloaded"}}}"#)
+    assert e.len() == 1
+    if e[0] is .Error { retryable, overflow, .. } {
+        assert retryable
+        assert !overflow
+    } else {
+        assert false
+    }
+    assert s.done
+    assert bloodharness.types.ProviderError.is_retryable(s.error ?? bloodharness.types.ProviderError.Aborted)
+    let r = bloodharness.wire_codex.CodexStream.finish(s)
+    assert r.stop == .Error
+
+    let s2 = bloodharness.wire_codex.CodexStream.new()
+    let e2 = bloodharness.wire_codex.CodexStream.feed(mut s2, "response.failed", r#"{"type":"response.failed","response":{"error":{"message":"bad request"}}}"#)
+    if e2[0] is .Error { retryable, .. } {
+        assert !retryable
+    } else {
+        assert false
+    }
+    assert s2.error is .Some(.Protocol { .. })
+
+    let s3 = bloodharness.wire_codex.CodexStream.new()
+    let e3 = bloodharness.wire_codex.CodexStream.feed(mut s3, "error", r#"{"type":"error","message":"boom"}"#)
+    assert e3.len() == 1
+    if e3[0] is .Error { retryable, .. } {
+        assert !retryable
+    } else {
+        assert false
+    }
+    assert s3.done
+    assert s3.error is .Some(.Protocol { .. })
+}
+
+test "codex output item added with initial arguments and done without added" {
+    let s = bloodharness.wire_codex.CodexStream.new()
+    let e = bloodharness.wire_codex.CodexStream.feed(mut s, "response.output_item.added", r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","call_id":"call_9","name":"read","arguments":"{\"path\":\"b\"}"}}"#)
+    assert e.len() == 2
+    assert e[0] is .ToolCallStart { .. }
+    assert e[1] is .ToolCallDelta { .. }
+    let r = bloodharness.wire_codex.CodexStream.finish(s)
+    let calls = r.message.tool_calls()
+    assert calls.len() == 1
+    assert calls[0].arguments == "{\"path\":\"b\"}"
+
+    let s2 = bloodharness.wire_codex.CodexStream.new()
+    let e2 = bloodharness.wire_codex.CodexStream.feed(mut s2, "response.output_item.done", r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","call_id":"call_7","name":"bash","arguments":"{}"}}"#)
+    assert e2.len() == 2
+    assert e2[0] is .ToolCallStart { .. }
+    assert e2[1] is .ToolCallEnd { .. }
+    let r2 = bloodharness.wire_codex.CodexStream.finish(s2)
+    assert r2.stop == .ToolUse
+    let calls2 = r2.message.tool_calls()
+    assert calls2.len() == 1
+    assert calls2[0].id == "call_7"
+    assert calls2[0].name == "bash"
+}
+
+test "codex invalid json and type fallback dispatch" {
+    let s = bloodharness.wire_codex.CodexStream.new()
+    let e = bloodharness.wire_codex.CodexStream.feed(mut s, "response.output_text.delta", "{bad")
+    assert e.len() == 1
+    assert e[0] is .Error { retryable, .. } && !retryable
+    assert s.error is .Some(.Protocol { .. })
+
+    let s2 = bloodharness.wire_codex.CodexStream.new()
+    let e2 = bloodharness.wire_codex.CodexStream.feed(mut s2, "message", r#"{"type":"response.output_text.delta","delta":"x"}"#)
+    assert e2.len() == 1
+    if e2[0] is .TextDelta { text } {
+        assert text == "x"
+    } else {
+        assert false
+    }
 }
