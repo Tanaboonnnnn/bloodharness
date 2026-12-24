@@ -75,3 +75,201 @@ test "summarize calls the provider and returns the summary" {
         assert summary.contains("Ship the harness.")
     }
 }
+
+priv fn long_msg(role: str, text: str) -> bloodharness.types.Message {
+    if role == "user" {
+        bloodharness.types.Message.user(text.clone())
+    } else {
+        bloodharness.types.Message.assistant([bloodharness.types.Block.text(text.clone())])
+    }
+}
+
+priv fn call_msg(id: str) -> bloodharness.types.Message {
+    let blocks = Vec.new<bloodharness.types.Block>()
+    blocks.push(bloodharness.types.Block.tool_call(id.clone(), "read", "{\"path\":\"a\"}"))
+    bloodharness.types.Message.assistant(blocks)
+}
+
+priv fn result_msg(id: str, is_error: bool) -> bloodharness.types.Message {
+    let blocks = Vec.new<bloodharness.types.Block>()
+    blocks.push(bloodharness.types.Block.tool_result(id.clone(), "read", "data", is_error))
+    bloodharness.types.Message.tool(blocks)
+}
+
+priv layer CaptureProvider: bloodharness.provider.Provider {
+    fn stream(req: bloodharness.types.ChatRequest, cancel: Option<std.tasks.CancelToken>, on_event: bloodharness.types.StreamEvent -> ()) -> bloodharness.types.ChatResult fails { bloodharness.types.ProviderError } {
+        let text = "sys=${req.system == bloodharness.context.SUMMARY_SYSTEM};tools=${req.tools.len()};max=${req.options.max_tokens};sid=${req.options.session_id};msgs=${req.messages.len()};temp=${req.options.temperature is .None}"
+        on_event(bloodharness.types.StreamEvent.Start { model: req.model.clone() })
+        on_event(bloodharness.types.StreamEvent.TextDelta { text: text.clone() })
+        on_event(bloodharness.types.StreamEvent.Done { stop: .Stop })
+        bloodharness.types.ChatResult {
+            message: bloodharness.types.Message.assistant([bloodharness.types.Block.text(text.clone())]),
+            usage: bloodharness.types.Usage {},
+            stop: .Stop,
+            response_id: "capture",
+            error: .None,
+        }
+    }
+}
+
+test "cut index keeps about 20k recent tokens" {
+    let ms = Vec.new<bloodharness.types.Message>()
+    let t = std.text.repeat("x", 40_000)
+    ms.push(long_msg("user", t.clone()))
+    ms.push(long_msg("assistant", t.clone()))
+    ms.push(long_msg("user", t.clone()))
+    ms.push(long_msg("assistant", t.clone()))
+    ms.push(long_msg("user", t.clone()))
+    ms.push(long_msg("assistant", t.clone()))
+    assert bloodharness.context.cut_index(ms, 20_000) == 4
+    assert bloodharness.context.cut_index(ms, 1) == 5
+    assert bloodharness.context.cut_index(ms, 1_000_000) == 0
+    assert bloodharness.context.cut_index(Vec.new(), 20_000) == 0
+}
+
+test "cut index never cuts at tool results and falls back to last user" {
+    let ms = Vec.new<bloodharness.types.Message>()
+    ms.push(bloodharness.types.Message.user("u0"))
+    ms.push(call_msg("c1"))
+    ms.push(result_msg("c1", false))
+    ms.push(bloodharness.types.Message.user("u1"))
+    ms.push(call_msg("c2"))
+    ms.push(result_msg("c2", false))
+    assert bloodharness.context.cut_index(ms, 1) == 3
+    let no_user = Vec.new<bloodharness.types.Message>()
+    no_user.push(bloodharness.types.Message.assistant([bloodharness.types.Block.text("a")]))
+    no_user.push(result_msg("c1", false))
+    assert bloodharness.context.cut_index(no_user, 1) == 0
+}
+
+test "cut boundaries reject tool messages and tool-call assistants" {
+    let ms = Vec.new<bloodharness.types.Message>()
+    ms.push(bloodharness.types.Message.user("u"))
+    ms.push(call_msg("c1"))
+    ms.push(result_msg("c1", false))
+    ms.push(bloodharness.types.Message.assistant([bloodharness.types.Block.text("a")]))
+    assert bloodharness.context.is_cut_boundary(ms, 0)
+    assert !bloodharness.context.is_cut_boundary(ms, 1)
+    assert !bloodharness.context.is_cut_boundary(ms, 2)
+    assert bloodharness.context.is_cut_boundary(ms, 3)
+    assert !bloodharness.context.is_cut_boundary(ms, 4)
+}
+
+test "serialize messages includes assistant text and tool errors" {
+    let ms = Vec.new<bloodharness.types.Message>()
+    ms.push(bloodharness.types.Message.user("u"))
+    let blocks = Vec.new<bloodharness.types.Block>()
+    blocks.push(bloodharness.types.Block.text("thinking out loud"))
+    blocks.push(bloodharness.types.Block.tool_call("c1", "read", "{\"path\":\"a\"}"))
+    ms.push(bloodharness.types.Message.assistant(blocks))
+    ms.push(result_msg("c1", true))
+    ms.push(bloodharness.types.Message.assistant([bloodharness.types.Block.text("final")]))
+    let text = bloodharness.context.serialize_messages(ms)
+    assert text.contains("[User]: u")
+    assert text.contains("[Assistant]: thinking out loud")
+    assert text.contains("[Assistant tool calls]: read({\"path\":\"a\"})")
+    assert text.contains("[Tool error read]: data")
+    assert text.contains("[Assistant]: final")
+}
+
+test "summary prompt includes previous summary and file lists" {
+    let ms = Vec.new<bloodharness.types.Message>()
+    ms.push(bloodharness.types.Message.user("fix it"))
+    let rf = Vec.new<str>()
+    rf.push("a.blood")
+    rf.push("b.blood")
+    let mf = Vec.new<str>()
+    mf.push("c.blood")
+    let prompt = bloodharness.context.summary_prompt(ms, .Some("old summary"), rf, mf, "focus on tests")
+    assert prompt.contains("<previous_summary>")
+    assert prompt.contains("old summary")
+    assert prompt.contains("Files read: a.blood, b.blood")
+    assert prompt.contains("Files modified: c.blood")
+    assert prompt.contains("Extra instructions: focus on tests")
+    assert prompt.contains("<conversation>")
+    let prompt2 = bloodharness.context.summary_prompt(ms, .None, Vec.new(), Vec.new(), "")
+    assert prompt2.contains("Files read: (none)")
+    assert prompt2.contains("Files modified: (none)")
+    assert !prompt2.contains("<previous_summary>")
+}
+
+test "summarize fails on length, error and empty summaries" {
+    let ms = Vec.new<bloodharness.types.Message>()
+    ms.push(bloodharness.types.Message.user("do the thing"))
+    let length_reply = bloodharness.provider.StubReply {
+        text: "partial",
+        thinking: "",
+        tool_calls: Vec.new(),
+        usage: bloodharness.types.Usage {},
+        stop: .Length,
+        error: .None,
+        fail_with: .None,
+    }
+    provide { bloodharness.provider.StubProvider(length_reply) } {
+        let failed = false
+        try {
+            let _ = bloodharness.context.summarize(.OpenAi, "mock", bloodharness.types.ProviderOptions.new(), ms, .None, Vec.new(), Vec.new(), "")?
+        } catch {
+            e => { failed = bloodharness.types.ProviderError.message(e).contains("compaction summary") },
+        }
+        assert failed
+    }
+    provide { bloodharness.provider.StubProvider(bloodharness.provider.StubReply.text("")) } {
+        let failed = false
+        try {
+            let _ = bloodharness.context.summarize(.OpenAi, "mock", bloodharness.types.ProviderOptions.new(), ms, .None, Vec.new(), Vec.new(), "")?
+        } catch {
+            e => { failed = bloodharness.types.ProviderError.message(e).contains("compaction summary") },
+        }
+        assert failed
+    }
+    let err_reply = bloodharness.provider.StubReply.text("x").with_error(bloodharness.types.ProviderError.Network { message: "down" })
+    provide { bloodharness.provider.StubProvider(err_reply) } {
+        let failed = false
+        try {
+            let _ = bloodharness.context.summarize(.OpenAi, "mock", bloodharness.types.ProviderOptions.new(), ms, .None, Vec.new(), Vec.new(), "")?
+        } catch {
+            e => { failed = bloodharness.types.ProviderError.message(e).contains("compaction summary") },
+        }
+        assert failed
+    }
+    let fail_reply = bloodharness.provider.StubReply.text("x").with_fail(bloodharness.types.ProviderError.Network { message: "down" })
+    provide { bloodharness.provider.StubProvider(fail_reply) } {
+        let network = false
+        try {
+            let _ = bloodharness.context.summarize(.OpenAi, "mock", bloodharness.types.ProviderOptions.new(), ms, .None, Vec.new(), Vec.new(), "")?
+        } catch {
+            e => { network = bloodharness.types.ProviderError.message(e) == "down" },
+        }
+        assert network
+    }
+}
+
+test "summarize sends the summary system prompt and no tools" {
+    provide { CaptureProvider } {
+        let ms = Vec.new<bloodharness.types.Message>()
+        ms.push(bloodharness.types.Message.user("do the thing"))
+        let opts = bloodharness.types.ProviderOptions {
+            base_url: "http://127.0.0.1:8765",
+            max_tokens: 1,
+            temperature: .Some(0.5),
+            session_id: "s1",
+            allow_insecure_http: true,
+        }
+        let summary = bloodharness.context.summarize(.OpenAi, "mock", opts, ms, .None, Vec.new(), Vec.new(), "")?
+        assert summary.contains("sys=true")
+        assert summary.contains("tools=0")
+        assert summary.contains("max=4096")
+        assert summary.contains("sid=s1")
+        assert summary.contains("msgs=1")
+        assert summary.contains("temp=true")
+    }
+}
+
+test "compaction message uses the prefix and context window lookup" {
+    let m = bloodharness.context.compaction_message("## Goal\nx")
+    assert m.role == .User
+    assert m.text().starts_with(bloodharness.types.COMPACTION_PREFIX)
+    assert bloodharness.context.context_window_for("openai", "gpt-5.2") > 0
+    assert bloodharness.context.context_window_for("openai", "no-such-model") == 128000
+}
