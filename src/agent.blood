@@ -1,7 +1,13 @@
-// The agent loop: outer follow-up loop + inner tool-call loop, retries (3 attempts, 2s base
-// exponential backoff capped at 60s, transient errors only), one compact-and-retry on context
-// overflow, max turns, Ctrl-C abort, permissions, and session persistence.
-// Wave 2 (S2) implements run_turn; the spine fixes the state, events and options.
+// The agent loop: outer follow-up loop + inner tool-call loop, retries (3 retries after the
+// initial attempt, 2s base exponential backoff capped at 60s, transient errors only), one
+// compact-and-retry on context overflow, max turns, Ctrl-C abort, permissions, and session
+// persistence.
+//
+// Parallel read-only tools: `std.tasks.par_map` workers may only reach `shareable` services,
+// and `std.sys.Env` is not shareable, so `tools.execute` (which needs Env for bash) cannot be
+// called from a worker. `read` and `ls` (which need only `Fs`) run in parallel via `par_map`
+// calling `tools.read_file`/`tools.list_dir`; `grep`/`glob` and mutating tools run sequentially
+// through `tools.execute`. Results are always assembled in the original call order.
 
 namespace bloodharness.agent
 
@@ -37,6 +43,7 @@ pub enum AgentEvent {
     Done { stop: bloodharness.types.StopReason },
 }
 
+@derive(Copy)
 pub enum Approval {
     Allow,
     Deny,
@@ -59,9 +66,10 @@ pub struct AgentState {
 }
 
 pub fn new_state(options: AgentOptions, session: bloodharness.session.Session, messages: Vec<bloodharness.types.Message>) -> AgentState {
+    let entry_ids = align_entry_ids(session, messages)
     AgentState {
         messages: messages.clone(),
-        entry_ids: Vec.new(),
+        entry_ids: entry_ids,
         session: session.clone(),
         options: options.clone(),
         total_usage: bloodharness.types.Usage {},
@@ -85,9 +93,670 @@ pub fn provider_options(state: AgentState) -> bloodharness.types.ProviderOptions
     }
 }
 
-pub fn run_turn(move state: AgentState, user_text: str, on_event: AgentEvent -> (), approve: bloodharness.types.ToolCall -> Approval) -> AgentState needs { bloodharness.provider.Provider, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks } {
-    on_event(AgentEvent.TurnStart { turn: state.turn + 1 })
-    on_event(AgentEvent.Error { message: "agent loop is not implemented yet (Wave 2 S2)" })
-    on_event(AgentEvent.Done { stop: .Error })
+// Manual `/compact [instructions]`: same algorithm as auto compaction, ignoring the threshold.
+// Emits `Compaction` on success, `Error { message: "nothing to compact" }` when cut == 0, or
+// `Error { message: "compaction failed: ..." }` when the summary call fails.
+pub fn compact(move state: AgentState, instructions: str, on_event: AgentEvent -> ()) -> AgentState needs { bloodharness.provider.Provider, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let outcome = compact_in_place(mut state, instructions)
+    if outcome.status == 0 {
+        on_event(AgentEvent.Compaction { tokens_before: outcome.tokens_before, tokens_after: outcome.tokens_after, summary: outcome.summary.clone() })
+        if !outcome.persist_error.is_empty() {
+            on_event(AgentEvent.Error { message: outcome.persist_error.clone() })
+        }
+    } else if outcome.status == 1 {
+        on_event(AgentEvent.Error { message: "nothing to compact" })
+    } else {
+        on_event(AgentEvent.Error { message: "compaction failed: ${outcome.error}" })
+    }
     state
+}
+
+pub fn run_turn(move state: AgentState, user_text: str, on_event: AgentEvent -> (), approve: bloodharness.types.ToolCall -> Approval) -> AgentState needs { bloodharness.provider.Provider, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks } {
+    if state.aborted {
+        on_event(AgentEvent.Done { stop: .Aborted })
+        return state
+    }
+    state.overflow_retries = 0
+
+    let watcher: Option<std.sys.SignalWatcher> = try {
+        .Some(std.sys.Signals.open([std.sys.Signal.Int])?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let source = std.tasks.CancelSource.new()
+
+    let user_msg = bloodharness.types.Message.user(user_text)
+    state.messages.push(user_msg.clone())
+    if !persist_message(mut state, user_msg) {
+        on_event(AgentEvent.Error { message: "failed to persist user message to session" })
+    }
+
+    let stop: Option<bloodharness.types.StopReason> = .None
+    while stop is .None {
+        if state.turn >= state.options.max_turns {
+            on_event(AgentEvent.Error { message: "max turns reached (${state.options.max_turns})" })
+            stop = .Some(.Error)
+            break
+        }
+
+        let context_tokens = bloodharness.stats.estimate_request(state.options.system_prompt, state.options.tool_specs, state.messages)
+        state.last_context_tokens = context_tokens
+        if bloodharness.context.should_compact(context_tokens, state.options.context_window) {
+            let outcome = compact_in_place(mut state, "")
+            if outcome.status == 0 {
+                on_event(AgentEvent.Compaction { tokens_before: outcome.tokens_before, tokens_after: outcome.tokens_after, summary: outcome.summary.clone() })
+                if !outcome.persist_error.is_empty() {
+                    on_event(AgentEvent.Error { message: outcome.persist_error.clone() })
+                }
+                let new_ctx = bloodharness.stats.estimate_request(state.options.system_prompt, state.options.tool_specs, state.messages)
+                context_tokens = new_ctx
+                state.last_context_tokens = new_ctx
+            } else if outcome.status == 2 {
+                on_event(AgentEvent.Error { message: "compaction failed: ${outcome.error}" })
+            }
+        }
+        if poll_abort(mut state, watcher, source) {
+            stop = .Some(.Aborted)
+            break
+        }
+
+        state.turn += 1
+        on_event(AgentEvent.TurnStart { turn: state.turn })
+
+        let assistant: Option<bloodharness.types.ChatResult> = .None
+        let failure_message = ""
+        let failure_aborted = false
+        let retries: u64 = 0
+        loop {
+            if poll_abort(mut state, watcher, source) {
+                failure_aborted = true
+                failure_message = "aborted"
+                break
+            }
+            let req = bloodharness.types.ChatRequest {
+                provider: state.options.provider,
+                model: state.options.model.clone(),
+                system: state.options.system_prompt.clone(),
+                messages: state.messages.clone(),
+                tools: state.options.tool_specs.clone(),
+                options: provider_options(state),
+            }
+            let sa = stream_attempt(req, watcher, source, { ev => on_event(ev) })
+            if sa.failure is .None && sa.result is .Some(res) {
+                if poll_abort(mut state, watcher, source) {
+                    failure_aborted = true
+                    failure_message = "aborted"
+                    break
+                }
+                assistant = .Some(res.clone())
+                break
+            }
+            let err_msg = sa.error_message.clone()
+            if sa.failure is .Some(e) && bloodharness.types.ProviderError.is_abort(e) {
+                state.aborted = true
+                failure_aborted = true
+                failure_message = "aborted"
+                break
+            }
+            if sa.overflow {
+                if state.overflow_retries == 0 {
+                    state.overflow_retries = 1
+                    let outcome = compact_in_place(mut state, "")
+                    if outcome.status == 0 {
+                        on_event(AgentEvent.Compaction { tokens_before: outcome.tokens_before, tokens_after: outcome.tokens_after, summary: outcome.summary.clone() })
+                        if !outcome.persist_error.is_empty() {
+                            on_event(AgentEvent.Error { message: outcome.persist_error.clone() })
+                        }
+                        let new_ctx = bloodharness.stats.estimate_request(state.options.system_prompt, state.options.tool_specs, state.messages)
+                        context_tokens = new_ctx
+                        state.last_context_tokens = new_ctx
+                        continue
+                    }
+                    if outcome.status == 1 {
+                        failure_message = "context overflow: nothing to compact"
+                    } else {
+                        failure_message = "compaction failed: ${outcome.error}"
+                    }
+                    break
+                }
+                failure_message = err_msg.clone()
+                break
+            }
+            if sa.retryable && retries < 3 {
+                retries += 1
+                let delay = bloodharness.provider.retry_delay_ms(retries)
+                on_event(AgentEvent.Retry { attempt: retries, delay_ms: delay, reason: err_msg.clone() })
+                std.time.sleep(std.time.millis(delay.to_i64()))
+                if poll_abort(mut state, watcher, source) {
+                    failure_aborted = true
+                    failure_message = "aborted"
+                    break
+                }
+                continue
+            }
+            failure_message = err_msg.clone()
+            break
+        }
+
+        if failure_aborted {
+            state.aborted = true
+            stop = .Some(.Aborted)
+            break
+        }
+        let .Some(result) = assistant else {
+            on_event(AgentEvent.Error { message: failure_message.clone() })
+            stop = .Some(.Error)
+            break
+        }
+
+        let assistant_msg = result.message.clone()
+        let stop_reason = result.stop
+        let usage = result.usage.clone()
+        state.messages.push(assistant_msg.clone())
+        if !persist_message(mut state, assistant_msg) {
+            on_event(AgentEvent.Error { message: "failed to persist assistant message to session" })
+        }
+        let new_total = bloodharness.types.Usage.add(state.total_usage, usage.clone())
+        state.total_usage = new_total
+        on_event(AgentEvent.Usage { usage: usage.clone(), context_tokens: context_tokens })
+
+        let calls = assistant_msg.tool_calls()
+        for c in calls {
+            on_event(AgentEvent.ToolCall { id: c.id.clone(), name: c.name.clone(), arguments: c.arguments.clone() })
+        }
+
+        if stop_reason == .Error || stop_reason == .Aborted {
+            if stop_reason == .Aborted {
+                state.aborted = true
+            }
+            stop = .Some(stop_reason)
+            break
+        }
+
+        if stop_reason == .Length {
+            if calls.len() > 0 {
+                let blocks = Vec.new<bloodharness.types.Block>()
+                let results = Vec.new<CallResult>()
+                for c in calls {
+                    let content = "tool call not executed: response was truncated (length). Re-issue the call."
+                    blocks.push(bloodharness.types.Block.tool_result(c.id, c.name, content, true))
+                    results.push(CallResult { call_id: c.id.clone(), name: c.name.clone(), content: content.clone(), is_error: true, diff: "", read_files: Vec.new(), modified_files: Vec.new() })
+                }
+                let tool_msg = bloodharness.types.Message.tool(blocks)
+                state.messages.push(tool_msg.clone())
+                if !persist_message(mut state, tool_msg) {
+                    on_event(AgentEvent.Error { message: "failed to persist tool message to session" })
+                }
+                for r in results {
+                    on_event(AgentEvent.ToolResult { id: r.call_id.clone(), name: r.name.clone(), content: r.content.clone(), is_error: true, diff: "" })
+                }
+            }
+            stop = .Some(.Length)
+            break
+        }
+
+        if calls.len() == 0 {
+            let final_stop: bloodharness.types.StopReason = if stop_reason == .Pending { .Stop } else { stop_reason }
+            stop = .Some(final_stop)
+            break
+        }
+
+        let cwd = state.options.cwd.clone()
+        let n = calls.len()
+        let results = Vec.new<CallResult>()
+        let parallel_calls = Vec.new<bloodharness.types.ToolCall>()
+        let parallel_flags = Vec.new<bool>()
+        let i: u64 = 0
+        while i < n {
+            let c = calls.get_cloned(i) ?? bloodharness.types.ToolCall { id: "", name: "", arguments: "" }
+            let flag = false
+            if !state.aborted && validation_error(c) is .None && (c.name == "read" || c.name == "ls") {
+                parallel_calls.push(c.clone())
+                flag = true
+            }
+            parallel_flags.push(flag)
+            i += 1
+        }
+        let parallel_outs = run_parallel_readonly(parallel_calls, cwd)
+        let p: u64 = 0
+        let i: u64 = 0
+        while i < n {
+            let c = calls.get_cloned(i) ?? bloodharness.types.ToolCall { id: "", name: "", arguments: "" }
+            let flag = parallel_flags.get_cloned(i) ?? false
+            if flag {
+                let out = parallel_outs.get_cloned(p) ?? bloodharness.tools.ToolCallOutcome.err("missing parallel result")
+                p += 1
+                results.push(CallResult.from_outcome(c, out))
+            } else {
+                if poll_abort(mut state, watcher, source) {
+                    results.push(CallResult.err(c, "aborted"))
+                } else if validation_error(c) is .Some(msg) {
+                    results.push(CallResult.err(c, msg))
+                } else if bloodharness.tools.is_read_only(c.name) {
+                    let out = bloodharness.tools.execute(c, cwd, state.options.readonly)
+                    results.push(CallResult.from_outcome(c, out))
+                } else if state.options.readonly {
+                    results.push(CallResult.err(c, "read-only mode: ${c.name} is disabled"))
+                } else if state.options.yolo {
+                    let out = bloodharness.tools.execute(c, cwd, state.options.readonly)
+                    results.push(CallResult.from_outcome(c, out))
+                } else {
+                    let decision = approve(c)
+                    match decision {
+                        .Allow => {
+                            let out = bloodharness.tools.execute(c, cwd, state.options.readonly)
+                            results.push(CallResult.from_outcome(c, out))
+                        },
+                        .AllowAll => {
+                            state.options.yolo = true
+                            let out = bloodharness.tools.execute(c, cwd, state.options.readonly)
+                            results.push(CallResult.from_outcome(c, out))
+                        },
+                        .Deny => {
+                            results.push(CallResult.err(c, "user denied ${c.name}"))
+                        },
+                    }
+                }
+            }
+            i += 1
+        }
+
+        let blocks = Vec.new<bloodharness.types.Block>()
+        for r in results {
+            blocks.push(bloodharness.types.Block.tool_result(r.call_id, r.name, r.content, r.is_error))
+        }
+        let tool_msg = bloodharness.types.Message.tool(blocks)
+        state.messages.push(tool_msg.clone())
+        if !persist_message(mut state, tool_msg) {
+            on_event(AgentEvent.Error { message: "failed to persist tool message to session" })
+        }
+        for r in results {
+            on_event(AgentEvent.ToolResult { id: r.call_id.clone(), name: r.name.clone(), content: r.content.clone(), is_error: r.is_error, diff: r.diff.clone() })
+            for f in r.read_files {
+                push_unique(mut state.read_files, f)
+            }
+            for f in r.modified_files {
+                push_unique(mut state.modified_files, f)
+            }
+        }
+        if poll_abort(mut state, watcher, source) {
+            stop = .Some(.Aborted)
+            break
+        }
+    }
+
+    let final_stop = stop ?? .Error
+    on_event(AgentEvent.TurnEnd { stop: final_stop })
+    on_event(AgentEvent.Done { stop: final_stop })
+
+    match watcher {
+        .Some(w) => {
+            let _closed = try { std.sys.Signals.close(move w)?; true } catch {
+                std.sys.IoError { .. } => false,
+            }
+        },
+        .None => (),
+    }
+    std.tasks.CancelSource.close(move source)
+    state
+}
+
+struct StreamAttempt {
+    result: Option<bloodharness.types.ChatResult>,
+    failure: Option<bloodharness.types.ProviderError>,
+    retryable: bool,
+    overflow: bool,
+    error_message: str,
+}
+
+fn stream_attempt(req: bloodharness.types.ChatRequest, watcher: Option<std.sys.SignalWatcher>, source: std.tasks.CancelSource, on_event: AgentEvent -> ()) -> StreamAttempt needs { bloodharness.provider.Provider, std.sys.Signals } {
+    let retryable = false
+    let overflow = false
+    let error_message = ""
+    let outcome: Option<bloodharness.types.ChatResult> = .None
+    let cancel: Option<std.tasks.CancelToken> = .Some(source.token())
+    try {
+        let r = bloodharness.provider.Provider.stream(req, cancel, { ev => {
+            let _ = check_signal(watcher, source)
+            match ev {
+                .TextDelta { text } => on_event(AgentEvent.TextDelta { text: text.clone() }),
+                .ThinkingDelta { text } => on_event(AgentEvent.ThinkingDelta { text: text.clone() }),
+                .Error { message, retryable: r, overflow: o } => {
+                    retryable = r
+                    overflow = o
+                    error_message = message.clone()
+                    on_event(AgentEvent.Error { message: message.clone() })
+                },
+                _ => (),
+            }
+        } })?
+        outcome = .Some(r)
+    } catch {
+        e => {
+            return StreamAttempt {
+                result: .None,
+                failure: .Some(e.clone()),
+                retryable: bloodharness.types.ProviderError.is_retryable(e),
+                overflow: bloodharness.types.ProviderError.is_overflow(e),
+                error_message: bloodharness.types.ProviderError.message(e),
+            }
+        },
+    }
+    let .Some(res) = outcome else {
+        return StreamAttempt { result: .None, failure: .None, retryable: false, overflow: false, error_message: "provider returned no result" }
+    }
+    if res.error is .Some(e) {
+        return StreamAttempt {
+            result: .Some(res.clone()),
+            failure: .Some(e.clone()),
+            retryable: bloodharness.types.ProviderError.is_retryable(e),
+            overflow: bloodharness.types.ProviderError.is_overflow(e),
+            error_message: bloodharness.types.ProviderError.message(e),
+        }
+    }
+    if res.stop == .Error {
+        let msg = if error_message.is_empty() { "provider stream error" } else { error_message.clone() }
+        return StreamAttempt {
+            result: .Some(res.clone()),
+            failure: .Some(bloodharness.types.ProviderError.Protocol { message: msg.clone() }),
+            retryable: retryable,
+            overflow: overflow,
+            error_message: msg,
+        }
+    }
+    if res.stop == .Aborted {
+        return StreamAttempt {
+            result: .Some(res.clone()),
+            failure: .Some(bloodharness.types.ProviderError.Aborted),
+            retryable: false,
+            overflow: false,
+            error_message: "aborted",
+        }
+    }
+    StreamAttempt { result: .Some(res), failure: .None, retryable: false, overflow: false, error_message: "" }
+}
+
+fn check_signal(watcher: Option<std.sys.SignalWatcher>, source: std.tasks.CancelSource) -> bool needs { std.sys.Signals } {
+    if watcher is .Some(w) {
+        let sig: Option<std.sys.Signal> = try { std.sys.Signals.try_recv(w)? } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        if sig is .Some(.Int) {
+            std.tasks.CancelSource.cancel(source)
+            return true
+        }
+    }
+    false
+}
+
+fn poll_abort(mut state: AgentState, watcher: Option<std.sys.SignalWatcher>, source: std.tasks.CancelSource) -> bool needs { std.sys.Signals } {
+    if state.aborted {
+        return true
+    }
+    if check_signal(watcher, source) {
+        state.aborted = true
+        return true
+    }
+    false
+}
+
+struct CompactOutcome {
+    status: u64,
+    summary: str,
+    tokens_before: u64,
+    tokens_after: u64,
+    error: str,
+    persist_error: str,
+}
+
+fn compact_in_place(mut state: AgentState, instructions: str) -> CompactOutcome needs { bloodharness.provider.Provider, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let tokens_before = bloodharness.stats.estimate_request(state.options.system_prompt, state.options.tool_specs, state.messages)
+    let cut = bloodharness.context.cut_index(state.messages, bloodharness.context.KEEP_RECENT_TOKENS)
+    if cut == 0 {
+        return CompactOutcome { status: 1, summary: "", tokens_before: tokens_before, tokens_after: tokens_before, error: "", persist_error: "" }
+    }
+    let to_summarize = state.messages.slice(0, cut)
+    let summary: Option<str> = .None
+    try {
+        let s = bloodharness.context.summarize(
+            state.options.provider,
+            state.options.model,
+            provider_options(state),
+            to_summarize,
+            state.last_summary,
+            state.read_files,
+            state.modified_files,
+            instructions,
+        )?
+        summary = .Some(s)
+    } catch {
+        e => {
+            return CompactOutcome { status: 2, summary: "", tokens_before: tokens_before, tokens_after: tokens_before, error: bloodharness.types.ProviderError.message(e), persist_error: "" }
+        },
+    }
+    let .Some(sum) = summary else {
+        return CompactOutcome { status: 2, summary: "", tokens_before: tokens_before, tokens_after: tokens_before, error: "summary failed", persist_error: "" }
+    }
+    let old_len = state.messages.len()
+    let old_entry_ids = state.entry_ids.clone()
+    let ids_parallel = old_entry_ids.len() == old_len
+    let first_kept_id = if ids_parallel && cut < old_entry_ids.len() {
+        old_entry_ids.get_cloned(cut) ?? ""
+    } else {
+        session_entry_id_for(state.session, state.messages, cut)
+    }
+    let new_msgs = Vec.new<bloodharness.types.Message>()
+    new_msgs.push(bloodharness.context.compaction_message(sum))
+    let i = cut
+    while i < old_len {
+        if state.messages.get_cloned(i) is .Some(m) {
+            new_msgs.push(m)
+        }
+        i += 1
+    }
+    let comp_entry: Option<bloodharness.session.SessionEntry> = try {
+        .Some(bloodharness.session.append_compaction(mut state.session, sum, first_kept_id, tokens_before)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let persist_error = if comp_entry is .None { "failed to persist compaction entry to session" } else { "" }
+    state.messages = new_msgs
+    if ids_parallel && comp_entry is .Some(e) {
+        let new_ids = Vec.new<str>()
+        new_ids.push(e.id.clone())
+        let j = cut
+        while j < old_entry_ids.len() {
+            if old_entry_ids.get_cloned(j) is .Some(id) {
+                new_ids.push(id)
+            }
+            j += 1
+        }
+        state.entry_ids = new_ids
+    } else {
+        state.entry_ids = Vec.new()
+    }
+    state.last_summary = .Some(sum.clone())
+    let tokens_after = bloodharness.stats.estimate_request(state.options.system_prompt, state.options.tool_specs, state.messages)
+    CompactOutcome { status: 0, summary: sum, tokens_before: tokens_before, tokens_after: tokens_after, error: "", persist_error: persist_error }
+}
+
+fn persist_message(mut state: AgentState, msg: bloodharness.types.Message) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let entry: Option<bloodharness.session.SessionEntry> = try {
+        .Some(bloodharness.session.append_message(mut state.session, msg)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    if entry is .Some(e) {
+        state.entry_ids.push(e.id.clone())
+        true
+    } else {
+        state.entry_ids.clear()
+        false
+    }
+}
+
+fn align_entry_ids(session: bloodharness.session.Session, messages: Vec<bloodharness.types.Message>) -> Vec<str> {
+    let out = Vec.new<str>()
+    if messages.len() == 0 {
+        return out
+    }
+    let branch = bloodharness.session.active_branch(session)
+    let ids = Vec.new<str>()
+    let compaction_id: Option<str> = .None
+    for e in branch {
+        if e.kind == "message" {
+            ids.push(e.id.clone())
+        } else if e.kind == "compaction" {
+            compaction_id = .Some(e.id.clone())
+        }
+    }
+    let offset: u64 = 0
+    if messages.get_view(0) is .Some(m0) && m0.text().starts_with(bloodharness.types.COMPACTION_PREFIX) {
+        offset = 1
+    }
+    let msg_count = messages.len() - offset
+    if msg_count > 0 && ids.len() >= msg_count {
+        if offset == 1 {
+            out.push(compaction_id ?? "")
+        }
+        let base = ids.len() - msg_count
+        let i = base
+        while i < ids.len() {
+            if ids.get_cloned(i) is .Some(id) {
+                out.push(id)
+            }
+            i += 1
+        }
+    }
+    out
+}
+
+fn session_entry_id_for(s: bloodharness.session.Session, ms: Vec<bloodharness.types.Message>, cut: u64) -> str {
+    let branch = bloodharness.session.active_branch(s)
+    let ids = Vec.new<str>()
+    for e in branch {
+        if e.kind == "message" {
+            ids.push(e.id.clone())
+        }
+    }
+    let offset: u64 = 0
+    if ms.len() > 0 && ms.get_view(0) is .Some(m0) && m0.text().starts_with(bloodharness.types.COMPACTION_PREFIX) {
+        offset = 1
+    }
+    let msg_count = ms.len() - offset
+    if msg_count > 0 && ids.len() >= msg_count && cut >= offset {
+        let base = ids.len() - msg_count
+        let idx = base + (cut - offset)
+        if idx < ids.len() {
+            return ids.get_cloned(idx) ?? ""
+        }
+    }
+    if s.leaf is .Some(x) {
+        return x.clone()
+    }
+    ""
+}
+
+struct CallResult {
+    call_id: str,
+    name: str,
+    content: str,
+    is_error: bool,
+    diff: str,
+    read_files: Vec<str>,
+    modified_files: Vec<str>,
+}
+
+fn CallResult.from_outcome(call: bloodharness.types.ToolCall, outcome: bloodharness.tools.ToolCallOutcome) -> CallResult {
+    CallResult {
+        call_id: call.id.clone(),
+        name: call.name.clone(),
+        content: outcome.content.clone(),
+        is_error: outcome.is_error,
+        diff: outcome.diff.clone(),
+        read_files: outcome.read_files.clone(),
+        modified_files: outcome.modified_files.clone(),
+    }
+}
+
+fn CallResult.err(call: bloodharness.types.ToolCall, message: str) -> CallResult {
+    CallResult {
+        call_id: call.id.clone(),
+        name: call.name.clone(),
+        content: message.clone(),
+        is_error: true,
+        diff: "",
+        read_files: Vec.new(),
+        modified_files: Vec.new(),
+    }
+}
+
+fn parse_args(call: bloodharness.types.ToolCall) -> Option<std.json.Value> {
+    let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(call.arguments)?) } catch {
+        std.json.Bad { .. } => .None,
+    }
+    parsed
+}
+
+fn validation_error(call: bloodharness.types.ToolCall) -> Option<str> {
+    if !bloodharness.tools.is_known(call.name) {
+        return .Some("unknown tool: ${call.name}")
+    }
+    let .Some(args) = parse_args(call) else {
+        return .Some("invalid arguments: could not parse JSON")
+    }
+    if !args.is_object() {
+        return .Some("invalid arguments: arguments must be a JSON object")
+    }
+    if bloodharness.tools.validate_args(call.name, args) is .Some(msg) {
+        if msg.starts_with("invalid arguments") {
+            return .Some(msg.clone())
+        }
+        return .Some("invalid arguments: ${msg}")
+    }
+    .None
+}
+
+fn arg_str(args: std.json.Value, key: str) -> Option<str> {
+    if args.get_view(key) is .Some(v) {
+        return v.as_str()
+    }
+    .None
+}
+
+fn arg_u64(args: std.json.Value, key: str) -> Option<u64> {
+    if args.get_view(key) is .Some(v) {
+        return v.as_u64()
+    }
+    .None
+}
+
+fn run_parallel_readonly(calls: Vec<bloodharness.types.ToolCall>, cwd: str) -> Vec<bloodharness.tools.ToolCallOutcome> needs { std.sys.Fs, std.tasks.Tasks } {
+    std.tasks.par_map(calls, { c => execute_readonly_parallel(c, cwd) })
+}
+
+fn execute_readonly_parallel(call: bloodharness.types.ToolCall, cwd: str) -> bloodharness.tools.ToolCallOutcome needs { std.sys.Fs } {
+    let .Some(args) = parse_args(call) else {
+        return bloodharness.tools.ToolCallOutcome.err("invalid arguments: could not parse JSON")
+    }
+    if call.name == "read" {
+        let path = arg_str(args, "path") ?? ""
+        return bloodharness.tools.read_file(path, arg_u64(args, "offset"), arg_u64(args, "limit"), cwd)
+    }
+    if call.name == "ls" {
+        return bloodharness.tools.list_dir(arg_str(args, "path"), arg_u64(args, "limit"), cwd)
+    }
+    bloodharness.tools.ToolCallOutcome.err("unknown tool: ${call.name}")
+}
+
+fn push_unique(mut v: Vec<str>, item: str) {
+    let found = false
+    for x in v {
+        if x == item {
+            found = true
+        }
+    }
+    if !found {
+        v.push(item.clone())
+    }
 }

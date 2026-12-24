@@ -177,6 +177,57 @@ pub fn declarations_json(enabled: Vec<str>) -> str {
     std.json.encode(specs(enabled))
 }
 
+fn field(args: std.json.Value, key: str) -> Option<std.json.Value> {
+    try { .Some(args.get(key)?) } catch {
+        std.NotFound { .. } => .None,
+    }
+}
+
+fn check_str(args: std.json.Value, key: str, required: bool) -> Option<str> {
+    match field(args, key) {
+        .None => if required { .Some("missing required field: ${key}") } else { .None },
+        .Some(v) => match v {
+            .Str { .. } => .None,
+            _ => .Some("${key} must be a string"),
+        },
+    }
+}
+
+fn check_int(args: std.json.Value, key: str) -> Option<str> {
+    match field(args, key) {
+        .None => .None,
+        .Some(v) => if v.as_u64() is .Some(_) { .None } else { .Some("${key} must be a non-negative integer") },
+    }
+}
+
+fn check_bool(args: std.json.Value, key: str) -> Option<str> {
+    match field(args, key) {
+        .None => .None,
+        .Some(v) => if v.as_bool() is .Some(_) { .None } else { .Some("${key} must be a boolean") },
+    }
+}
+
+fn opt_str(args: std.json.Value, key: str) -> Option<str> {
+    match field(args, key) {
+        .Some(v) => v.as_str(),
+        .None => .None,
+    }
+}
+
+fn opt_u64(args: std.json.Value, key: str) -> Option<u64> {
+    match field(args, key) {
+        .Some(v) => v.as_u64(),
+        .None => .None,
+    }
+}
+
+fn opt_bool(args: std.json.Value, key: str) -> bool {
+    match field(args, key) {
+        .Some(v) => v.as_bool() ?? false,
+        .None => false,
+    }
+}
+
 pub fn validate_args(name: str, args: std.json.Value) -> Option<str> {
     if !is_known(name) {
         return .Some("unknown tool: ${name}")
@@ -184,11 +235,146 @@ pub fn validate_args(name: str, args: std.json.Value) -> Option<str> {
     if !args.is_object() {
         return .Some("arguments must be a JSON object")
     }
+    let err: Option<str> = if name == "read" {
+        let e = check_str(args, "path", true)
+        if e is .Some(_) { return e }
+        let e = check_int(args, "offset")
+        if e is .Some(_) { return e }
+        check_int(args, "limit")
+    } else if name == "bash" {
+        let e = check_str(args, "command", true)
+        if e is .Some(_) { return e }
+        check_int(args, "timeout")
+    } else if name == "write" {
+        let e = check_str(args, "path", true)
+        if e is .Some(_) { return e }
+        check_str(args, "content", true)
+    } else if name == "grep" {
+        let e = check_str(args, "pattern", true)
+        if e is .Some(_) { return e }
+        let e = check_str(args, "path", false)
+        if e is .Some(_) { return e }
+        let e = check_str(args, "glob", false)
+        if e is .Some(_) { return e }
+        let e = check_bool(args, "ignoreCase")
+        if e is .Some(_) { return e }
+        let e = check_bool(args, "literal")
+        if e is .Some(_) { return e }
+        check_int(args, "limit")
+    } else if name == "glob" {
+        let e = check_str(args, "pattern", true)
+        if e is .Some(_) { return e }
+        let e = check_str(args, "path", false)
+        if e is .Some(_) { return e }
+        check_int(args, "limit")
+    } else if name == "ls" {
+        let e = check_str(args, "path", false)
+        if e is .Some(_) { return e }
+        check_int(args, "limit")
+    } else if name == "edit" {
+        let path_err = check_str(args, "path", true)
+        if path_err is .Some(_) {
+            return path_err
+        }
+        match field(args, "edits") {
+            .None => .Some("missing required field: edits"),
+            .Some(v) => match v {
+                .List { items } => {
+                    if items.len() == 0 {
+                        return .Some("edits must be a non-empty array")
+                    }
+                    let i: u64 = 0
+                    while i < items.len() {
+                        let item: std.json.Value = v.at(i) ?? std.json.Value.Null
+                        if !item.is_object() {
+                            return .Some("edits[${i}] must be an object")
+                        }
+                        if check_str(item, "oldText", true) is .Some(m) {
+                            return .Some("edits[${i}].${m}")
+                        }
+                        if check_str(item, "newText", true) is .Some(m) {
+                            return .Some("edits[${i}].${m}")
+                        }
+                        i = i + 1
+                    }
+                    .None
+                },
+                _ => .Some("edits must be an array"),
+            },
+        }
+    } else {
+        .None
+    }
+    if err is .Some(msg) {
+        return .Some("invalid arguments for ${name}: ${msg}")
+    }
     .None
 }
 
-// Wave 2 (S3) replaces the stub bodies below. The permission checks stay here so every
-// caller gets the same read-only and unknown-tool behavior.
+fn resolve_path(path: str, cwd: str) -> str {
+    if path.starts_with("/") {
+        path.clone()
+    } else {
+        std.path.join(cwd, path)
+    }
+}
+
+fn is_binary(bytes: [u8]) -> bool {
+    if !std.bytes.is_valid_utf8(bytes) {
+        return true
+    }
+    std.bytes.find_byte(bytes, 0, bytes.len(), 0) < bytes.len()
+}
+
+fn unified_diff(old_bytes: [u8], new_bytes: [u8], path: str) -> str {
+    let d = diff.format_unified(old_bytes, new_bytes, path, path, 3)
+    std.bytes.Bytes.to_str(d) ?? std.text.from_utf8_lossy(d.view_of())
+}
+
+fn display_path(full: str, cwd: str) -> str {
+    let rel = std.path.relative(cwd, full)
+    if rel.is_empty() || rel == "." || rel.starts_with("..") {
+        full.clone()
+    } else {
+        rel
+    }
+}
+
+fn truncate_chars(s: str, max_chars: u64) -> str {
+    if s.len() <= max_chars {
+        return s.clone()
+    }
+    let bytes: [u8] = s
+    let chars: u64 = 0
+    let i: u64 = 0
+    while i < bytes.len() && chars < max_chars {
+        let b = bytes[i]
+        if b < 128u8 || b >= 192u8 {
+            chars = chars + 1
+        }
+        i = i + 1
+    }
+    "${s[..i]}…"
+}
+
+fn escape_regex(s: str) -> str {
+    let out = std.text.replace(s, "\\", "\\\\")
+    out = std.text.replace(out, ".", "\\.")
+    out = std.text.replace(out, "+", "\\+")
+    out = std.text.replace(out, "*", "\\*")
+    out = std.text.replace(out, "?", "\\?")
+    out = std.text.replace(out, "(", "\\(")
+    out = std.text.replace(out, ")", "\\)")
+    out = std.text.replace(out, "|", "\\|")
+    out = std.text.replace(out, "[", "\\[")
+    out = std.text.replace(out, "]", "\\]")
+    out = std.text.replace(out, "{", "\\{")
+    out = std.text.replace(out, "}", "\\}")
+    out = std.text.replace(out, "^", "\\^")
+    out = std.text.replace(out, "$", "\\$")
+    out
+}
+
 pub fn execute(call: bloodharness.types.ToolCall, cwd: str, readonly: bool) -> ToolCallOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
     if !is_known(call.name) {
         return ToolCallOutcome.err("unknown tool: ${call.name}")
@@ -196,33 +382,769 @@ pub fn execute(call: bloodharness.types.ToolCall, cwd: str, readonly: bool) -> T
     if readonly && requires_approval(call.name) {
         return ToolCallOutcome.err("read-only mode: ${call.name} is disabled")
     }
-    ToolCallOutcome.err("tool execution is not implemented yet: ${call.name}")
+    let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(call.arguments)?) } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(args) = parsed else {
+        return ToolCallOutcome.err("invalid arguments: could not parse JSON")
+    }
+    if !args.is_object() {
+        return ToolCallOutcome.err("invalid arguments: arguments must be a JSON object")
+    }
+    if validate_args(call.name, args) is .Some(msg) {
+        return ToolCallOutcome.err(msg)
+    }
+    if call.name == "read" {
+        return read_file(opt_str(args, "path") ?? "", opt_u64(args, "offset"), opt_u64(args, "limit"), cwd)
+    }
+    if call.name == "bash" {
+        return run_bash(opt_str(args, "command") ?? "", opt_u64(args, "timeout"), cwd)
+    }
+    if call.name == "edit" {
+        let edits = Vec.new<EditSpec>()
+        let edits_val = field(args, "edits") ?? std.json.Value.Null
+        let n = edits_val.len()
+        let i: u64 = 0
+        while i < n {
+            let item: std.json.Value = edits_val.at(i) ?? std.json.Value.Null
+            edits.push(EditSpec { old_text: opt_str(item, "oldText") ?? "", new_text: opt_str(item, "newText") ?? "" })
+            i = i + 1
+        }
+        return edit_file(opt_str(args, "path") ?? "", edits, cwd)
+    }
+    if call.name == "write" {
+        return write_file(opt_str(args, "path") ?? "", opt_str(args, "content") ?? "", cwd)
+    }
+    if call.name == "grep" {
+        return grep_files(opt_str(args, "pattern") ?? "", opt_str(args, "path"), opt_str(args, "glob"), opt_bool(args, "ignoreCase"), opt_bool(args, "literal"), opt_u64(args, "limit"), cwd)
+    }
+    if call.name == "glob" {
+        return glob_files(opt_str(args, "pattern") ?? "", opt_str(args, "path"), opt_u64(args, "limit"), cwd)
+    }
+    if call.name == "ls" {
+        return list_dir(opt_str(args, "path"), opt_u64(args, "limit"), cwd)
+    }
+    ToolCallOutcome.err("unknown tool: ${call.name}")
 }
 
 pub fn read_file(path: str, offset: Option<u64>, limit: Option<u64>, cwd: str) -> ToolCallOutcome needs { std.sys.Fs } {
-    ToolCallOutcome.err("read is not implemented yet")
+    let full = resolve_path(path, cwd)
+    let bytes: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(full)?) } catch {
+        std.sys.IoError { kind, .. } => return ToolCallOutcome.err("${path}: ${kind.message()}"),
+    }
+    let .Some(bytes) = bytes else {
+        return ToolCallOutcome.err("${path}: could not read file")
+    }
+    if is_binary(bytes) {
+        return ToolCallOutcome.err("binary file: ${path}")
+    }
+    let text = std.bytes.to_str(bytes) ?? ""
+    let lines = std.text.lines(text)
+    let total = lines.len()
+    if total == 0 {
+        let out = ToolCallOutcome.ok("(empty file)")
+        out.read_files.push(path.clone())
+        return out
+    }
+    let start: u64 = match offset {
+        .Some(o) => if o > 0 { o - 1 } else { 0 },
+        .None => 0,
+    }
+    if start >= total {
+        return ToolCallOutcome.err("offset ${start + 1} is beyond end of file (${total} lines)")
+    }
+    let max_lines: u64 = match limit {
+        .Some(l) => std.num.min<u64>(l, READ_MAX_LINES),
+        .None => READ_MAX_LINES,
+    }
+    if max_lines == 0 {
+        let out = ToolCallOutcome.ok("")
+        out.read_files.push(path.clone())
+        return out
+    }
+    let rendered = Vec.new<str>()
+    let bytes_used: u64 = 0
+    let i = start
+    let first_line_oversize = false
+    while i < total && rendered.len() < max_lines {
+        let line = lines[i]
+        let prefix = "${i + 1}\t"
+        let piece = "${prefix}${line}"
+        let add = piece.len() + 1
+        if bytes_used + add > READ_MAX_BYTES {
+            if rendered.len() == 0 {
+                let cut = std.text.floor_char_boundary(line, READ_MAX_BYTES)
+                rendered.push("${prefix}${line[..cut]}")
+                first_line_oversize = true
+                i = i + 1
+            }
+            break
+        }
+        rendered.push(piece)
+        bytes_used = bytes_used + add
+        i = i + 1
+    }
+    let last = i
+    let body = std.text.join(rendered, "\n")
+    let out_text = if first_line_oversize {
+        "${body}\n[Line ${start + 1} truncated to ${READ_MAX_BYTES} bytes]"
+    } else if last < total {
+        "${body}\n[Showing lines ${start + 1}-${last} of ${total}. Use offset=${last + 1} to continue.]"
+    } else {
+        body
+    }
+    let out = ToolCallOutcome.ok(out_text)
+    out.read_files.push(path.clone())
+    out
+}
+
+fn combine_output(stdout: str, stderr: str) -> str {
+    if stdout.is_empty() {
+        return stderr.clone()
+    }
+    if stderr.is_empty() {
+        return stdout.clone()
+    }
+    let out = stdout.clone()
+    if !out.ends_with("\n") {
+        out.push("\n")
+    }
+    out.push(stderr)
+    out
+}
+
+fn tail_truncate(text: str, max_bytes: u64) -> (str, bool) {
+    if text.len() <= max_bytes {
+        return (text.clone(), false)
+    }
+    let raw = text.len() - max_bytes
+    let start = std.text.floor_char_boundary(text, raw)
+    if start > 0 && text.byte(start - 1) != '\n' {
+        let nl = std.bytes.find_byte(text, start, text.len(), 10)
+        if nl < text.len() {
+            start = nl + 1
+        }
+    }
+    (text[start..text.len()].clone(), true)
+}
+
+fn temp_log_path() -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let base = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    let pid = std.sys.Process.pid()
+    let n: u64 = 0
+    loop {
+        let candidate = std.path.join(base, "bloodharness-bash-${pid}-${n}.log")
+        let exists = try { std.sys.Fs.exists(candidate)? } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !exists {
+            return candidate
+        }
+        n = n + 1
+    }
+}
+
+fn process_pairs() -> Vec<(u64, u64)> needs { std.sys.Process } {
+    let cmd = std.sys.command("ps")
+    std.sys.arg(mut cmd, "-axo")
+    std.sys.arg(mut cmd, "pid=,ppid=")
+    std.sys.timeout(mut cmd, 5_000_000_000)
+    let listed: Option<std.sys.Output> = try { .Some(std.sys.Process.run_status(cmd)?) } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(out) = listed else {
+        return Vec.new<(u64, u64)>()
+    }
+    let pairs = Vec.new<(u64, u64)>()
+    for line in std.text.lines(out.stdout) {
+        let cols = Vec.new<str>()
+        for part in std.text.split(line.trim(), " ") {
+            if !part.is_empty() {
+                cols.push(part.clone())
+            }
+        }
+        if cols.len() >= 2 {
+            let pid: Option<u64> = try { .Some(std.text.parse_u64(cols[0])?) } catch {
+                std.Malformed { .. } => .None,
+                std.Overflow { .. } => .None,
+            }
+            let ppid: Option<u64> = try { .Some(std.text.parse_u64(cols[1])?) } catch {
+                std.Malformed { .. } => .None,
+                std.Overflow { .. } => .None,
+            }
+            if pid is .Some(p) {
+                if ppid is .Some(q) {
+                    pairs.push((p, q))
+                }
+            }
+        }
+    }
+    pairs
+}
+
+fn descendants(root: u64) -> Vec<u64> needs { std.sys.Process } {
+    let pairs = process_pairs()
+    let found = Vec.new<u64>()
+    let pending = Vec.new<u64>()
+    pending.push(root)
+    let index: u64 = 0
+    while index < pending.len() {
+        let parent = pending[index]
+        index = index + 1
+        for pair in pairs {
+            let (pid, ppid) = pair
+            if ppid == parent && pid != root {
+                found.push(pid)
+                pending.push(pid)
+            }
+        }
+    }
+    found
+}
+
+fn stop_tree(move child: std.sys.IoChild) needs { std.sys.Process } {
+    let root = std.sys.IoChild.pid(child).to_u64()
+    let kids = if root > 0 { descendants(root) } else { Vec.new<u64>() }
+    std.sys.IoChild.abort(move child)
+    for kid in kids {
+        try { std.sys.Process.kill(kid, std.sys.SIGKILL)? } catch {
+            std.os.Errno { code, .. } => if code != std.os.ESRCH { () },
+        }
+    }
+}
+
+fn drain_stream(mut child: std.sys.IoChild, mut buf: std.bytes.Bytes, is_stdout: bool) {
+    let again = true
+    while again {
+        again = false
+        let n: Option<u64> = if is_stdout {
+            try { .Some(std.sys.IoChild.read_stdout_within(mut child, mut buf, 0)?) } catch {
+                std.sys.IoError { .. } => .None,
+            }
+        } else {
+            try { .Some(std.sys.IoChild.read_stderr_within(mut child, mut buf, 0)?) } catch {
+                std.sys.IoError { .. } => .None,
+            }
+        }
+        if n is .Some(k) {
+            if k > 0 {
+                again = true
+            }
+        }
+    }
+}
+
+fn format_bash(output: str, status: std.sys.Exit, timed_out: bool, timeout_secs: u64) -> ToolCallOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let text = output.clone()
+    let is_error = false
+    if timed_out {
+        is_error = true
+        if text.is_empty() {
+            text = "(no output)"
+        }
+        text.push("\ntimed out after ${timeout_secs}s")
+    } else {
+        match status {
+            .Code { code } => if code != 0 {
+                is_error = true
+                if text.is_empty() {
+                    text = "(no output)"
+                }
+                text.push("\nCommand exited with code ${code}")
+            },
+            .Signal { number } => {
+                is_error = true
+                if text.is_empty() {
+                    text = "(no output)"
+                }
+                text.push("\nCommand exited with signal ${number}")
+            },
+            .Unknown => {
+                is_error = true
+                if text.is_empty() {
+                    text = "(no output)"
+                }
+                text.push("\nCommand exited with unknown status")
+            },
+        }
+    }
+    if text.is_empty() {
+        text = "(no output)"
+    }
+    let (shown, truncated) = tail_truncate(text, BASH_MAX_BYTES)
+    let final_text = if truncated {
+        let log_path = temp_log_path()
+        let wrote = try { std.sys.Fs.write_atomic(log_path, std.bytes.of_str(text))?; true } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if wrote {
+            "${shown}\nFull output: ${log_path}"
+        } else {
+            "${shown}\n[output truncated; could not write full output to a temp file]"
+        }
+    } else {
+        shown
+    }
+    if is_error {
+        ToolCallOutcome.err(final_text)
+    } else {
+        ToolCallOutcome.ok(final_text)
+    }
+}
+
+fn run_bash_captured(cmd: std.sys.Command, timeout_secs: u64) -> ToolCallOutcome needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let ran: Option<std.sys.Output> = try { .Some(std.sys.Process.run_status(cmd)?) } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == .TimedOut {
+                return format_bash("", .Unknown, true, timeout_secs)
+            }
+            return ToolCallOutcome.err("could not run bash: ${kind.message()}")
+        },
+    }
+    let .Some(out) = ran else {
+        return ToolCallOutcome.err("could not run bash")
+    }
+    let combined = combine_output(out.stdout, out.stderr)
+    format_bash(combined, out.status, out.timed_out, timeout_secs)
 }
 
 pub fn run_bash(command: str, timeout_s: Option<u64>, cwd: str) -> ToolCallOutcome needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
-    ToolCallOutcome.err("bash is not implemented yet")
+    let timeout_secs: u64 = match timeout_s {
+        .Some(t) => if t == 0 { 120 } else { std.num.min<u64>(t, 600) },
+        .None => 120,
+    }
+    let timeout_ns = timeout_secs * 1_000_000_000
+    let cmd = std.sys.command("bash")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, command)
+    std.sys.in_dir(mut cmd, cwd)
+    // One second of grace past our own wait deadline so buffered partial output can still be
+    // drained before the command budget expires and kills the pipes.
+    std.sys.timeout(mut cmd, timeout_ns + 1_000_000_000)
+    if !std.sys.allows_native_spawn() {
+        return run_bash_captured(cmd, timeout_secs)
+    }
+    let started: Option<std.sys.IoChild> = try { .Some(std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?) } catch {
+        std.sys.IoError { kind, .. } => return ToolCallOutcome.err("could not start bash: ${kind.message()}"),
+    }
+    let .Some(child) = started else {
+        return ToolCallOutcome.err("could not start bash")
+    }
+    std.sys.IoChild.close_stdin(mut child)
+    let timed_out = false
+    let io_err: Option<str> = .None
+    let exited: Option<std.sys.Exit> = .None
+    try {
+        let w = child.wait_within(timeout_ns)?
+        exited = w
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == .TimedOut {
+                timed_out = true
+            } else {
+                io_err = .Some(kind.message())
+            }
+        },
+    }
+    if io_err is .Some(msg) {
+        stop_tree(move child)
+        return ToolCallOutcome.err("bash failed: ${msg}")
+    }
+    if exited is .None {
+        timed_out = true
+        let out_buf = std.bytes.Bytes.new()
+        let err_buf = std.bytes.Bytes.new()
+        drain_stream(mut child, mut out_buf, true)
+        drain_stream(mut child, mut err_buf, false)
+        let out_text = std.bytes.Bytes.to_str(out_buf) ?? std.text.from_utf8_lossy(out_buf.view_of())
+        let err_text = std.bytes.Bytes.to_str(err_buf) ?? std.text.from_utf8_lossy(err_buf.view_of())
+        stop_tree(move child)
+        let combined = combine_output(out_text, err_text)
+        return format_bash(combined, .Unknown, true, timeout_secs)
+    }
+    let closed: Option<std.sys.Output> = try { .Some(std.sys.IoChild.close(move child)?) } catch {
+        std.sys.IoError { kind, .. } => return ToolCallOutcome.err("bash failed: ${kind.message()}"),
+    }
+    let .Some(out) = closed else {
+        return ToolCallOutcome.err("bash failed: could not collect output")
+    }
+    let combined = combine_output(out.stdout, out.stderr)
+    format_bash(combined, out.status, timed_out, timeout_secs)
+}
+
+fn strip_bom(s: str) -> (str, bool) {
+    let bom = "\u{FEFF}"
+    if s.starts_with(bom) {
+        (s[3..s.len()].clone(), true)
+    } else {
+        (s.clone(), false)
+    }
 }
 
 pub fn edit_file(path: str, edits: Vec<EditSpec>, cwd: str) -> ToolCallOutcome needs { std.sys.Fs } {
-    ToolCallOutcome.err("edit is not implemented yet")
+    if edits.len() == 0 {
+        return ToolCallOutcome.err("edit: edits must be non-empty")
+    }
+    let full = resolve_path(path, cwd)
+    let old_bytes: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(full)?) } catch {
+        std.sys.IoError { kind, .. } => return ToolCallOutcome.err("${path}: ${kind.message()}"),
+    }
+    let .Some(old_bytes) = old_bytes else {
+        return ToolCallOutcome.err("${path}: could not read file")
+    }
+    if is_binary(old_bytes) {
+        return ToolCallOutcome.err("binary file: ${path}")
+    }
+    let raw = std.bytes.to_str(old_bytes) ?? ""
+    let (no_bom, had_bom) = strip_bom(raw)
+    let crlf = no_bom.contains("\r\n")
+    let base = std.text.replace(no_bom, "\r\n", "\n")
+    let spans = Vec.new<(u64, u64, u64)>()
+    let replacements = Vec.new<str>()
+    let i: u64 = 0
+    while i < edits.len() {
+        let e = edits[i]
+        let old_text = std.text.replace(e.old_text, "\r\n", "\n")
+        let new_text = std.text.replace(e.new_text, "\r\n", "\n")
+        if old_text.is_empty() {
+            return ToolCallOutcome.err("edit ${i}: oldText must not be empty")
+        }
+        let count: u64 = 0
+        let first_at: u64 = 0
+        let from: u64 = 0
+        let searching = true
+        while searching {
+            let found: Option<u64> = try { .Some(std.text.find_from(base, old_text, from)?) } catch {
+                std.NotFound { .. } => .None,
+            }
+            if found is .Some(at) {
+                if count == 0 {
+                    first_at = at
+                }
+                count = count + 1
+                from = at + old_text.len()
+                if from > base.len() {
+                    searching = false
+                }
+            } else {
+                searching = false
+            }
+        }
+        if count == 0 {
+            return ToolCallOutcome.err("edit ${i}: oldText not found in ${path}")
+        }
+        if count > 1 {
+            return ToolCallOutcome.err("edit ${i}: oldText matches ${count} times in ${path} (must match exactly once)")
+        }
+        spans.push((first_at, first_at + old_text.len(), i))
+        replacements.push(new_text)
+        i = i + 1
+    }
+    let a: u64 = 0
+    while a < spans.len() {
+        let b: u64 = a + 1
+        while b < spans.len() {
+            let (s1, e1, i1) = spans[a]
+            let (s2, e2, i2) = spans[b]
+            if s1 < e2 && s2 < e1 {
+                return ToolCallOutcome.err("edit ${i1} overlaps edit ${i2}")
+            }
+            b = b + 1
+        }
+        a = a + 1
+    }
+    let order = Vec.new<u64>()
+    let k: u64 = 0
+    while k < spans.len() {
+        order.push(k)
+        k = k + 1
+    }
+    let x: u64 = 0
+    while x < order.len() {
+        let y = x + 1
+        while y < order.len() {
+            let (sx, _, _) = spans[order[x]]
+            let (sy, _, _) = spans[order[y]]
+            if sy < sx {
+                let tmp = order[x]
+                order[x] = order[y]
+                order[y] = tmp
+            }
+            y = y + 1
+        }
+        x = x + 1
+    }
+    let out = ""
+    let cursor: u64 = 0
+    for idx in order {
+        let (s, e, ei) = spans[idx]
+        out.push(base[cursor..s])
+        out.push(replacements[ei])
+        cursor = e
+    }
+    out.push(base[cursor..base.len()])
+    let final_text = out
+    if crlf {
+        final_text = std.text.replace(final_text, "\n", "\r\n")
+    }
+    if had_bom {
+        final_text = "\u{FEFF}${final_text}"
+    }
+    let new_bytes = std.bytes.of_str(final_text)
+    try { std.sys.Fs.write_atomic(full, new_bytes)? } catch {
+        std.sys.IoError { kind, .. } => return ToolCallOutcome.err("${path}: ${kind.message()}"),
+    }
+    let diff_text = unified_diff(old_bytes, new_bytes, path)
+    let result = ToolCallOutcome.ok("Successfully replaced ${edits.len()} block(s) in ${path}")
+    result.diff = diff_text
+    result.modified_files.push(path.clone())
+    result
 }
 
 pub fn write_file(path: str, content: str, cwd: str) -> ToolCallOutcome needs { std.sys.Fs } {
-    ToolCallOutcome.err("write is not implemented yet")
+    let full = resolve_path(path, cwd)
+    let parent: Option<str> = try { .Some(std.path.parent(full)?) } catch {
+        std.NotFound { .. } => .None,
+    }
+    if parent is .Some(dir) {
+        if !dir.is_empty() {
+            try { std.sys.Fs.make_dir_all(dir)? } catch {
+                std.sys.IoError { kind, .. } => return ToolCallOutcome.err("${path}: ${kind.message()}"),
+            }
+        }
+    }
+    let existed = try { std.sys.Fs.exists(full)? } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let old_bytes: Vec<u8> = if existed {
+        try { std.sys.Fs.read(full)? } catch {
+            std.sys.IoError { kind, .. } => return ToolCallOutcome.err("${path}: ${kind.message()}"),
+        }
+    } else {
+        Vec.new<u8>()
+    }
+    let new_bytes = std.bytes.of_str(content)
+    try { std.sys.Fs.write_atomic(full, new_bytes)? } catch {
+        std.sys.IoError { kind, .. } => return ToolCallOutcome.err("${path}: ${kind.message()}"),
+    }
+    let diff_text = unified_diff(old_bytes, new_bytes, path)
+    let result = ToolCallOutcome.ok("Successfully wrote to ${path} (${content.len()} bytes)")
+    result.diff = diff_text
+    result.modified_files.push(path.clone())
+    result
+}
+
+struct GrepState {
+    lines: Vec<str>,
+    read_files: Vec<str>,
+    capped: bool,
+}
+
+fn grep_one_file(matcher: regex.Matcher, file_path: str, display: str, mut state: GrepState, limit: u64) needs { std.sys.Fs } {
+    if state.capped {
+        return
+    }
+    let bytes: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(file_path)?) } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(bytes) = bytes else {
+        return
+    }
+    if is_binary(bytes) {
+        return
+    }
+    let text = std.bytes.to_str(bytes) ?? ""
+    let lines = std.text.lines(text)
+    let found_here = false
+    let i: u64 = 0
+    while i < lines.len() {
+        if state.capped {
+            break
+        }
+        let line = lines[i]
+        if regex.is_match(matcher, line) {
+            let shown = truncate_chars(line, GREP_MAX_LINE_CHARS)
+            state.lines.push("${display}:${i + 1}: ${shown}")
+            found_here = true
+            if state.lines.len() >= limit {
+                state.capped = true
+            }
+        }
+        i = i + 1
+    }
+    if found_here {
+        state.read_files.push(display.clone())
+    }
 }
 
 pub fn grep_files(pattern: str, path: Option<str>, glob: Option<str>, ignore_case: bool, literal: bool, limit: Option<u64>, cwd: str) -> ToolCallOutcome needs { std.sys.Fs, std.sys.Env } {
-    ToolCallOutcome.err("grep is not implemented yet")
+    let pat = if literal { escape_regex(pattern) } else { pattern.clone() }
+    let full_pat = if ignore_case { "(?i)${pat}" } else { pat }
+    let matcher: Option<regex.Matcher> = try { .Some(regex.Matcher.compile(full_pat, regex.CompileOptions {})?) } catch {
+        regex.Refused { why, .. } => return ToolCallOutcome.err("invalid regex: ${why}"),
+    }
+    let .Some(matcher) = matcher else {
+        return ToolCallOutcome.err("invalid regex")
+    }
+    let root = match path {
+        .Some(p) => resolve_path(p, cwd),
+        .None => cwd.clone(),
+    }
+    let st: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(root)?) } catch {
+        std.sys.IoError { kind, .. } => return ToolCallOutcome.err("${root}: ${kind.message()}"),
+    }
+    let .Some(st) = st else {
+        return ToolCallOutcome.err("${root}: could not stat")
+    }
+    let eff_limit: u64 = match limit {
+        .Some(l) => if l > 0 { std.num.min<u64>(l, 1000) } else { GREP_MAX_MATCHES },
+        .None => GREP_MAX_MATCHES,
+    }
+    let state = GrepState { lines: Vec.new(), read_files: Vec.new(), capped: false }
+    let glob_matcher: Option<walk.Glob> = match glob {
+        .Some(g) => if g.is_empty() { .None } else { .Some(walk.Glob.parse(g)) },
+        .None => .None,
+    }
+    if st.kind is std.sys.FileKind.Dir {
+        let opts = walk.Options.new([root.clone()])
+        opts.hidden = false
+        opts.gitignore = walk.GitIgnorePolicy.Always
+        opts.sorted = true
+        let w = walk.Walk.new(opts)
+        loop {
+            let next = w.next()
+            if next is .None {
+                break
+            }
+            let .Some(entry) = next else {
+                break
+            }
+            if state.capped {
+                break
+            }
+            if entry.kind is std.sys.FileKind.File {
+                let ok = true
+                if glob_matcher is .Some(gm) {
+                    if !gm.matches(entry.rel, walk.EntryKind.File) {
+                        ok = false
+                    }
+                }
+                if ok {
+                    let display = display_path(entry.path, cwd)
+                    grep_one_file(matcher, entry.path, display, mut state, eff_limit)
+                }
+            }
+        }
+    } else {
+        let display = display_path(root, cwd)
+        grep_one_file(matcher, root, display, mut state, eff_limit)
+    }
+    if state.lines.len() == 0 {
+        return ToolCallOutcome.ok("No matches found")
+    }
+    let text = std.text.join(state.lines, "\n")
+    if state.capped {
+        text.push("\n[${state.lines.len()} matches shown; refine the pattern or raise limit]")
+    }
+    let out = ToolCallOutcome.ok(text)
+    for f in state.read_files {
+        out.read_files.push(f.clone())
+    }
+    out
 }
 
 pub fn glob_files(pattern: str, path: Option<str>, limit: Option<u64>, cwd: str) -> ToolCallOutcome needs { std.sys.Fs, std.sys.Env } {
-    ToolCallOutcome.err("glob is not implemented yet")
+    let root = match path {
+        .Some(p) => resolve_path(p, cwd),
+        .None => cwd.clone(),
+    }
+    let st: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(root)?) } catch {
+        std.sys.IoError { kind, .. } => return ToolCallOutcome.err("${root}: ${kind.message()}"),
+    }
+    let .Some(st) = st else {
+        return ToolCallOutcome.err("${root}: could not stat")
+    }
+    if !(st.kind is std.sys.FileKind.Dir) {
+        return ToolCallOutcome.err("${root}: not a directory")
+    }
+    let eff_limit: u64 = match limit {
+        .Some(l) => if l > 0 { std.num.min<u64>(l, GLOB_MAX_RESULTS) } else { GLOB_MAX_RESULTS },
+        .None => GLOB_MAX_RESULTS,
+    }
+    let g = walk.Glob.parse(pattern)
+    let opts = walk.Options.new([root.clone()])
+    opts.hidden = false
+    opts.gitignore = walk.GitIgnorePolicy.Always
+    opts.sorted = true
+    let w = walk.Walk.new(opts)
+    let all = Vec.new<str>()
+    loop {
+        let next = w.next()
+        if next is .None {
+            break
+        }
+        let .Some(entry) = next else {
+            break
+        }
+        if entry.kind is std.sys.FileKind.File && g.matches(entry.rel, walk.EntryKind.File) {
+            all.push(display_path(entry.path, cwd))
+        }
+    }
+    if all.len() == 0 {
+        return ToolCallOutcome.ok("No files found")
+    }
+    all.sort()
+    let capped = all.len() > eff_limit
+    let shown = Vec.new<str>()
+    let i: u64 = 0
+    while i < all.len() && i < eff_limit {
+        shown.push(all[i].clone())
+        i = i + 1
+    }
+    let text = std.text.join(shown, "\n")
+    if capped {
+        text.push("\n[${shown.len()} results shown; refine the pattern]")
+    }
+    ToolCallOutcome.ok(text)
 }
 
 pub fn list_dir(path: Option<str>, limit: Option<u64>, cwd: str) -> ToolCallOutcome needs { std.sys.Fs } {
-    ToolCallOutcome.err("ls is not implemented yet")
+    let root = match path {
+        .Some(p) => resolve_path(p, cwd),
+        .None => cwd.clone(),
+    }
+    let entries: Option<Vec<std.sys.DirEntry>> = try { .Some(std.sys.Fs.list(root)?) } catch {
+        std.sys.IoError { kind, .. } => return ToolCallOutcome.err("${root}: ${kind.message()}"),
+    }
+    let .Some(entries) = entries else {
+        return ToolCallOutcome.err("${root}: could not list directory")
+    }
+    let eff_limit: u64 = match limit {
+        .Some(l) => if l > 0 { std.num.min<u64>(l, LS_MAX_ENTRIES) } else { LS_MAX_ENTRIES },
+        .None => LS_MAX_ENTRIES,
+    }
+    let names = Vec.new<str>()
+    for e in entries {
+        if e.kind is std.sys.FileKind.Dir {
+            names.push("${e.name}/")
+        } else {
+            names.push(e.name.clone())
+        }
+    }
+    names.sort()
+    if names.len() == 0 {
+        return ToolCallOutcome.ok("(empty directory)")
+    }
+    let capped = names.len() > eff_limit
+    let shown = Vec.new<str>()
+    let i: u64 = 0
+    while i < names.len() && i < eff_limit {
+        shown.push(names[i].clone())
+        i = i + 1
+    }
+    let text = std.text.join(shown, "\n")
+    if capped {
+        text.push("\n[${shown.len()} entries shown; refine the path or raise limit]")
+    }
+    ToolCallOutcome.ok(text)
 }

@@ -19,7 +19,7 @@ pub fn is_cut_boundary(ms: Vec<bloodharness.types.Message>, i: u64) -> bool {
     if i >= ms.len() {
         return false
     }
-    let .Some(m) = ms.get_cloned(i) else {
+    let .Some(m) = ms.get_view(i) else {
         return false
     }
     if m.role == .User {
@@ -42,7 +42,7 @@ pub fn cut_index(ms: Vec<bloodharness.types.Message>, keep_tokens: u64) -> u64 {
     let i = n
     while i > 0 && acc < keep_tokens {
         i -= 1
-        if ms.get_cloned(i) is .Some(m) {
+        if ms.get_view(i) is .Some(m) {
             acc += bloodharness.stats.estimate_message(m)
         }
     }
@@ -53,7 +53,7 @@ pub fn cut_index(ms: Vec<bloodharness.types.Message>, keep_tokens: u64) -> u64 {
         let j = n
         while j > 0 {
             j -= 1
-            if ms.get_cloned(j) is .Some(m) && m.role == .User {
+            if ms.get_view(j) is .Some(m) && m.role == .User {
                 return j
             }
         }
@@ -105,8 +105,8 @@ pub fn summary_prompt(ms: Vec<bloodharness.types.Message>, previous_summary: Opt
         out.push("Extra instructions: ${instructions}")
     }
     out.push("<conversation>\n${serialize_messages(ms)}\n</conversation>")
-    let rf = if read_files.is_empty() { "(none)".clone() } else { std.text.join(read_files, ", ") }
-    let mf = if modified_files.is_empty() { "(none)".clone() } else { std.text.join(modified_files, ", ") }
+    let rf = if read_files.is_empty() { "(none)" } else { std.text.join(read_files, ", ") }
+    let mf = if modified_files.is_empty() { "(none)" } else { std.text.join(modified_files, ", ") }
     out.push("Files read: ${rf}")
     out.push("Files modified: ${mf}")
     out.push("Write the summary now.")
@@ -129,7 +129,7 @@ pub fn summarize(provider: bloodharness.types.ProviderKind, model: str, options:
             allow_insecure_http: options.allow_insecure_http,
         },
     }
-    let result = bloodharness.provider.Provider.stream(req, .None, { ev => () })?
+    let result = bloodharness.provider.Provider.stream(req, .None, { _ev => () })?
     if result.stop == .Length || result.stop == .Error || result.stop == .Aborted || result.error is .Some(_) {
         fail bloodharness.types.ProviderError.Protocol { message: "compaction summary failed (${bloodharness.types.stop_name(result.stop)})" }
     }

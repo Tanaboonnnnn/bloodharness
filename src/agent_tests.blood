@@ -1,4 +1,6 @@
-// Tests for bloodharness.agent: state construction and provider options.
+// Tests for bloodharness.agent: state construction, the tool loop, retries, overflow
+// compaction, permissions, max turns, abort and session persistence. All offline: scripted
+// provider, MemFs, Env.Test, Clock.Test/Fixed, Signals.Test, PoolTasks.
 
 namespace bloodharness.agent_tests
 
@@ -22,8 +24,263 @@ priv fn options() -> bloodharness.agent.AgentOptions {
     }
 }
 
+priv fn tc(id: str, name: str, args: str) -> bloodharness.types.ToolCall {
+    bloodharness.types.ToolCall { id: id.clone(), name: name.clone(), arguments: args.clone() }
+}
+
+priv fn reply_with_calls(calls: Vec<bloodharness.types.ToolCall>) -> bloodharness.provider.StubReply {
+    bloodharness.provider.StubReply {
+        text: "",
+        thinking: "",
+        tool_calls: calls.clone(),
+        usage: bloodharness.types.Usage {},
+        stop: .ToolUse,
+        error: .None,
+        fail_with: .None,
+    }
+}
+
+priv fn reply_length(call: bloodharness.types.ToolCall) -> bloodharness.provider.StubReply {
+    let calls = Vec.new<bloodharness.types.ToolCall>()
+    calls.push(call.clone())
+    bloodharness.provider.StubReply {
+        text: "",
+        thinking: "",
+        tool_calls: calls,
+        usage: bloodharness.types.Usage {},
+        stop: .Length,
+        error: .None,
+        fail_with: .None,
+    }
+}
+
+priv fn long_text() -> str {
+    std.text.repeat("x", 40_000)
+}
+
+priv fn long_messages() -> Vec<bloodharness.types.Message> {
+    let ms = Vec.new<bloodharness.types.Message>()
+    let t = long_text()
+    ms.push(bloodharness.types.Message.user(t.clone()))
+    ms.push(bloodharness.types.Message.assistant([bloodharness.types.Block.text(t.clone())]))
+    ms.push(bloodharness.types.Message.user(t.clone()))
+    ms.push(bloodharness.types.Message.assistant([bloodharness.types.Block.text(t.clone())]))
+    ms.push(bloodharness.types.Message.user(t.clone()))
+    ms.push(bloodharness.types.Message.assistant([bloodharness.types.Block.text(t.clone())]))
+    ms
+}
+
+priv fn mem_state(opts: bloodharness.agent.AgentOptions) -> bloodharness.agent.AgentState needs { std.sys.Random, std.sys.Clock } {
+    let s = bloodharness.session.create_in_memory("/work", "openai", "mock")
+    bloodharness.agent.new_state(opts, s, Vec.new())
+}
+
+priv fn count_events(events: Vec<bloodharness.agent.AgentEvent>, kind: str) -> u64 {
+    let n: u64 = 0
+    for ev in events {
+        match ev {
+            bloodharness.agent.AgentEvent.TurnStart { .. } => if kind == "turn_start" { n += 1 },
+            bloodharness.agent.AgentEvent.ToolCall { .. } => if kind == "tool_call" { n += 1 },
+            bloodharness.agent.AgentEvent.ToolResult { .. } => if kind == "tool_result" { n += 1 },
+            bloodharness.agent.AgentEvent.Retry { .. } => if kind == "retry" { n += 1 },
+            bloodharness.agent.AgentEvent.Compaction { .. } => if kind == "compaction" { n += 1 },
+            bloodharness.agent.AgentEvent.Error { .. } => if kind == "error" { n += 1 },
+            bloodharness.agent.AgentEvent.Usage { .. } => if kind == "usage" { n += 1 },
+            bloodharness.agent.AgentEvent.TextDelta { .. } => if kind == "text_delta" { n += 1 },
+            bloodharness.agent.AgentEvent.ThinkingDelta { .. } => if kind == "thinking_delta" { n += 1 },
+            bloodharness.agent.AgentEvent.TurnEnd { .. } => if kind == "turn_end" { n += 1 },
+            bloodharness.agent.AgentEvent.Done { .. } => if kind == "done" { n += 1 },
+        }
+    }
+    n
+}
+
+priv fn has_done(events: Vec<bloodharness.agent.AgentEvent>, want: bloodharness.types.StopReason) -> bool {
+    for ev in events {
+        match ev {
+            bloodharness.agent.AgentEvent.Done { stop } => {
+                if stop == want {
+                    return true
+                }
+            },
+            _ => (),
+        }
+    }
+    false
+}
+
+priv fn first_tool_result(events: Vec<bloodharness.agent.AgentEvent>) -> Option<(str, bool)> {
+    for ev in events {
+        match ev {
+            bloodharness.agent.AgentEvent.ToolResult { content, is_error, .. } => {
+                return .Some((content.clone(), is_error))
+            },
+            _ => (),
+        }
+    }
+    .None
+}
+
+priv fn tool_result_at(events: Vec<bloodharness.agent.AgentEvent>, index: u64) -> Option<(str, bool)> {
+    let seen: u64 = 0
+    for ev in events {
+        match ev {
+            bloodharness.agent.AgentEvent.ToolResult { content, is_error, .. } => {
+                if seen == index {
+                    return .Some((content.clone(), is_error))
+                }
+                seen += 1
+            },
+            _ => (),
+        }
+    }
+    .None
+}
+
+// Scripted provider: summarize requests (system == SUMMARY_SYSTEM) answer `summary`; other
+// requests consume `replies` in order and repeat the last one when exhausted.
+priv layer ScriptedProvider(replies: Vec<bloodharness.provider.StubReply>, summary: str): bloodharness.provider.Provider {
+    let index: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    fn stream(req: bloodharness.types.ChatRequest, cancel: Option<std.tasks.CancelToken>, on_event: bloodharness.types.StreamEvent -> ()) -> bloodharness.types.ChatResult fails { bloodharness.types.ProviderError } {
+        let reply: bloodharness.provider.StubReply = if req.system == bloodharness.context.SUMMARY_SYSTEM {
+            bloodharness.provider.StubReply.text(summary.clone())
+        } else {
+            let i = index.fetch_add(1u64, std.sync.Ordering.AcqRel)
+            let n = replies.len()
+            if n == 0 {
+                bloodharness.provider.StubReply.text("")
+            } else if i < n {
+                replies.get_cloned(i) ?? bloodharness.provider.StubReply.text("")
+            } else {
+                replies.get_cloned(n - 1) ?? bloodharness.provider.StubReply.text("")
+            }
+        }
+        if reply.fail_with is .Some(e) {
+            fail e.clone()
+        }
+        on_event(bloodharness.types.StreamEvent.Start { model: req.model.clone() })
+        let blocks = Vec.new<bloodharness.types.Block>()
+        if !reply.thinking.is_empty() {
+            on_event(bloodharness.types.StreamEvent.ThinkingDelta { text: reply.thinking.clone() })
+            blocks.push(bloodharness.types.Block.Thinking { text: reply.thinking.clone() })
+        }
+        if !reply.text.is_empty() {
+            on_event(bloodharness.types.StreamEvent.TextDelta { text: reply.text.clone() })
+            blocks.push(bloodharness.types.Block.Text { text: reply.text.clone() })
+        }
+        let idx: u64 = 0
+        for c in reply.tool_calls {
+            on_event(bloodharness.types.StreamEvent.ToolCallStart { index: idx, id: c.id.clone(), name: c.name.clone() })
+            on_event(bloodharness.types.StreamEvent.ToolCallDelta { index: idx, arguments: c.arguments.clone() })
+            on_event(bloodharness.types.StreamEvent.ToolCallEnd { index: idx })
+            blocks.push(bloodharness.types.Block.ToolCall { id: c.id.clone(), name: c.name.clone(), arguments: c.arguments.clone() })
+            idx += 1
+        }
+        on_event(bloodharness.types.StreamEvent.Usage { usage: reply.usage.clone() })
+        let stop: bloodharness.types.StopReason = if reply.error is .Some(_) { .Error } else { reply.stop }
+        if reply.error is .Some(e) {
+            on_event(bloodharness.types.StreamEvent.Error { message: bloodharness.types.ProviderError.message(e), retryable: bloodharness.types.ProviderError.is_retryable(e), overflow: bloodharness.types.ProviderError.is_overflow(e) })
+        }
+        on_event(bloodharness.types.StreamEvent.Done { stop: stop })
+        bloodharness.types.ChatResult {
+            message: bloodharness.types.Message { role: .Assistant, content: blocks },
+            usage: reply.usage.clone(),
+            stop: stop,
+            response_id: "scripted",
+            error: reply.error.clone(),
+        }
+    }
+}
+
+// Abort provider: injects SIGINT after the first delta, then answers .Aborted when the
+// cancel token was cancelled by the agent's signal watcher.
+priv layer AbortProvider: bloodharness.provider.Provider needs { std.sys.Signals.TestControl, std.tasks.Tasks } {
+    fn stream(req: bloodharness.types.ChatRequest, cancel: Option<std.tasks.CancelToken>, on_event: bloodharness.types.StreamEvent -> ()) -> bloodharness.types.ChatResult fails { bloodharness.types.ProviderError } {
+        on_event(bloodharness.types.StreamEvent.Start { model: req.model.clone() })
+        on_event(bloodharness.types.StreamEvent.TextDelta { text: "partial" })
+        std.sys.Signals.Test.inject(.Int)
+        on_event(bloodharness.types.StreamEvent.TextDelta { text: "more" })
+        let aborted = false
+        if cancel is .Some(tok) {
+            if std.tasks.CancelToken.is_cancelled(tok) {
+                aborted = true
+            }
+        }
+        if aborted {
+            on_event(bloodharness.types.StreamEvent.Done { stop: .Aborted })
+            return bloodharness.types.ChatResult {
+                message: bloodharness.types.Message { role: .Assistant, content: Vec.new() },
+                usage: bloodharness.types.Usage {},
+                stop: .Aborted,
+                response_id: "abort",
+                error: .Some(bloodharness.types.ProviderError.Aborted),
+            }
+        }
+        on_event(bloodharness.types.StreamEvent.Done { stop: .Stop })
+        bloodharness.types.ChatResult {
+            message: bloodharness.types.Message.assistant([bloodharness.types.Block.text("done")]),
+            usage: bloodharness.types.Usage {},
+            stop: .Stop,
+            response_id: "ok",
+            error: .None,
+        }
+    }
+}
+
+priv layer PrefixProvider: bloodharness.provider.Provider {
+    let calls: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    fn stream(req: bloodharness.types.ChatRequest, cancel: Option<std.tasks.CancelToken>, on_event: bloodharness.types.StreamEvent -> ()) -> bloodharness.types.ChatResult fails { bloodharness.types.ProviderError } {
+        let n = calls.fetch_add(1u64, std.sync.Ordering.AcqRel)
+        let prefix_ok = req.system == "sys" && req.tools.len() == 4
+        if n == 0 {
+            let blocks = Vec.new<bloodharness.types.Block>()
+            blocks.push(bloodharness.types.Block.tool_call("c1", "read", "{\"path\":\"x\"}"))
+            on_event(bloodharness.types.StreamEvent.Start { model: req.model.clone() })
+            on_event(bloodharness.types.StreamEvent.ToolCallStart { index: 0, id: "c1", name: "read" })
+            on_event(bloodharness.types.StreamEvent.ToolCallDelta { index: 0, arguments: "{\"path\":\"x\"}" })
+            on_event(bloodharness.types.StreamEvent.ToolCallEnd { index: 0 })
+            on_event(bloodharness.types.StreamEvent.Done { stop: .ToolUse })
+            return bloodharness.types.ChatResult {
+                message: bloodharness.types.Message { role: .Assistant, content: blocks },
+                usage: bloodharness.types.Usage {},
+                stop: .ToolUse,
+                response_id: "prefix-1",
+                error: .None,
+            }
+        }
+        let text = if prefix_ok { "prefix-ok" } else { "prefix-changed" }
+        on_event(bloodharness.types.StreamEvent.Start { model: req.model.clone() })
+        on_event(bloodharness.types.StreamEvent.TextDelta { text: text.clone() })
+        on_event(bloodharness.types.StreamEvent.Done { stop: .Stop })
+        bloodharness.types.ChatResult {
+            message: bloodharness.types.Message.assistant([bloodharness.types.Block.text(text.clone())]),
+            usage: bloodharness.types.Usage {},
+            stop: .Stop,
+            response_id: "prefix-2",
+            error: .None,
+        }
+    }
+}
+
+priv layer PromptEchoProvider: bloodharness.provider.Provider {
+    fn stream(req: bloodharness.types.ChatRequest, cancel: Option<std.tasks.CancelToken>, on_event: bloodharness.types.StreamEvent -> ()) -> bloodharness.types.ChatResult fails { bloodharness.types.ProviderError } {
+        let first = req.messages.get_cloned(0) ?? bloodharness.types.Message.user("")
+        let text = first.text()
+        on_event(bloodharness.types.StreamEvent.Start { model: req.model.clone() })
+        on_event(bloodharness.types.StreamEvent.TextDelta { text: text.clone() })
+        on_event(bloodharness.types.StreamEvent.Done { stop: .Stop })
+        bloodharness.types.ChatResult {
+            message: bloodharness.types.Message.assistant([bloodharness.types.Block.text(text.clone())]),
+            usage: bloodharness.types.Usage {},
+            stop: .Stop,
+            response_id: "echo",
+            error: .None,
+        }
+    }
+}
+
 test "new state starts empty and carries options" {
-    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
         let s = bloodharness.session.create_in_memory("/work", "openai", "mock")
         let st = bloodharness.agent.new_state(options(), s, Vec.new())
         assert st.messages.len() == 0
@@ -35,5 +292,440 @@ test "new state starts empty and carries options" {
         assert po.session_id == "s1"
         assert po.allow_insecure_http
         assert po.max_tokens == 4096
+    }
+}
+
+test "multi-step tool loop appends tool result and continues" {
+    let replies = Vec.new<bloodharness.provider.StubReply>()
+    replies.push(bloodharness.provider.StubReply.tool_call("c1", "read", "{\"path\":\"x\"}"))
+    replies.push(bloodharness.provider.StubReply.text("final answer"))
+    provide { ScriptedProvider(replies, "## Goal\nsummary"), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks } {
+        let st = mem_state(options())
+        let events = Vec.new<bloodharness.agent.AgentEvent>()
+        let st2 = bloodharness.agent.run_turn(move st, "hi", { ev => events.push(ev.clone()) }, { _c => bloodharness.agent.Approval.Allow })
+        assert count_events(events, "turn_start") == 2
+        assert count_events(events, "tool_call") == 1
+        assert count_events(events, "tool_result") == 1
+        assert count_events(events, "usage") == 2
+        assert count_events(events, "turn_end") == 1
+        assert has_done(events, .Stop)
+        assert st2.turn == 2
+        assert st2.messages.len() == 4
+        assert st2.entry_ids.len() == 4
+        assert st2.session.entries.len() == 4
+        assert st2.messages[3].text() == "final answer"
+    }
+}
+
+test "unknown tool gets an error result without approval" {
+    let replies = Vec.new<bloodharness.provider.StubReply>()
+    replies.push(bloodharness.provider.StubReply.tool_call("c1", "nope", "{}"))
+    replies.push(bloodharness.provider.StubReply.text("done"))
+    provide { ScriptedProvider(replies, ""), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks } {
+        let st = mem_state(options())
+        let events = Vec.new<bloodharness.agent.AgentEvent>()
+        let approvals: u64 = 0
+        let st2 = bloodharness.agent.run_turn(move st, "hi", { ev => events.push(ev.clone()) }, { _c => { approvals += 1; bloodharness.agent.Approval.Allow } })
+        assert approvals == 0
+        assert has_done(events, .Stop)
+        let r = first_tool_result(events) ?? ("", false)
+        assert r.0 == "unknown tool: nope"
+        assert r.1
+        assert st2.messages.len() == 4
+    }
+}
+
+test "invalid arguments get error results without approval" {
+    let calls = Vec.new<bloodharness.types.ToolCall>()
+    calls.push(tc("c1", "read", "not json"))
+    calls.push(tc("c2", "read", "[]"))
+    let replies = Vec.new<bloodharness.provider.StubReply>()
+    replies.push(reply_with_calls(calls))
+    replies.push(bloodharness.provider.StubReply.text("done"))
+    provide { ScriptedProvider(replies, ""), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks } {
+        let st = mem_state(options())
+        let events = Vec.new<bloodharness.agent.AgentEvent>()
+        let approvals: u64 = 0
+        let st2 = bloodharness.agent.run_turn(move st, "hi", { ev => events.push(ev.clone()) }, { _c => { approvals += 1; bloodharness.agent.Approval.Allow } })
+        assert approvals == 0
+        assert has_done(events, .Stop)
+        assert count_events(events, "tool_result") == 2
+        let r0 = tool_result_at(events, 0) ?? ("", false)
+        let r1 = tool_result_at(events, 1) ?? ("", false)
+        assert r0.0.contains("invalid arguments")
+        assert r0.1
+        assert r1.0.contains("invalid arguments")
+        assert r1.1
+        assert st2.messages.len() == 4
+    }
+}
+
+test "retry on transient error then success" {
+    let replies = Vec.new<bloodharness.provider.StubReply>()
+    replies.push(bloodharness.provider.StubReply.text("x").with_fail(bloodharness.types.ProviderError.Http { status: 503, message: "overloaded", retryable: true }))
+    replies.push(bloodharness.provider.StubReply.text("x").with_fail(bloodharness.types.ProviderError.Http { status: 503, message: "overloaded", retryable: true }))
+    replies.push(bloodharness.provider.StubReply.text("ok"))
+    provide { ScriptedProvider(replies, ""), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks } {
+        let st = mem_state(options())
+        let events = Vec.new<bloodharness.agent.AgentEvent>()
+        let st2 = bloodharness.agent.run_turn(move st, "hi", { ev => events.push(ev.clone()) }, { _c => bloodharness.agent.Approval.Allow })
+        assert count_events(events, "retry") == 2
+        assert has_done(events, .Stop)
+        assert st2.messages.len() == 2
+        assert st2.messages[1].text() == "ok"
+        assert std.sys.Clock.now() == 6_000_000_000
+    }
+}
+
+test "retry stops after three retries and surfaces the error" {
+    let replies = Vec.new<bloodharness.provider.StubReply>()
+    replies.push(bloodharness.provider.StubReply.text("x").with_fail(bloodharness.types.ProviderError.Network { message: "down" }))
+    provide { ScriptedProvider(replies, ""), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks } {
+        let st = mem_state(options())
+        let events = Vec.new<bloodharness.agent.AgentEvent>()
+        let st2 = bloodharness.agent.run_turn(move st, "hi", { ev => events.push(ev.clone()) }, { _c => bloodharness.agent.Approval.Allow })
+        assert count_events(events, "retry") == 3
+        assert count_events(events, "error") == 1
+        assert has_done(events, .Error)
+        assert st2.messages.len() == 1
+        assert std.sys.Clock.now() == 14_000_000_000
+    }
+}
+
+test "retry on in-stream transient error then success" {
+    let replies = Vec.new<bloodharness.provider.StubReply>()
+    replies.push(bloodharness.provider.StubReply.text("x").with_error(bloodharness.types.ProviderError.Http { status: 503, message: "overloaded", retryable: true }))
+    replies.push(bloodharness.provider.StubReply.text("ok"))
+    provide { ScriptedProvider(replies, ""), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks } {
+        let st = mem_state(options())
+        let events = Vec.new<bloodharness.agent.AgentEvent>()
+        let st2 = bloodharness.agent.run_turn(move st, "hi", { ev => events.push(ev.clone()) }, { _c => bloodharness.agent.Approval.Allow })
+        assert count_events(events, "retry") == 1
+        assert count_events(events, "error") == 1
+        assert has_done(events, .Stop)
+        assert st2.messages.len() == 2
+        assert st2.messages[1].text() == "ok"
+        assert std.sys.Clock.now() == 2_000_000_000
+    }
+}
+
+test "non-retryable error is not retried" {
+    let replies = Vec.new<bloodharness.provider.StubReply>()
+    replies.push(bloodharness.provider.StubReply.text("x").with_fail(bloodharness.types.ProviderError.Http { status: 400, message: "insufficient quota", retryable: false }))
+    provide { ScriptedProvider(replies, ""), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks } {
+        let st = mem_state(options())
+        let events = Vec.new<bloodharness.agent.AgentEvent>()
+        let st2 = bloodharness.agent.run_turn(move st, "hi", { ev => events.push(ev.clone()) }, { _c => bloodharness.agent.Approval.Allow })
+        assert count_events(events, "retry") == 0
+        assert count_events(events, "error") == 1
+        assert has_done(events, .Error)
+        assert st2.messages.len() == 1
+        assert std.sys.Clock.now() == 0
+    }
+}
+
+test "overflow triggers one compaction and retry" {
+    let replies = Vec.new<bloodharness.provider.StubReply>()
+    replies.push(bloodharness.provider.StubReply.text("x").with_fail(bloodharness.types.ProviderError.Overflow { message: "maximum context length" }))
+    replies.push(bloodharness.provider.StubReply.text("after-compaction"))
+    provide { ScriptedProvider(replies, "## Goal\nShip it."), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks } {
+        let s = bloodharness.session.create_in_memory("/work", "openai", "mock")
+        let st = bloodharness.agent.new_state(options(), s, long_messages())
+        let events = Vec.new<bloodharness.agent.AgentEvent>()
+        let st2 = bloodharness.agent.run_turn(move st, "hi", { ev => events.push(ev.clone()) }, { _c => bloodharness.agent.Approval.Allow })
+        assert count_events(events, "compaction") == 1
+        assert count_events(events, "retry") == 0
+        assert has_done(events, .Stop)
+        assert st2.overflow_retries == 1
+        assert st2.last_summary is .Some(sum) && sum.contains("## Goal")
+        assert st2.messages.len() == 5
+        assert st2.messages[0].text().starts_with(bloodharness.types.COMPACTION_PREFIX)
+        assert st2.messages[4].text() == "after-compaction"
+        let compactions: u64 = 0
+        for e in st2.session.entries {
+            if e.kind == "compaction" {
+                compactions += 1
+            }
+        }
+        assert compactions == 1
+    }
+}
+
+test "overflow with nothing to compact surfaces the error" {
+    let replies = Vec.new<bloodharness.provider.StubReply>()
+    replies.push(bloodharness.provider.StubReply.text("x").with_fail(bloodharness.types.ProviderError.Overflow { message: "maximum context length" }))
+    provide { ScriptedProvider(replies, "## Goal\nsummary"), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks } {
+        let st = mem_state(options())
+        let events = Vec.new<bloodharness.agent.AgentEvent>()
+        let st2 = bloodharness.agent.run_turn(move st, "hi", { ev => events.push(ev.clone()) }, { _c => bloodharness.agent.Approval.Allow })
+        assert count_events(events, "compaction") == 0
+        assert count_events(events, "error") == 1
+        assert has_done(events, .Error)
+        assert st2.overflow_retries == 1
+        assert st2.messages.len() == 1
+    }
+}
+
+test "length-truncated assistant message fails its tool calls" {
+    let replies = Vec.new<bloodharness.provider.StubReply>()
+    replies.push(reply_length(tc("c1", "bash", "{\"command\":\"echo hi\"}")))
+    provide { ScriptedProvider(replies, ""), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks } {
+        let st = mem_state(options())
+        let events = Vec.new<bloodharness.agent.AgentEvent>()
+        let approvals: u64 = 0
+        let st2 = bloodharness.agent.run_turn(move st, "hi", { ev => events.push(ev.clone()) }, { _c => { approvals += 1; bloodharness.agent.Approval.Allow } })
+        assert approvals == 0
+        assert has_done(events, .Length)
+        let r = first_tool_result(events) ?? ("", false)
+        assert r.0 == "tool call not executed: response was truncated (length). Re-issue the call."
+        assert r.1
+        assert st2.messages.len() == 3
+    }
+}
+
+test "permissions ask deny" {
+    let replies = Vec.new<bloodharness.provider.StubReply>()
+    replies.push(bloodharness.provider.StubReply.tool_call("c1", "bash", "{\"command\":\"echo hi\"}"))
+    replies.push(bloodharness.provider.StubReply.text("done"))
+    provide { ScriptedProvider(replies, ""), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks } {
+        let st = mem_state(options())
+        let events = Vec.new<bloodharness.agent.AgentEvent>()
+        let approvals: u64 = 0
+        let st2 = bloodharness.agent.run_turn(move st, "hi", { ev => events.push(ev.clone()) }, { _c => { approvals += 1; bloodharness.agent.Approval.Deny } })
+        assert approvals == 1
+        assert has_done(events, .Stop)
+        let r = first_tool_result(events) ?? ("", false)
+        assert r.0 == "user denied bash"
+        assert r.1
+        assert st2.messages.len() == 4
+    }
+}
+
+test "permissions ask allow" {
+    let replies = Vec.new<bloodharness.provider.StubReply>()
+    replies.push(bloodharness.provider.StubReply.tool_call("c1", "bash", "{\"command\":\"echo hi\"}"))
+    replies.push(bloodharness.provider.StubReply.text("done"))
+    provide { ScriptedProvider(replies, ""), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks } {
+        let st = mem_state(options())
+        let events = Vec.new<bloodharness.agent.AgentEvent>()
+        let approvals: u64 = 0
+        let st2 = bloodharness.agent.run_turn(move st, "hi", { ev => events.push(ev.clone()) }, { _c => { approvals += 1; bloodharness.agent.Approval.Allow } })
+        assert approvals == 1
+        assert has_done(events, .Stop)
+        let r = first_tool_result(events) ?? ("", false)
+        assert !r.0.contains("user denied")
+        assert st2.messages.len() == 4
+    }
+}
+
+test "permissions allow all sets yolo for later calls" {
+    let calls = Vec.new<bloodharness.types.ToolCall>()
+    calls.push(tc("c1", "bash", "{\"command\":\"echo one\"}"))
+    calls.push(tc("c2", "bash", "{\"command\":\"echo two\"}"))
+    let replies = Vec.new<bloodharness.provider.StubReply>()
+    replies.push(reply_with_calls(calls))
+    replies.push(bloodharness.provider.StubReply.text("done"))
+    provide { ScriptedProvider(replies, ""), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks } {
+        let st = mem_state(options())
+        let events = Vec.new<bloodharness.agent.AgentEvent>()
+        let approvals: u64 = 0
+        let st2 = bloodharness.agent.run_turn(move st, "hi", { ev => events.push(ev.clone()) }, { _c => { approvals += 1; bloodharness.agent.Approval.AllowAll } })
+        assert approvals == 1
+        assert st2.options.yolo
+        assert has_done(events, .Stop)
+        assert count_events(events, "tool_result") == 2
+        let r0 = tool_result_at(events, 0) ?? ("", false)
+        let r1 = tool_result_at(events, 1) ?? ("", false)
+        assert !r0.0.contains("user denied")
+        assert !r1.0.contains("user denied")
+    }
+}
+
+test "permissions yolo skips approval" {
+    let replies = Vec.new<bloodharness.provider.StubReply>()
+    replies.push(bloodharness.provider.StubReply.tool_call("c1", "bash", "{\"command\":\"echo hi\"}"))
+    replies.push(bloodharness.provider.StubReply.text("done"))
+    provide { ScriptedProvider(replies, ""), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks } {
+        let o = options()
+        o.yolo = true
+        let st = mem_state(o)
+        let events = Vec.new<bloodharness.agent.AgentEvent>()
+        let approvals: u64 = 0
+        let _ = bloodharness.agent.run_turn(move st, "hi", { ev => events.push(ev.clone()) }, { _c => { approvals += 1; bloodharness.agent.Approval.Deny } })
+        assert approvals == 0
+        assert has_done(events, .Stop)
+        let r = first_tool_result(events) ?? ("", false)
+        assert !r.0.contains("user denied")
+    }
+}
+
+test "permissions readonly denies mutating tools" {
+    let replies = Vec.new<bloodharness.provider.StubReply>()
+    replies.push(bloodharness.provider.StubReply.tool_call("c1", "bash", "{\"command\":\"echo hi\"}"))
+    replies.push(bloodharness.provider.StubReply.text("done"))
+    provide { ScriptedProvider(replies, ""), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks } {
+        let o = options()
+        o.readonly = true
+        let st = mem_state(o)
+        let events = Vec.new<bloodharness.agent.AgentEvent>()
+        let approvals: u64 = 0
+        let _ = bloodharness.agent.run_turn(move st, "hi", { ev => events.push(ev.clone()) }, { _c => { approvals += 1; bloodharness.agent.Approval.Allow } })
+        assert approvals == 0
+        assert has_done(events, .Stop)
+        let r = first_tool_result(events) ?? ("", false)
+        assert r.0 == "read-only mode: bash is disabled"
+        assert r.1
+    }
+}
+
+test "max turns stops with error" {
+    let replies = Vec.new<bloodharness.provider.StubReply>()
+    replies.push(bloodharness.provider.StubReply.tool_call("c1", "read", "{\"path\":\"x\"}"))
+    provide { ScriptedProvider(replies, ""), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks } {
+        let o = options()
+        o.max_turns = 2
+        let st = mem_state(o)
+        let events = Vec.new<bloodharness.agent.AgentEvent>()
+        let st2 = bloodharness.agent.run_turn(move st, "hi", { ev => events.push(ev.clone()) }, { _c => bloodharness.agent.Approval.Allow })
+        assert count_events(events, "turn_start") == 2
+        assert count_events(events, "tool_result") == 2
+        assert count_events(events, "error") == 1
+        assert has_done(events, .Error)
+        assert st2.turn == 2
+    }
+}
+
+test "abort at start emits done aborted" {
+    let replies = Vec.new<bloodharness.provider.StubReply>()
+    replies.push(bloodharness.provider.StubReply.text("never"))
+    provide { ScriptedProvider(replies, ""), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks } {
+        let st = mem_state(options())
+        st.aborted = true
+        let events = Vec.new<bloodharness.agent.AgentEvent>()
+        let st2 = bloodharness.agent.run_turn(move st, "hi", { ev => events.push(ev.clone()) }, { _c => bloodharness.agent.Approval.Allow })
+        assert count_events(events, "turn_start") == 0
+        assert has_done(events, .Aborted)
+        assert st2.messages.len() == 0
+        assert st2.aborted
+    }
+}
+
+test "SIGINT aborts the stream" {
+    provide { AbortProvider, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks } {
+        let st = mem_state(options())
+        let events = Vec.new<bloodharness.agent.AgentEvent>()
+        let st2 = bloodharness.agent.run_turn(move st, "hi", { ev => events.push(ev.clone()) }, { _c => bloodharness.agent.Approval.Allow })
+        assert st2.aborted
+        assert has_done(events, .Aborted)
+        assert count_events(events, "turn_start") == 1
+        assert count_events(events, "text_delta") == 2
+        assert st2.messages.len() == 1
+    }
+}
+
+test "session persistence writes messages and compaction entries" {
+    let replies = Vec.new<bloodharness.provider.StubReply>()
+    replies.push(bloodharness.provider.StubReply.text("x").with_fail(bloodharness.types.ProviderError.Overflow { message: "maximum context length" }))
+    replies.push(bloodharness.provider.StubReply.text("after-compaction"))
+    provide { ScriptedProvider(replies, "## Goal\npersisted."), std.sys.SystemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("bh-agent")?
+        defer std.r#test.TempDir.close(move t)?
+        std.sys.Env.Test.set("XDG_DATA_HOME", t.path())
+        let s = bloodharness.session.create("/work", "openai", "mock")?
+        for m in long_messages() {
+            let _ = bloodharness.session.append_message(mut s, m.clone())?
+        }
+        let st = bloodharness.agent.new_state(options(), s, bloodharness.session.model_messages(s))
+        let events = Vec.new<bloodharness.agent.AgentEvent>()
+        let st2 = bloodharness.agent.run_turn(move st, "hi", { ev => events.push(ev.clone()) }, { _c => bloodharness.agent.Approval.Allow })
+        assert has_done(events, .Stop)
+        let opened = bloodharness.session.open(st2.session.header.id)?
+        let all = bloodharness.session.messages(opened)
+        assert all.len() == 8
+        let compactions: u64 = 0
+        for e in opened.entries {
+            if e.kind == "compaction" {
+                compactions += 1
+            }
+        }
+        assert compactions == 1
+        let model_msgs = bloodharness.session.model_messages(opened)
+        assert model_msgs.len() == 5
+        assert model_msgs[0].text().starts_with(bloodharness.types.COMPACTION_PREFIX)
+        assert model_msgs[4].text() == "after-compaction"
+    }
+}
+
+test "manual compact helper compacts and reports nothing to compact" {
+    let replies = Vec.new<bloodharness.provider.StubReply>()
+    provide { ScriptedProvider(replies, "## Goal\nmanual summary"), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks } {
+        let s = bloodharness.session.create_in_memory("/work", "openai", "mock")
+        let st = bloodharness.agent.new_state(options(), s, long_messages())
+        let events = Vec.new<bloodharness.agent.AgentEvent>()
+        let st2 = bloodharness.agent.compact(move st, "focus on tests", { ev => events.push(ev.clone()) })
+        assert count_events(events, "compaction") == 1
+        assert st2.last_summary is .Some(sum) && sum.contains("manual summary")
+        assert st2.messages.len() == 3
+        assert st2.messages[0].text().starts_with(bloodharness.types.COMPACTION_PREFIX)
+        let s2 = bloodharness.session.create_in_memory("/work", "openai", "mock")
+        let st_short = bloodharness.agent.new_state(options(), s2, Vec.new())
+        let events2 = Vec.new<bloodharness.agent.AgentEvent>()
+        let st3 = bloodharness.agent.compact(move st_short, "", { ev => events2.push(ev.clone()) })
+        assert count_events(events2, "compaction") == 0
+        assert count_events(events2, "error") == 1
+        assert st3.messages.len() == 0
+    }
+}
+
+test "new state aligns entry ids with session messages" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let s = bloodharness.session.create_in_memory("/work", "openai", "mock")
+        let e1 = bloodharness.session.append_message(mut s, bloodharness.types.Message.user("one"))?
+        let e2 = bloodharness.session.append_message(mut s, bloodharness.types.Message.assistant([bloodharness.types.Block.text("two")]))?
+        let msgs = bloodharness.session.model_messages(s)
+        let st = bloodharness.agent.new_state(options(), s, msgs)
+        assert st.entry_ids.len() == 2
+        assert st.entry_ids[0] == e1.id
+        assert st.entry_ids[1] == e2.id
+        let comp = bloodharness.session.append_compaction(mut s, "## Goal\nx", e2.id.clone(), 100)?
+        let e3 = bloodharness.session.append_message(mut s, bloodharness.types.Message.user("three"))?
+        let msgs2 = bloodharness.session.model_messages(s)
+        let st2 = bloodharness.agent.new_state(options(), s, msgs2)
+        assert msgs2.len() == 3
+        assert st2.entry_ids.len() == 3
+        assert st2.entry_ids[0] == comp.id
+        assert st2.entry_ids[1] == e2.id
+        assert st2.entry_ids[2] == e3.id
+    }
+}
+
+
+test "prefix freeze keeps system prompt and tools identical across requests" {
+    provide { PrefixProvider, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks } {
+        let o = options()
+        o.tool_specs = bloodharness.tools.specs(bloodharness.tools.default_tools())
+        let st = mem_state(o)
+        let events = Vec.new<bloodharness.agent.AgentEvent>()
+        let st2 = bloodharness.agent.run_turn(move st, "hi", { ev => events.push(ev.clone()) }, { _c => bloodharness.agent.Approval.Allow })
+        assert has_done(events, .Stop)
+        assert st2.messages.len() == 4
+        assert st2.messages[3].text() == "prefix-ok"
+    }
+}
+
+test "compaction passes read and modified files to the summary prompt" {
+    provide { PromptEchoProvider, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks } {
+        let s = bloodharness.session.create_in_memory("/work", "openai", "mock")
+        let st = bloodharness.agent.new_state(options(), s, long_messages())
+        st.read_files.push("a.blood")
+        st.modified_files.push("b.blood")
+        let events = Vec.new<bloodharness.agent.AgentEvent>()
+        let st2 = bloodharness.agent.compact(move st, "focus on tests", { ev => events.push(ev.clone()) })
+        assert count_events(events, "compaction") == 1
+        assert st2.last_summary is .Some(sum) && sum.contains("Files read: a.blood")
+        assert st2.last_summary is .Some(sum2) && sum2.contains("Files modified: b.blood")
+        assert st2.last_summary is .Some(sum3) && sum3.contains("Extra instructions: focus on tests")
+        assert st2.read_files.len() == 1
+        assert st2.modified_files.len() == 1
     }
 }

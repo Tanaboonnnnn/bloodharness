@@ -59,3 +59,375 @@ test "execute rejects unknown and read-only mutating tools" {
         assert denied.content.contains("read-only")
     }
 }
+
+test "validate_args checks required fields and types" {
+    let ok = std.json.Value.parse("{\"path\":\"a.txt\",\"offset\":1,\"limit\":5}")?
+    assert bloodharness.tools.validate_args("read", ok) is .None
+    let missing = std.json.Value.parse("{}")?
+    let m = bloodharness.tools.validate_args("read", missing)
+    assert m is .Some(msg) && msg.contains("path")
+    let wrong = std.json.Value.parse("{\"path\":5}")?
+    let w = bloodharness.tools.validate_args("read", wrong)
+    assert w is .Some(msg) && msg.contains("path")
+    let bad_edit = std.json.Value.parse("{\"path\":\"a\",\"edits\":[]}")?
+    assert bloodharness.tools.validate_args("edit", bad_edit) is .Some(_)
+    let good_edit = std.json.Value.parse("{\"path\":\"a\",\"edits\":[{\"oldText\":\"x\",\"newText\":\"y\"}]}")?
+    assert bloodharness.tools.validate_args("edit", good_edit) is .None
+    let bad_edit_item = std.json.Value.parse("{\"path\":\"a\",\"edits\":[{\"oldText\":\"x\"}]}")?
+    assert bloodharness.tools.validate_args("edit", bad_edit_item) is .Some(_)
+    let bad_bash = std.json.Value.parse("{\"command\":\"ls\",\"timeout\":\"5\"}")?
+    assert bloodharness.tools.validate_args("bash", bad_bash) is .Some(_)
+    let bad_grep = std.json.Value.parse("{\"pattern\":\"x\",\"ignoreCase\":\"yes\"}")?
+    assert bloodharness.tools.validate_args("grep", bad_grep) is .Some(_)
+    let bad_ls = std.json.Value.parse("{\"path\":1}")?
+    assert bloodharness.tools.validate_args("ls", bad_ls) is .Some(_)
+    let nonobj = std.json.Value.parse("[]")?
+    assert bloodharness.tools.validate_args("ls", nonobj) is .Some(_)
+    let good_grep = std.json.Value.parse("{\"pattern\":\"x\",\"path\":\"src\",\"glob\":\"*.blood\",\"ignoreCase\":true,\"literal\":false,\"limit\":10}")?
+    assert bloodharness.tools.validate_args("grep", good_grep) is .None
+    let good_glob = std.json.Value.parse("{\"pattern\":\"*.blood\",\"path\":\"src\",\"limit\":10}")?
+    assert bloodharness.tools.validate_args("glob", good_glob) is .None
+    let good_ls = std.json.Value.parse("{\"path\":\"src\",\"limit\":10}")?
+    assert bloodharness.tools.validate_args("ls", good_ls) is .None
+}
+
+test "execute rejects invalid JSON and bad args" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test } {
+        let bad = bloodharness.types.ToolCall { id: "c1", name: "read", arguments: "{not json" }
+        let out = bloodharness.tools.execute(bad, "/tmp", false)
+        assert out.is_error && out.content.contains("invalid arguments")
+        let nonobj = bloodharness.types.ToolCall { id: "c2", name: "read", arguments: "[]" }
+        let out2 = bloodharness.tools.execute(nonobj, "/tmp", false)
+        assert out2.is_error && out2.content.contains("invalid arguments")
+        let missing = bloodharness.types.ToolCall { id: "c3", name: "read", arguments: "{}" }
+        let out3 = bloodharness.tools.execute(missing, "/tmp", false)
+        assert out3.is_error && out3.content.contains("path")
+    }
+}
+
+test "read numbers lines and pages with offset and limit" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/w")?
+        std.sys.Fs.write("/w/a.txt", std.bytes.of_str("alpha\nbeta\ngamma\ndelta\n"))?
+        let r = bloodharness.tools.read_file("a.txt", .None, .None, "/w")
+        assert !r.is_error
+        assert r.content == "1\talpha\n2\tbeta\n3\tgamma\n4\tdelta"
+        assert r.read_files.len() == 1 && r.read_files[0] == "a.txt"
+        let p = bloodharness.tools.read_file("a.txt", .Some(2), .Some(2), "/w")
+        assert p.content == "2\tbeta\n3\tgamma\n[Showing lines 2-3 of 4. Use offset=4 to continue.]"
+        let last = bloodharness.tools.read_file("a.txt", .Some(4), .None, "/w")
+        assert last.content == "4\tdelta"
+        let missing = bloodharness.tools.read_file("nope.txt", .None, .None, "/w")
+        assert missing.is_error && missing.content.contains("nope.txt")
+        let bin_bytes = Vec.new<u8>()
+        bin_bytes.push(0u8)
+        bin_bytes.push(97u8)
+        std.sys.Fs.write("/w/bin.dat", bin_bytes)?
+        let bin = bloodharness.tools.read_file("bin.dat", .None, .None, "/w")
+        assert bin.is_error && bin.content.contains("binary file")
+    }
+}
+
+test "read caps at 2000 lines and 50KB with continuation notices" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/w")?
+        let big = ""
+        let i: u64 = 0
+        while i < 2100 {
+            big.push("line${i + 1}\n")
+            i = i + 1
+        }
+        std.sys.Fs.write("/w/lines.txt", std.bytes.of_str(big))?
+        let r = bloodharness.tools.read_file("lines.txt", .None, .None, "/w")
+        assert !r.is_error
+        assert r.content.contains("2000\tline2000")
+        assert !r.content.contains("2001\tline2001")
+        assert r.content.contains("[Showing lines 1-2000 of 2100. Use offset=2001 to continue.]")
+        let wide = ""
+        let j: u64 = 0
+        while j < 100 {
+            wide.push("w${j + 1} ${std.text.repeat("x", 990)}\n")
+            j = j + 1
+        }
+        std.sys.Fs.write("/w/wide.txt", std.bytes.of_str(wide))?
+        let r2 = bloodharness.tools.read_file("wide.txt", .None, .None, "/w")
+        assert !r2.is_error
+        assert r2.content.contains("[Showing lines 1-")
+        assert r2.content.contains("Use offset=")
+        assert !r2.content.contains("100\t")
+        let huge = "z${std.text.repeat("y", 60000)}"
+        std.sys.Fs.write("/w/huge.txt", std.bytes.of_str(huge))?
+        let r3 = bloodharness.tools.read_file("huge.txt", .None, .None, "/w")
+        assert !r3.is_error
+        assert r3.content.contains("truncated to 51200 bytes")
+        assert r3.content.len() < 52000
+    }
+}
+
+test "bash runs commands, captures output and exit codes" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test } {
+        let t = std.r#test.TempDir.with_prefix("bh-bash")?
+        defer std.r#test.TempDir.close(move t)?
+        let cwd = t.path()
+        let r = bloodharness.tools.run_bash("echo hello", .None, cwd)
+        assert !r.is_error
+        assert r.content == "hello\n"
+        let both = bloodharness.tools.run_bash("echo out; echo err >&2", .None, cwd)
+        assert !both.is_error
+        assert both.content.contains("out") && both.content.contains("err")
+        let fail = bloodharness.tools.run_bash("echo oops; exit 3", .None, cwd)
+        assert fail.is_error
+        assert fail.content.contains("oops")
+        assert fail.content.contains("Command exited with code 3")
+        let empty = bloodharness.tools.run_bash("true", .None, cwd)
+        assert !empty.is_error && empty.content == "(no output)"
+        let cwd_check = bloodharness.tools.run_bash("pwd", .None, cwd)
+        assert cwd_check.content.trim() == cwd
+    }
+}
+
+test "bash timeout kills the process tree and keeps partial output" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.sys.Clock.Live } {
+        let t = std.r#test.TempDir.with_prefix("bh-timeout")?
+        defer std.r#test.TempDir.close(move t)?
+        let cwd = t.path()
+        let start = std.time.wall_ns()
+        let r = bloodharness.tools.run_bash("echo before; sleep 30", .Some(1), cwd)
+        let elapsed_ms = (std.time.wall_ns() - start) / 1_000_000
+        assert r.is_error
+        assert r.content.contains("before")
+        assert r.content.contains("timed out after 1s")
+        assert elapsed_ms < 8000
+    }
+}
+
+test "bash tail-truncates large output and spills full output to a temp file" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test } {
+        let t = std.r#test.TempDir.with_prefix("bh-tail")?
+        defer std.r#test.TempDir.close(move t)?
+        let cwd = t.path()
+        let r = bloodharness.tools.run_bash("i=0; while [ $$i -lt 3000 ]; do echo \"line-$$i-xxxxxxxxxxxxxxxxxxxx\"; i=$$((i+1)); done", .None, cwd)
+        assert !r.is_error
+        assert r.content.contains("Full output: ")
+        assert r.content.contains("line-2999-")
+        assert !r.content.contains("line-0-")
+        let idx = r.content.find("Full output: ")?
+        let path = r.content[idx + 13..r.content.len()].trim()
+        let full = std.sys.Fs.read_text(path)?
+        assert full.contains("line-0-")
+        assert full.contains("line-2999-")
+        std.sys.Fs.remove(path)?
+    }
+}
+
+test "bash falls back to captured run under Process.Test" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test } {
+        let r = bloodharness.tools.run_bash("echo hi", .None, "/tmp")
+        assert !r.is_error
+        assert r.content == "(no output)"
+    }
+}
+
+test "edit replaces unique blocks and reports a diff" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let t = std.r#test.TempDir.with_prefix("bh-edit")?
+        defer std.r#test.TempDir.close(move t)?
+        let cwd = t.path()
+        std.sys.Fs.write(std.path.join(cwd, "a.txt"), std.bytes.of_str("one\ntwo\nthree\n"))?
+        let edits: Vec<bloodharness.tools.EditSpec> = [bloodharness.tools.EditSpec { old_text: "two", new_text: "TWO" }]
+        let r = bloodharness.tools.edit_file("a.txt", edits, cwd)
+        assert !r.is_error
+        assert r.content.contains("Successfully replaced 1 block(s) in a.txt")
+        assert r.diff.contains("-two") && r.diff.contains("+TWO")
+        assert r.modified_files.len() == 1
+        let text = std.sys.Fs.read_text(std.path.join(cwd, "a.txt"))?
+        assert text == "one\nTWO\nthree\n"
+    }
+}
+
+test "edit applies multiple edits and preserves CRLF and BOM" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let t = std.r#test.TempDir.with_prefix("bh-edit2")?
+        defer std.r#test.TempDir.close(move t)?
+        let cwd = t.path()
+        let original = "\u{FEFF}alpha\r\nbeta\r\ngamma\r\n"
+        std.sys.Fs.write(std.path.join(cwd, "b.txt"), std.bytes.of_str(original))?
+        let edits: Vec<bloodharness.tools.EditSpec> = [
+            bloodharness.tools.EditSpec { old_text: "alpha", new_text: "ALPHA" },
+            bloodharness.tools.EditSpec { old_text: "gamma", new_text: "GAMMA" },
+        ]
+        let r = bloodharness.tools.edit_file("b.txt", edits, cwd)
+        assert !r.is_error
+        let text = std.sys.Fs.read_text(std.path.join(cwd, "b.txt"))?
+        assert text == "\u{FEFF}ALPHA\r\nbeta\r\nGAMMA\r\n"
+    }
+}
+
+test "edit rejects missing, ambiguous, overlapping and empty oldText without writing" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let t = std.r#test.TempDir.with_prefix("bh-edit3")?
+        defer std.r#test.TempDir.close(move t)?
+        let cwd = t.path()
+        let path = std.path.join(cwd, "c.txt")
+        std.sys.Fs.write(path, std.bytes.of_str("foo bar foo\nbaz\n"))?
+        let missing = bloodharness.tools.edit_file("c.txt", [bloodharness.tools.EditSpec { old_text: "nope", new_text: "x" }], cwd)
+        assert missing.is_error && missing.content.contains("edit 0") && missing.content.contains("not found")
+        let amb = bloodharness.tools.edit_file("c.txt", [bloodharness.tools.EditSpec { old_text: "foo", new_text: "x" }], cwd)
+        assert amb.is_error && amb.content.contains("matches 2 times")
+        let empty = bloodharness.tools.edit_file("c.txt", [bloodharness.tools.EditSpec { old_text: "", new_text: "x" }], cwd)
+        assert empty.is_error && empty.content.contains("must not be empty")
+        let overlap = bloodharness.tools.edit_file("c.txt", [
+            bloodharness.tools.EditSpec { old_text: "foo bar", new_text: "x" },
+            bloodharness.tools.EditSpec { old_text: "bar foo", new_text: "y" },
+        ], cwd)
+        assert overlap.is_error && overlap.content.contains("overlaps")
+        let text = std.sys.Fs.read_text(path)?
+        assert text == "foo bar foo\nbaz\n"
+    }
+}
+
+test "write creates parent dirs, overwrites and reports bytes" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let t = std.r#test.TempDir.with_prefix("bh-write")?
+        defer std.r#test.TempDir.close(move t)?
+        let cwd = t.path()
+        let r = bloodharness.tools.write_file("sub/dir/a.txt", "hello", cwd)
+        assert !r.is_error
+        assert r.content.contains("Successfully wrote to sub/dir/a.txt")
+        assert r.content.contains("5 bytes")
+        assert r.modified_files.len() == 1
+        assert r.diff.contains("+hello")
+        let text = std.sys.Fs.read_text(std.path.join(cwd, "sub/dir/a.txt"))?
+        assert text == "hello"
+        let r2 = bloodharness.tools.write_file("sub/dir/a.txt", "world!", cwd)
+        assert !r2.is_error
+        assert r2.diff.contains("-hello") && r2.diff.contains("+world!")
+        assert std.sys.Fs.read_text(std.path.join(cwd, "sub/dir/a.txt"))? == "world!"
+    }
+}
+
+test "grep finds matches with limits, literal, ignoreCase and glob" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let t = std.r#test.TempDir.with_prefix("bh-grep")?
+        defer std.r#test.TempDir.close(move t)?
+        let cwd = t.path()
+        std.sys.Fs.make_dir_all(std.path.join(cwd, "src"))?
+        std.sys.Fs.write(std.path.join(cwd, "src/a.blood"), std.bytes.of_str("fn alpha()\nlet beta = 1\n"))?
+        std.sys.Fs.write(std.path.join(cwd, "src/b.txt"), std.bytes.of_str("alpha beta\nalpha\n"))?
+        let bin = Vec.new<u8>()
+        bin.push(0u8)
+        bin.push(97u8)
+        bin.push(108u8)
+        bin.push(112u8)
+        bin.push(104u8)
+        bin.push(97u8)
+        std.sys.Fs.write(std.path.join(cwd, "src/bin.dat"), bin)?
+        let r = bloodharness.tools.grep_files("alpha", .None, .None, false, false, .None, cwd)
+        assert !r.is_error
+        assert r.content.contains("src/a.blood:1: fn alpha()")
+        assert r.content.contains("src/b.txt:1: alpha beta")
+        assert r.content.contains("src/b.txt:2: alpha")
+        assert !r.content.contains("bin.dat")
+        assert r.read_files.len() == 2
+        let g = bloodharness.tools.grep_files("alpha", .None, .Some("*.blood"), false, false, .None, cwd)
+        assert g.content.contains("src/a.blood:1")
+        assert !g.content.contains("b.txt")
+        let lit = bloodharness.tools.grep_files("alpha()", .None, .None, false, true, .None, cwd)
+        assert lit.content.contains("src/a.blood:1")
+        let ic = bloodharness.tools.grep_files("ALPHA", .None, .None, true, false, .None, cwd)
+        assert ic.content.contains("src/a.blood:1")
+        let lim = bloodharness.tools.grep_files("alpha", .None, .None, false, false, .Some(1), cwd)
+        assert lim.content.contains("[1 matches shown; refine the pattern or raise limit]")
+        let none = bloodharness.tools.grep_files("zzzz", .None, .None, false, false, .None, cwd)
+        assert !none.is_error && none.content == "No matches found"
+        let bad = bloodharness.tools.grep_files("(", .None, .None, false, false, .None, cwd)
+        assert bad.is_error && bad.content.contains("invalid regex")
+    }
+}
+
+test "grep truncates long lines to 500 chars" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let t = std.r#test.TempDir.with_prefix("bh-grep2")?
+        defer std.r#test.TempDir.close(move t)?
+        let cwd = t.path()
+        let long = "needle ${std.text.repeat("x", 700)}"
+        std.sys.Fs.write(std.path.join(cwd, "long.txt"), std.bytes.of_str(long))?
+        let r = bloodharness.tools.grep_files("needle", .None, .None, false, false, .None, cwd)
+        assert !r.is_error
+        assert r.content.contains("…")
+        let line = std.text.split(r.content, "\n")[0]
+        assert line.len() < 600
+    }
+}
+
+test "glob returns sorted matches and respects gitignore" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let t = std.r#test.TempDir.with_prefix("bh-glob")?
+        defer std.r#test.TempDir.close(move t)?
+        let cwd = t.path()
+        std.sys.Fs.make_dir_all(std.path.join(cwd, "src/sub"))?
+        std.sys.Fs.write(std.path.join(cwd, "src/a.blood"), std.bytes.of_str("a"))?
+        std.sys.Fs.write(std.path.join(cwd, "src/sub/b.blood"), std.bytes.of_str("b"))?
+        std.sys.Fs.write(std.path.join(cwd, "src/skip.blood"), std.bytes.of_str("s"))?
+        std.sys.Fs.write(std.path.join(cwd, "src/note.txt"), std.bytes.of_str("n"))?
+        std.sys.Fs.write(std.path.join(cwd, ".gitignore"), std.bytes.of_str("skip.blood\n"))?
+        let r = bloodharness.tools.glob_files("**/*.blood", .None, .None, cwd)
+        assert !r.is_error
+        assert r.content == "src/a.blood\nsrc/sub/b.blood"
+        let lim = bloodharness.tools.glob_files("**/*.blood", .None, .Some(1), cwd)
+        assert lim.content.contains("src/a.blood")
+        assert lim.content.contains("[1 results shown; refine the pattern]")
+        let none = bloodharness.tools.glob_files("**/*.rs", .None, .None, cwd)
+        assert !none.is_error && none.content == "No files found"
+    }
+}
+
+test "ls lists sorted entries with dirs marked and caps" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let t = std.r#test.TempDir.with_prefix("bh-ls")?
+        defer std.r#test.TempDir.close(move t)?
+        let cwd = t.path()
+        std.sys.Fs.make_dir_all(std.path.join(cwd, "beta"))?
+        std.sys.Fs.write(std.path.join(cwd, "alpha.txt"), std.bytes.of_str("a"))?
+        std.sys.Fs.write(std.path.join(cwd, ".hidden"), std.bytes.of_str("h"))?
+        let r = bloodharness.tools.list_dir(.None, .None, cwd)
+        assert !r.is_error
+        assert r.content == ".hidden\nalpha.txt\nbeta/"
+        let lim = bloodharness.tools.list_dir(.None, .Some(2), cwd)
+        assert lim.content.contains(".hidden\nalpha.txt")
+        assert lim.content.contains("[2 entries shown")
+        let missing = bloodharness.tools.list_dir(.Some("nope"), .None, cwd)
+        assert missing.is_error
+    }
+}
+
+test "execute dispatches read, write, edit, grep, glob, ls and bash" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test } {
+        let t = std.r#test.TempDir.with_prefix("bh-exec")?
+        defer std.r#test.TempDir.close(move t)?
+        let cwd = t.path()
+        let w = bloodharness.types.ToolCall { id: "1", name: "write", arguments: "{\"path\":\"x.txt\",\"content\":\"hello world\\n\"}" }
+        let wr = bloodharness.tools.execute(w, cwd, false)
+        assert !wr.is_error
+        let rd = bloodharness.types.ToolCall { id: "2", name: "read", arguments: "{\"path\":\"x.txt\"}" }
+        let rr = bloodharness.tools.execute(rd, cwd, false)
+        assert !rr.is_error && rr.content == "1\thello world"
+        let ed = bloodharness.types.ToolCall { id: "3", name: "edit", arguments: "{\"path\":\"x.txt\",\"edits\":[{\"oldText\":\"world\",\"newText\":\"there\"}]}" }
+        let er = bloodharness.tools.execute(ed, cwd, false)
+        assert !er.is_error && er.diff.contains("+hello there")
+        let gr = bloodharness.types.ToolCall { id: "4", name: "grep", arguments: "{\"pattern\":\"there\"}" }
+        let g = bloodharness.tools.execute(gr, cwd, false)
+        assert !g.is_error && g.content.contains("x.txt:1: hello there")
+        let gl = bloodharness.types.ToolCall { id: "5", name: "glob", arguments: "{\"pattern\":\"*.txt\"}" }
+        let gg = bloodharness.tools.execute(gl, cwd, false)
+        assert !gg.is_error && gg.content == "x.txt"
+        let ls = bloodharness.types.ToolCall { id: "6", name: "ls", arguments: "{}" }
+        let lr = bloodharness.tools.execute(ls, cwd, false)
+        assert !lr.is_error && lr.content == "x.txt"
+        let ba = bloodharness.types.ToolCall { id: "7", name: "bash", arguments: "{\"command\":\"echo ok\"}" }
+        let br = bloodharness.tools.execute(ba, cwd, false)
+        assert !br.is_error && br.content == "ok\n"
+        let denied = bloodharness.tools.execute(ba, cwd, true)
+        assert denied.is_error && denied.content.contains("read-only")
+    }
+}
