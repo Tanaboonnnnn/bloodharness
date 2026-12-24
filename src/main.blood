@@ -1,0 +1,64 @@
+// bloodharness.config.Command-line entry point (bloodharness.main): parses arguments, handles --version, --help
+// and stats [--json] with real numbers, and dispatches the remaining commands to cli/repl.
+// The provide block wires Host, PoolTasks, DNS, TLS, ClientFetch and the provider/OAuth layers.
+
+namespace bloodharness
+
+fn write_line(text: str) -> bool needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(std.bytes.of_str("${text}\n"))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+pub fn cmd_stats(cfg: bloodharness.config.Config, json: bool) -> u8 needs { std.sys.Stdio } {
+    let enabled = cfg.tools.clone()
+    let prompt = bloodharness.prompt.base_prompt(cfg.model, cfg.provider, cfg.cwd, enabled.clone())
+    let specs = bloodharness.tools.specs(enabled)
+    let s = bloodharness.stats.compute(prompt, specs)
+    if json {
+        write_line(bloodharness.stats.to_json(s))
+    } else {
+        write_line(bloodharness.stats.format_human(s))
+    }
+    0
+}
+
+pub fn run() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Signals, std.tasks.Tasks, http.Client, http.App, bloodharness.oauth.CallbackControl, bloodharness.provider.Provider } {
+    let args = std.os.args()
+    let cfg = bloodharness.config.load_config(args)
+    let cmd = cfg.command.clone()
+    match cmd {
+        .Version => {
+            write_line(bloodharness.config.version_text())
+            0
+        },
+        .Help => {
+            write_line(bloodharness.config.help_text())
+            0
+        },
+        .Stats { json } => cmd_stats(cfg, json),
+        .Invalid { message } => {
+            std.sys.Stdio.eprintln("error: ${message}")
+            std.sys.Stdio.eprintln("run bloodharness --help for usage")
+            1
+        },
+        _ => bloodharness.cli.run(cfg),
+    }
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        http.DnsLookup,
+        http.tls.Live,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+        bloodharness.provider.HttpProvider,
+        bloodharness.oauth.CallbackApp,
+    } {
+        run()
+    }
+}

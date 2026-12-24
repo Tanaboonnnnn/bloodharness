@@ -1,0 +1,13 @@
+// Tests for bloodharness.repl: slash command detection helpers.
+
+namespace bloodharness.repl_tests
+
+test "slash detection and names" {
+    assert bloodharness.repl.is_slash("/help")
+    assert bloodharness.repl.is_slash("  /model gpt-5.2")
+    assert !bloodharness.repl.is_slash("hello")
+    assert bloodharness.repl.slash_name("/help") == "help"
+    assert bloodharness.repl.slash_name("/model gpt-5.2") == "model"
+    assert bloodharness.repl.slash_name("/compact keep tests") == "compact"
+    assert bloodharness.repl.slash_name("plain") == ""
+}

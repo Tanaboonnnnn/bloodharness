@@ -1,0 +1,287 @@
+// System prompt builder and project-context discovery. The base prompt (preamble, tools list,
+// per-tool rules, model, cwd) is measured by `stats --json`; project context (AGENTS.md from
+// the agent dir and cwd ancestors) is appended only when present and not disabled.
+
+namespace bloodharness.prompt
+
+pub const PREAMBLE: str = "You are a coding assistant running inside bloodharness. Inspect files, run commands, and edit code carefully."
+pub const MAX_CONTEXT_FILE_BYTES: u64 = 32 * 1024
+pub const MAX_CONTEXT_TOTAL_BYTES: u64 = 64 * 1024
+
+pub struct PromptParts {
+    pub preamble: str,
+    pub tools: str,
+    pub rules: str,
+    pub project_context: str,
+    pub model: str,
+    pub cwd: str,
+}
+
+pub struct ContextFile {
+    pub path: str,
+    pub content: str,
+}
+
+pub fn context_file_names() -> Vec<str> {
+    let names = Vec.new<str>()
+    names.push("AGENTS.override.md")
+    names.push("AGENTS.md")
+    names.push("CLAUDE.md")
+    names
+}
+
+pub fn tool_snippet(name: str) -> str {
+    if name == "read" {
+        return "Read a file with line numbers."
+    }
+    if name == "bash" {
+        return "Run a shell command."
+    }
+    if name == "edit" {
+        return "Replace exact text in a file."
+    }
+    if name == "write" {
+        return "Create or overwrite a file."
+    }
+    if name == "grep" {
+        return "Search file contents with a regex."
+    }
+    if name == "glob" {
+        return "Find files by glob pattern."
+    }
+    if name == "ls" {
+        return "List directory entries."
+    }
+    ""
+}
+
+pub fn has_tool(enabled: Vec<str>, name: str) -> bool {
+    for t in enabled {
+        if t == name {
+            return true
+        }
+    }
+    false
+}
+
+pub fn tools_section(enabled: Vec<str>) -> str {
+    let lines = Vec.new<str>()
+    lines.push("<tools>")
+    for name in enabled {
+        let snip = tool_snippet(name)
+        if !snip.is_empty() {
+            lines.push("- ${name}: ${snip}")
+        }
+    }
+    lines.push("</tools>")
+    std.text.join(lines, "\n")
+}
+
+pub fn rules_section(enabled: Vec<str>) -> str {
+    let lines = Vec.new<str>()
+    lines.push("<rules>")
+    if has_tool(enabled, "read") {
+        lines.push("- Use read before editing; pass offset and limit to page large files.")
+    }
+    if has_tool(enabled, "bash") && !has_tool(enabled, "grep") && !has_tool(enabled, "glob") && !has_tool(enabled, "ls") {
+        lines.push("- Use bash for file operations like ls, rg, find.")
+    }
+    if has_tool(enabled, "edit") {
+        lines.push("- edit replaces exact unique oldText blocks; include enough context and keep edits non-overlapping.")
+    }
+    if has_tool(enabled, "write") {
+        lines.push("- write overwrites the whole file; prefer edit for small changes.")
+    }
+    if has_tool(enabled, "grep") {
+        lines.push("- grep searches contents; narrow with path and glob.")
+    }
+    if has_tool(enabled, "glob") {
+        lines.push("- glob finds files by pattern; results respect .gitignore.")
+    }
+    if has_tool(enabled, "ls") {
+        lines.push("- ls lists a directory; use it to explore before reading.")
+    }
+    lines.push("- Be concise. Show file paths clearly when working with files.")
+    lines.push("</rules>")
+    std.text.join(lines, "\n")
+}
+
+pub fn model_section(model: str, provider: str) -> str {
+    "<model>\nYou are powered by the model ${model} (provider: ${provider}).\n</model>"
+}
+
+pub fn cwd_section(cwd: str) -> str {
+    "<cwd>\nCurrent working directory: ${cwd}\n</cwd>"
+}
+
+pub fn build_parts(model: str, provider: str, cwd: str, enabled_tools: Vec<str>, project_context: str) -> PromptParts {
+    PromptParts {
+        preamble: PREAMBLE.clone(),
+        tools: tools_section(enabled_tools),
+        rules: rules_section(enabled_tools),
+        project_context: project_context.clone(),
+        model: model_section(model, provider),
+        cwd: cwd_section(cwd),
+    }
+}
+
+pub fn render(parts: PromptParts) -> str {
+    let out = Vec.new<str>()
+    if !parts.preamble.is_empty() {
+        out.push(parts.preamble.clone())
+    }
+    if !parts.tools.is_empty() {
+        out.push(parts.tools.clone())
+    }
+    if !parts.rules.is_empty() {
+        out.push(parts.rules.clone())
+    }
+    if !parts.project_context.is_empty() {
+        out.push(parts.project_context.clone())
+    }
+    if !parts.model.is_empty() {
+        out.push(parts.model.clone())
+    }
+    if !parts.cwd.is_empty() {
+        out.push(parts.cwd.clone())
+    }
+    std.text.join(out, "\n\n")
+}
+
+pub fn build(model: str, provider: str, cwd: str, enabled_tools: Vec<str>, project_context: str) -> str {
+    render(build_parts(model, provider, cwd, enabled_tools, project_context))
+}
+
+pub fn base_prompt(model: str, provider: str, cwd: str, enabled_tools: Vec<str>) -> str {
+    build(model, provider, cwd, enabled_tools, "")
+}
+
+pub fn render_project_context(files: Vec<ContextFile>) -> str {
+    if files.is_empty() {
+        return ""
+    }
+    let out = Vec.new<str>()
+    out.push("<project_context>")
+    out.push("Project-specific instructions and guidelines:")
+    for f in files {
+        out.push("<project_instructions path=\"${f.path}\">")
+        out.push(f.content.clone())
+        out.push("</project_instructions>")
+    }
+    out.push("</project_context>")
+    std.text.join(out, "\n")
+}
+
+fn read_capped(path: str, max_bytes: u64) -> Option<str> needs { std.sys.Fs } {
+    let text: Option<str> = try { .Some(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    let .Some(content) = text else {
+        return .None
+    }
+    if content.len() <= max_bytes {
+        return .Some(content)
+    }
+    let end = content.floor_char_boundary(max_bytes)
+    let head = content[..end].clone()
+    .Some("${head}\n[truncated: ${content.len()} bytes, showing the first ${end}]")
+}
+
+fn file_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+fn config_dir() -> str needs { std.sys.Env } {
+    let base: str = ""
+    if std.sys.Env.var_non_empty("XDG_CONFIG_HOME") is .Some(x) {
+        base = x
+    } else {
+        let home = std.sys.Env.var_non_empty("HOME") ?? "."
+        base = std.path.join(home, ".config")
+    }
+    std.path.join(base, "bloodharness")
+}
+
+fn ancestors(cwd: str) -> Vec<str> {
+    let dirs = Vec.new<str>()
+    let cur = cwd.clone()
+    let i: u64 = 0
+    while i < 256 {
+        dirs.push(cur.clone())
+        let parent: Option<str> = try { .Some(std.path.parent(cur)?) } catch {
+            std.NotFound { .. } => .None,
+        }
+        let .Some(p) = parent else {
+            break
+        }
+        if p.is_empty() || p == cur {
+            break
+        }
+        cur = p
+        i += 1
+    }
+    dirs
+}
+
+pub fn discover_context_files(cwd: str, no_context_files: bool) -> Vec<ContextFile> needs { std.sys.Fs, std.sys.Env } {
+    let files = Vec.new<ContextFile>()
+    if no_context_files {
+        return files
+    }
+    let seen = Vec.new<str>()
+    let names = context_file_names()
+    let agent_file = std.path.join(config_dir(), "AGENTS.md")
+    if file_exists(agent_file) {
+        let .Some(content) = read_capped(agent_file, MAX_CONTEXT_FILE_BYTES) else {
+            return files
+        }
+        seen.push(agent_file.clone())
+        files.push(ContextFile { path: agent_file, content: content })
+    }
+    let dirs = ancestors(cwd)
+    let total: u64 = 0
+    let idx: u64 = dirs.len()
+    while idx > 0 {
+        idx -= 1
+        let dir = dirs[idx].clone()
+        let path: str = ""
+        for name in names {
+            let candidate = std.path.join(dir, name)
+            if file_exists(candidate) {
+                path = candidate
+                break
+            }
+        }
+        if path.is_empty() {
+            continue
+        }
+        let dup = false
+        for s in seen {
+            if s == path {
+                dup = true
+            }
+        }
+        if dup {
+            continue
+        }
+        let remaining = MAX_CONTEXT_TOTAL_BYTES - total
+        if remaining == 0 {
+            break
+        }
+        let cap = if remaining < MAX_CONTEXT_FILE_BYTES { remaining } else { MAX_CONTEXT_FILE_BYTES }
+        let .Some(content) = read_capped(path, cap) else {
+            continue
+        }
+        seen.push(path.clone())
+        total += content.len()
+        files.push(ContextFile { path: path, content: content })
+    }
+    files
+}
+
+pub fn load_project_context(cwd: str, no_context_files: bool) -> str needs { std.sys.Fs, std.sys.Env } {
+    render_project_context(discover_context_files(cwd, no_context_files))
+}

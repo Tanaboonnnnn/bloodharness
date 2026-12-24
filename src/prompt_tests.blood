@@ -1,0 +1,59 @@
+// Tests for bloodharness.prompt: base prompt sections, per-tool rules, project context.
+
+namespace bloodharness.prompt_tests
+
+test "base prompt has all sections and no docs" {
+    let tools = bloodharness.tools.default_tools()
+    let p = bloodharness.prompt.base_prompt("gpt-5.2", "openai", "/work", tools)
+    assert p.contains("bloodharness")
+    assert p.contains("<tools>")
+    assert p.contains("- read: Read a file with line numbers.")
+    assert p.contains("<rules>")
+    assert p.contains("<model>")
+    assert p.contains("gpt-5.2")
+    assert p.contains("<cwd>")
+    assert p.contains("/work")
+    assert !p.contains("<docs>")
+    assert !p.contains("<project_context>")
+}
+
+test "rules follow enabled tools" {
+    let def = bloodharness.prompt.rules_section(bloodharness.tools.default_tools())
+    assert def.contains("Use bash for file operations")
+    assert !def.contains("grep searches")
+    let all = bloodharness.prompt.rules_section(bloodharness.tools.all_tools())
+    assert all.contains("grep searches")
+    assert all.contains("glob finds")
+    assert all.contains("ls lists")
+    assert !all.contains("Use bash for file operations")
+}
+
+test "project context wraps instructions" {
+    let files = Vec.new<bloodharness.prompt.ContextFile>()
+    files.push(bloodharness.prompt.ContextFile { path: "/work/AGENTS.md", content: "Be careful." })
+    let text = bloodharness.prompt.render_project_context(files)
+    assert text.contains("<project_context>")
+    assert text.contains("<project_instructions path=\"/work/AGENTS.md\">")
+    assert text.contains("Be careful.")
+    assert text.contains("</project_instructions>")
+}
+
+test "discover context files finds AGENTS.md in cwd" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bh-prompt")?
+        defer std.r#test.TempDir.close(move t)?
+        let dir = t.path()
+        let agents = t.join("AGENTS.md")?
+        std.sys.Fs.write(agents, std.bytes.of_str("Project rule: use tabs."))?
+        let found = bloodharness.prompt.discover_context_files(dir, false)
+        let hit = false
+        for f in found {
+            if f.content.contains("Project rule: use tabs.") {
+                hit = true
+            }
+        }
+        assert hit
+        let none = bloodharness.prompt.discover_context_files(dir, true)
+        assert none.len() == 0
+    }
+}

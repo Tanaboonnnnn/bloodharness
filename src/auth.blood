@@ -1,0 +1,221 @@
+// Credential store and resolution: ~/.config/bloodharness/auth.json (0600, keyed by provider
+// id), env fallbacks OPENAI_API_KEY / ANTHROPIC_API_KEY, OAuth refresh when <5 min remain.
+// The store is real; the OAuth login/refresh calls land in Wave 2 (S4).
+
+namespace bloodharness.auth
+
+pub const REFRESH_MARGIN_MS: u64 = 5 * 60 * 1000
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct StoredCredential {
+    @std.Json(rename: "type") pub kind: str,
+    @std.Json(omit_empty: true) pub key: Option<str>,
+    @std.Json(omit_empty: true) pub access: Option<str>,
+    @std.Json(omit_empty: true) pub refresh: Option<str>,
+    @std.Json(omit_empty: true) pub expires: Option<u64>,
+    @std.Json(omit_empty: true) pub account_id: Option<str>,
+    @std.Json(omit_empty: true) pub client_id: Option<str>,
+}
+
+pub fn StoredCredential.api_key(key: str) -> StoredCredential {
+    StoredCredential { kind: "api_key", key: .Some(key.clone()), access: .None, refresh: .None, expires: .None, account_id: .None, client_id: .None }
+}
+
+pub fn StoredCredential.oauth(access: str, refresh: str, expires: u64, account_id: str, client_id: str) -> StoredCredential {
+    StoredCredential { kind: "oauth", key: .None, access: .Some(access.clone()), refresh: .Some(refresh.clone()), expires: .Some(expires), account_id: .Some(account_id.clone()), client_id: .Some(client_id.clone()) }
+}
+
+pub fn auth_path() -> str needs { std.sys.Env } {
+    bloodharness.config.paths().auth_file
+}
+
+fn read_auth_value() -> std.json.Value needs { std.sys.Fs, std.sys.Env } {
+    let p = auth_path()
+    let text: Option<str> = try { .Some(std.sys.Fs.read_text(p)?) } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    let .Some(t) = text else {
+        return std.json.Value.parse("{}") ?? std.json.Value.Null
+    }
+    let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(t)?) } catch {
+        std.json.Bad { .. } => .None,
+    }
+    parsed ?? std.json.Value.parse("{}") ?? std.json.Value.Null
+}
+
+fn write_auth_value(root: std.json.Value) -> () needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let p = auth_path()
+    let dir = bloodharness.config.paths().config_dir
+    try { std.sys.Fs.make_dir_all(dir)? } catch {
+        std.sys.IoError { .. } => (),
+    }
+    std.sys.Fs.write_atomic(p, std.bytes.of_str(std.json.encode(root)))?
+}
+
+pub fn get_credential(provider: bloodharness.types.ProviderKind) -> Option<StoredCredential> needs { std.sys.Fs, std.sys.Env } {
+    let root = read_auth_value()
+    let name = bloodharness.types.provider_name(provider)
+    let field: Option<std.json.Value> = try { .Some(root.get(name)?) } catch {
+        std.NotFound { .. } => .None,
+    }
+    let .Some(v) = field else {
+        return .None
+    }
+    let text = std.json.encode(v)
+    let cred: Option<StoredCredential> = try { .Some(std.json.decode<StoredCredential>(text)?) } catch {
+        std.json.Bad { .. } => .None,
+    }
+    cred
+}
+
+pub fn set_credential(provider: bloodharness.types.ProviderKind, cred: StoredCredential) -> () needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let root = read_auth_value()
+    let ob = std.json.object()
+    let name = bloodharness.types.provider_name(provider)
+    if root is .Object { keys, values } {
+        let i: u64 = 0
+        while i < keys.len() {
+            if keys[i] != name {
+                ob.push(keys[i].clone(), values[i].clone())
+            }
+            i += 1
+        }
+    }
+    let cred_value: std.json.Value = try { std.json.Value.parse(std.json.encode(cred))? } catch {
+        std.json.Bad { .. } => std.json.Value.Null,
+    }
+    ob.push(name, cred_value)
+    write_auth_value(ob.finish())?
+}
+
+pub fn remove_credential(provider: bloodharness.types.ProviderKind) -> () needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let root = read_auth_value()
+    let ob = std.json.object()
+    let name = bloodharness.types.provider_name(provider)
+    if root is .Object { keys, values } {
+        let i: u64 = 0
+        while i < keys.len() {
+            if keys[i] != name {
+                ob.push(keys[i].clone(), values[i].clone())
+            }
+            i += 1
+        }
+    }
+    write_auth_value(ob.finish())?
+}
+
+pub fn logout(provider: Option<bloodharness.types.ProviderKind>) -> bool needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let root = read_auth_value()
+    let removed = false
+    let ob = std.json.object()
+    if root is .Object { keys, values } {
+        let i: u64 = 0
+        while i < keys.len() {
+            let keep = true
+            if provider is .Some(p) {
+                if keys[i] == bloodharness.types.provider_name(p) {
+                    keep = false
+                }
+            } else {
+                keep = false
+            }
+            if keep {
+                ob.push(keys[i].clone(), values[i].clone())
+            } else {
+                removed = true
+            }
+            i += 1
+        }
+    }
+    if removed {
+        write_auth_value(ob.finish())?
+    }
+    removed
+}
+
+fn now_ms() -> u64 needs { std.sys.Clock } {
+    let ns = std.time.wall_ns()
+    if ns <= 0 {
+        return 0
+    }
+    ns.to_u64() / 1_000_000
+}
+
+pub fn resolve(provider: bloodharness.types.ProviderKind, opts: bloodharness.types.ProviderOptions) -> bloodharness.types.ProviderAuth needs { std.sys.Fs, std.sys.Env, std.sys.Clock, http.Client } fails { bloodharness.types.ProviderError } {
+    let base_url = opts.base_url.clone()
+    match provider {
+        .OpenAiCodex => {
+            let cred = get_credential(.OpenAiCodex)
+            let .Some(c) = cred else {
+                fail bloodharness.types.ProviderError.Auth { message: "not logged in: run bloodharness login openai" }
+            }
+            let access = c.access ?? ""
+            let refresh = c.refresh ?? ""
+            let expires = c.expires ?? 0
+            let client_id = c.client_id ?? bloodharness.oauth.CLIENT_ID.clone()
+            let account_id = c.account_id ?? ""
+            if access.is_empty() {
+                fail bloodharness.types.ProviderError.Auth { message: "stored openai-codex credential has no access token: run bloodharness login openai" }
+            }
+            if expires > 0 && now_ms() + REFRESH_MARGIN_MS >= expires && !refresh.is_empty() {
+                let refreshed: Option<bloodharness.oauth.TokenSet> = try {
+                    .Some(bloodharness.oauth.refresh_token(refresh, client_id, bloodharness.oauth.TOKEN_URL)?)
+                } catch {
+                    e => {
+                        fail bloodharness.types.ProviderError.Auth { message: "token refresh failed: ${std.text.show(e)}" }
+                    },
+                }
+                let .Some(t) = refreshed else {
+                    fail bloodharness.types.ProviderError.Auth { message: "token refresh failed" }
+                }
+                let new_cred = StoredCredential.oauth(t.access_token.clone(), t.refresh_token.clone(), t.expires_at_ms, t.account_id.clone(), client_id.clone())
+                try { set_credential(.OpenAiCodex, new_cred)? } catch {
+                    std.sys.IoError { .. } => (),
+                }
+                return bloodharness.types.ProviderAuth { kind: "oauth", api_key: "", access_token: t.access_token, refresh_token: t.refresh_token, expires_at_ms: t.expires_at_ms, account_id: t.account_id, client_id: client_id, base_url: base_url }
+            }
+            bloodharness.types.ProviderAuth { kind: "oauth", api_key: "", access_token: access, refresh_token: refresh, expires_at_ms: expires, account_id: account_id, client_id: client_id, base_url: base_url }
+        },
+        .OpenAi => {
+            let key: str = ""
+            if get_credential(.OpenAi) is .Some(c) && c.kind == "api_key" {
+                key = c.key ?? ""
+            }
+            if key.is_empty() {
+                key = std.sys.Env.var_non_empty("OPENAI_API_KEY") ?? ""
+            }
+            if key.is_empty() {
+                fail bloodharness.types.ProviderError.Auth { message: "no OpenAI API key: set OPENAI_API_KEY or run bloodharness login openai" }
+            }
+            bloodharness.types.ProviderAuth { kind: "api_key", api_key: key, access_token: "", refresh_token: "", expires_at_ms: 0, account_id: "", client_id: "", base_url: base_url }
+        },
+        .Anthropic => {
+            let key: str = ""
+            if get_credential(.Anthropic) is .Some(c) && c.kind == "api_key" {
+                key = c.key ?? ""
+            }
+            if key.is_empty() {
+                key = std.sys.Env.var_non_empty("ANTHROPIC_API_KEY") ?? ""
+            }
+            if key.is_empty() {
+                fail bloodharness.types.ProviderError.Auth { message: "no Anthropic API key: set ANTHROPIC_API_KEY" }
+            }
+            bloodharness.types.ProviderAuth { kind: "api_key", api_key: key, access_token: "", refresh_token: "", expires_at_ms: 0, account_id: "", client_id: "", base_url: base_url }
+        },
+    }
+}
+
+pub fn login_codex(device: bool) -> StoredCredential needs { http.Client, http.App, bloodharness.oauth.CallbackControl, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Env } fails { bloodharness.oauth.OAuthError } {
+    let tokens: bloodharness.oauth.TokenSet = if device {
+        bloodharness.oauth.login_device(bloodharness.oauth.CLIENT_ID, bloodharness.oauth.AUTH_BASE, bloodharness.oauth.TOKEN_URL)?
+    } else {
+        bloodharness.oauth.login_browser(bloodharness.oauth.CLIENT_ID, bloodharness.oauth.AUTH_BASE, bloodharness.oauth.TOKEN_URL, bloodharness.oauth.REDIRECT_URI, true)?
+    }
+    let cred = StoredCredential.oauth(tokens.access_token.clone(), tokens.refresh_token.clone(), tokens.expires_at_ms, tokens.account_id.clone(), bloodharness.oauth.CLIENT_ID.clone())
+    try { set_credential(.OpenAiCodex, cred.clone())? } catch {
+        std.sys.IoError { .. } => { fail bloodharness.oauth.OAuthError.Network { message: "could not write auth.json" } },
+    }
+    cred
+}

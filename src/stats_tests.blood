@@ -1,0 +1,34 @@
+// Tests for bloodharness.stats: the chars/4 formula and the stats payload.
+
+namespace bloodharness.stats_tests
+
+test "estimate tokens is ceil bytes over four" {
+    assert bloodharness.stats.estimate_tokens("") == 0
+    assert bloodharness.stats.estimate_tokens("abcd") == 1
+    assert bloodharness.stats.estimate_tokens("abcde") == 2
+    assert bloodharness.stats.estimate_tokens("12345678") == 2
+}
+
+test "compute reports prompt and tool bytes" {
+    let tools = Vec.new<bloodharness.types.ToolSpec>()
+    let s = bloodharness.stats.compute("hello", tools)
+    assert s.prompt_bytes == 5
+    assert s.prompt_tokens == 2
+    assert s.tools_bytes == 2
+    assert s.tools_tokens == 1
+    assert s.tool_count == 0
+    assert s.overhead_tokens == 3
+    assert s.estimate == "chars/4"
+    let json = bloodharness.stats.to_json(s)
+    assert json.contains("\"overhead_tokens\":3")
+    assert json.contains("\"estimate\":\"chars/4\"")
+}
+
+test "estimate messages counts blocks" {
+    let m = bloodharness.types.Message.user("hello world")
+    let t = bloodharness.stats.estimate_message(m)
+    assert t >= 4 + 3
+    let ms = Vec.new<bloodharness.types.Message>()
+    ms.push(bloodharness.types.Message.user("hi"))
+    assert bloodharness.stats.estimate_messages(ms) >= 5
+}

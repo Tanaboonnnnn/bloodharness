@@ -1,0 +1,363 @@
+// Shared types for bloodharness: transcript messages, content blocks, tool declarations,
+// provider wire events, errors and auth/options structs. Pure data, no services; every module
+// names these through bloodharness.types.
+
+namespace bloodharness.types
+
+pub const VERSION: str = "0.1.0"
+pub const APP_NAME: str = "bloodharness"
+
+@derive(std.Json, Copy, Eq)
+@std.Json(rename_all: "snake_case")
+pub enum Role {
+    System,
+    User,
+    Assistant,
+    Tool,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub enum Block {
+    Text { text: str },
+    Thinking { text: str },
+    ToolCall { id: str, name: str, arguments: str },
+    ToolResult { call_id: str, name: str, content: str, is_error: bool },
+}
+
+@derive(std.Json)
+pub struct Message {
+    pub role: Role,
+    pub content: Vec<Block>,
+}
+
+pub fn Message.user(text: str) -> Message {
+    Message { role: .User, content: [Block.Text { text: text.clone() }] }
+}
+
+pub fn Message.assistant(blocks: Vec<Block>) -> Message {
+    Message { role: .Assistant, content: blocks.clone() }
+}
+
+pub fn Message.tool(results: Vec<Block>) -> Message {
+    Message { role: .Tool, content: results.clone() }
+}
+
+pub fn Message.text(m: Message) -> str {
+    let out = Vec.new<str>()
+    for b in m.content {
+        if b is .Text { text } {
+            out.push(text.clone())
+        }
+    }
+    std.text.join(out, "")
+}
+
+pub fn Message.thinking(m: Message) -> str {
+    let out = Vec.new<str>()
+    for b in m.content {
+        if b is .Thinking { text } {
+            out.push(text.clone())
+        }
+    }
+    std.text.join(out, "")
+}
+
+pub fn Message.tool_calls(m: Message) -> Vec<ToolCall> {
+    let out = Vec.new<ToolCall>()
+    for b in m.content {
+        if b is .ToolCall { id, name, arguments } {
+            out.push(ToolCall { id: id.clone(), name: name.clone(), arguments: arguments.clone() })
+        }
+    }
+    out
+}
+
+pub fn Message.has_tool_calls(m: Message) -> bool {
+    for b in m.content {
+        if b is .ToolCall { .. } {
+            return true
+        }
+    }
+    false
+}
+
+pub const COMPACTION_PREFIX: str = "Summary of earlier conversation (compacted):\n\n"
+
+pub fn compaction_message(summary: str) -> Message {
+    Message.user("${COMPACTION_PREFIX}${summary}")
+}
+
+pub fn Message.tool_results(m: Message) -> Vec<ToolResult> {
+    let out = Vec.new<ToolResult>()
+    for b in m.content {
+        if b is .ToolResult { call_id, name, content, is_error } {
+            out.push(ToolResult { call_id: call_id.clone(), name: name.clone(), content: content.clone(), is_error: is_error })
+        }
+    }
+    out
+}
+
+pub fn Block.text(text: str) -> Block {
+    Block.Text { text: text.clone() }
+}
+
+pub fn Block.thinking(text: str) -> Block {
+    Block.Thinking { text: text.clone() }
+}
+
+pub fn Block.tool_call(id: str, name: str, arguments: str) -> Block {
+    Block.ToolCall { id: id.clone(), name: name.clone(), arguments: arguments.clone() }
+}
+
+pub fn Block.tool_result(call_id: str, name: str, content: str, is_error: bool) -> Block {
+    Block.ToolResult { call_id: call_id.clone(), name: name.clone(), content: content.clone(), is_error: is_error }
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Usage {
+    pub input: u64 = 0,
+    pub output: u64 = 0,
+    pub cache_read: u64 = 0,
+    pub cache_write: u64 = 0,
+    pub total: u64 = 0,
+}
+
+pub fn Usage.add(a: Usage, b: Usage) -> Usage {
+    Usage {
+        input: a.input + b.input,
+        output: a.output + b.output,
+        cache_read: a.cache_read + b.cache_read,
+        cache_write: a.cache_write + b.cache_write,
+        total: a.total + b.total,
+    }
+}
+
+pub fn Usage.total_tokens(u: Usage) -> u64 {
+    if u.total > 0 {
+        return u.total
+    }
+    u.input + u.output + u.cache_read + u.cache_write
+}
+
+@derive(std.Json, Copy, Eq)
+@std.Json(rename_all: "snake_case")
+pub enum StopReason {
+    Pending,
+    Stop,
+    Length,
+    ToolUse,
+    Error,
+    Aborted,
+}
+
+pub fn stop_name(s: StopReason) -> str {
+    match s {
+        .Pending => "pending",
+        .Stop => "stop",
+        .Length => "length",
+        .ToolUse => "tool_use",
+        .Error => "error",
+        .Aborted => "aborted",
+    }
+}
+
+pub struct ToolCall {
+    pub id: str,
+    pub name: str,
+    pub arguments: str,
+}
+
+pub struct ToolResult {
+    pub call_id: str,
+    pub name: str,
+    pub content: str,
+    pub is_error: bool,
+}
+
+@derive(std.Json)
+pub struct ToolSpec {
+    pub name: str,
+    pub description: str,
+    pub parameters: std.json.Value,
+}
+
+pub struct PartialToolCall {
+    pub index: u64,
+    pub id: str,
+    pub name: str,
+    pub arguments: str,
+}
+
+@derive(Copy, Eq)
+pub enum ProviderKind {
+    OpenAi,
+    Anthropic,
+    OpenAiCodex,
+}
+
+pub fn provider_name(k: ProviderKind) -> str {
+    match k {
+        .OpenAi => "openai",
+        .Anthropic => "anthropic",
+        .OpenAiCodex => "openai-codex",
+    }
+}
+
+pub fn provider_from_name(name: str) -> Option<ProviderKind> {
+    if name == "openai" {
+        return .Some(.OpenAi)
+    }
+    if name == "anthropic" {
+        return .Some(.Anthropic)
+    }
+    if name == "openai-codex" || name == "codex" {
+        return .Some(.OpenAiCodex)
+    }
+    .None
+}
+
+@derive(Show)
+pub enum ProviderError {
+    Auth { message: str },
+    Network { message: str },
+    Http { status: u64, message: str, retryable: bool },
+    Protocol { message: str },
+    Overflow { message: str },
+    Aborted,
+}
+
+pub fn ProviderError.message(e: ProviderError) -> str {
+    match e {
+        .Auth { message } => message.clone(),
+        .Network { message } => message.clone(),
+        .Http { status, message, .. } => "HTTP ${status}: ${message}",
+        .Protocol { message } => message.clone(),
+        .Overflow { message } => message.clone(),
+        .Aborted => "aborted".clone(),
+    }
+}
+
+pub fn ProviderError.is_retryable(e: ProviderError) -> bool {
+    match e {
+        .Network { .. } => true,
+        .Http { retryable, .. } => retryable,
+        .Overflow { .. } => false,
+        .Auth { .. } => false,
+        .Protocol { .. } => false,
+        .Aborted => false,
+    }
+}
+
+pub fn ProviderError.is_overflow(e: ProviderError) -> bool {
+    match e {
+        .Overflow { .. } => true,
+        .Http { status, message, .. } => (status == 400 || status == 413 || status == 422) && is_overflow_text(message),
+        _ => false,
+    }
+}
+
+pub fn ProviderError.is_abort(e: ProviderError) -> bool {
+    match e {
+        .Aborted => true,
+        _ => false,
+    }
+}
+
+pub fn is_overflow_text(text: str) -> bool {
+    let lower = std.text.lower(text)
+    let needles = ["context length", "context_length", "context window", "too many tokens", "maximum context", "prompt is too long", "input is too long", "exceeds the context", "reduce the length", "token limit", "context size"]
+    for n in needles {
+        if lower.contains(n) {
+            return true
+        }
+    }
+    false
+}
+
+pub struct ProviderAuth {
+    pub kind: str,
+    pub api_key: str,
+    pub access_token: str,
+    pub refresh_token: str,
+    pub expires_at_ms: u64,
+    pub account_id: str,
+    pub client_id: str,
+    pub base_url: str,
+}
+
+pub fn ProviderAuth.none() -> ProviderAuth {
+    ProviderAuth { kind: "none", api_key: "", access_token: "", refresh_token: "", expires_at_ms: 0, account_id: "", client_id: "", base_url: "" }
+}
+
+pub fn ProviderAuth.api_key(key: str) -> ProviderAuth {
+    ProviderAuth { kind: "api_key", api_key: key.clone(), access_token: "", refresh_token: "", expires_at_ms: 0, account_id: "", client_id: "", base_url: "" }
+}
+
+pub fn ProviderAuth.bearer(a: ProviderAuth) -> str {
+    if !a.access_token.is_empty() {
+        return a.access_token.clone()
+    }
+    a.api_key.clone()
+}
+
+pub fn ProviderAuth.has_auth(a: ProviderAuth) -> bool {
+    !a.api_key.is_empty() || !a.access_token.is_empty()
+}
+
+pub struct ProviderOptions {
+    pub base_url: str,
+    pub max_tokens: u64,
+    pub temperature: Option<f64>,
+    pub session_id: str,
+    pub allow_insecure_http: bool,
+}
+
+pub fn ProviderOptions.new() -> ProviderOptions {
+    ProviderOptions { base_url: "", max_tokens: 8192, temperature: .None, session_id: "", allow_insecure_http: false }
+}
+
+pub fn ProviderOptions.for_base_url(base_url: str, session_id: str) -> ProviderOptions {
+    let insecure = base_url.starts_with("http://") || base_url.contains("127.0.0.1") || base_url.contains("localhost")
+    ProviderOptions { base_url: base_url.clone(), max_tokens: 8192, temperature: .None, session_id: session_id.clone(), allow_insecure_http: insecure }
+}
+
+pub struct ChatRequest {
+    pub provider: ProviderKind,
+    pub model: str,
+    pub system: str,
+    pub messages: Vec<Message>,
+    pub tools: Vec<ToolSpec>,
+    pub options: ProviderOptions,
+}
+
+pub struct ChatResult {
+    pub message: Message,
+    pub usage: Usage,
+    pub stop: StopReason,
+    pub response_id: str,
+    pub error: Option<ProviderError>,
+}
+
+pub fn ChatResult.ok(r: ChatResult) -> bool {
+    r.error is .None && r.stop != .Error && r.stop != .Aborted
+}
+
+pub enum StreamEvent {
+    Start { model: str },
+    TextDelta { text: str },
+    ThinkingDelta { text: str },
+    ToolCallStart { index: u64, id: str, name: str },
+    ToolCallDelta { index: u64, arguments: str },
+    ToolCallEnd { index: u64 },
+    Usage { usage: Usage },
+    Done { stop: StopReason },
+    Error { message: str, retryable: bool, overflow: bool },
+}
+
+pub struct WireRequest {
+    pub url: str,
+    pub headers: Vec<(str, str)>,
+    pub body: str,
+}

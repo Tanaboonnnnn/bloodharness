@@ -1,0 +1,53 @@
+// Tests for bloodharness.oauth: PKCE S256 vector, authorize URL, callback parsing and the
+// chatgpt_account_id JWT claim.
+
+namespace bloodharness.oauth_tests
+
+test "pkce challenge matches rfc7636 s256 vector" {
+    assert bloodharness.oauth.challenge_for("abc") == "ungWv48Bz-pBQUDeXa4iI7ADYaOWF3qctBD_YfIAFa0"
+}
+
+test "new pkce produces verifier challenge and state" {
+    provide { std.sys.Random.Fixed } {
+        let p = bloodharness.oauth.new_pkce()?
+        assert p.verifier.len() > 20
+        assert p.challenge == bloodharness.oauth.challenge_for(p.verifier)
+        assert p.state.len() == 32
+    }
+}
+
+test "authorize url carries pkce and callback params" {
+    let p = bloodharness.oauth.Pkce { verifier: "v", challenge: "ch", state: "st" }
+    let url = bloodharness.oauth.authorize_url(p, bloodharness.oauth.REDIRECT_URI, bloodharness.oauth.CLIENT_ID)
+    assert url.starts_with("https://auth.openai.com/oauth/authorize?")
+    assert url.contains("response_type=code")
+    assert url.contains("client_id=app_EMoamEEZ73f0CkXaXp7hrann")
+    assert url.contains("redirect_uri=http%3A%2F%2Flocalhost%3A1455%2Fauth%2Fcallback")
+    assert url.contains("code_challenge=ch")
+    assert url.contains("code_challenge_method=S256")
+    assert url.contains("state=st")
+    assert url.contains("codex_cli_simplified_flow=true")
+}
+
+test "callback parsing checks state and errors" {
+    let ok = bloodharness.oauth.parse_callback("code=abc123&state=xyz", "xyz")?
+    assert ok is .Code { code: "abc123" }
+    let denied = bloodharness.oauth.parse_callback("error=access_denied&error_description=user%20said%20no", "xyz")?
+    assert denied is .Denied { .. }
+    let bad = false
+    try {
+        let _ = bloodharness.oauth.parse_callback("code=abc&state=wrong", "xyz")?;
+    } catch {
+        bloodharness.oauth.OAuthError.StateMismatch => bad = true,
+        _ => (),
+    }
+    assert bad
+}
+
+test "account id comes from the jwt claim" {
+    let payload = r#"{"https://api.openai.com/auth":{"chatgpt_account_id":"acct_123"}}"#
+    let b64 = std.enc.base64_str(std.bytes.of_str(payload).view_of(), std.enc.Base64.UrlNoPad)
+    let jwt = "eyJhbGciOiJub25lIn0.${b64}.sig"
+    assert bloodharness.oauth.account_id_from_jwt(jwt) is .Some("acct_123")
+    assert bloodharness.oauth.account_id_from_jwt("not-a-jwt") is .None
+}

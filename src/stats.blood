@@ -1,0 +1,82 @@
+// Token estimation and harness-overhead measurement. One formula everywhere: chars/4
+// (ceil over UTF-8 bytes). `stats --json` reports the base system prompt (without project
+// context files) plus the enabled tool declarations.
+
+namespace bloodharness.stats
+
+pub const ESTIMATE: str = "chars/4"
+
+pub fn estimate_tokens(text: str) -> u64 {
+    (text.len() + 3) / 4
+}
+
+pub fn estimate_block(b: bloodharness.types.Block) -> u64 {
+    match b {
+        .Text { text } => estimate_tokens(text),
+        .Thinking { text } => estimate_tokens(text),
+        .ToolCall { id, name, arguments } => estimate_tokens(name) + estimate_tokens(arguments) + 4,
+        .ToolResult { call_id, name, content, is_error } => estimate_tokens(content) + estimate_tokens(name) + 4,
+    }
+}
+
+pub fn estimate_message(m: bloodharness.types.Message) -> u64 {
+    let total: u64 = 4
+    for b in m.content {
+        total += estimate_block(b)
+    }
+    total
+}
+
+pub fn estimate_messages(ms: Vec<bloodharness.types.Message>) -> u64 {
+    let total: u64 = 0
+    for m in ms {
+        total += estimate_message(m)
+    }
+    total
+}
+
+pub fn estimate_request(system: str, tools: Vec<bloodharness.types.ToolSpec>, messages: Vec<bloodharness.types.Message>) -> u64 {
+    let tools_json = std.json.encode(tools)
+    estimate_tokens(system) + estimate_tokens(tools_json) + estimate_messages(messages)
+}
+
+@derive(std.Json)
+pub struct Stats {
+    pub overhead_tokens: u64,
+    pub prompt_bytes: u64,
+    pub prompt_tokens: u64,
+    pub tools_bytes: u64,
+    pub tools_tokens: u64,
+    pub tool_count: u64,
+    pub estimate: str,
+}
+
+pub fn compute(prompt: str, tools: Vec<bloodharness.types.ToolSpec>) -> Stats {
+    let tool_count = tools.len()
+    let tools_json = std.json.encode(tools)
+    let prompt_bytes = prompt.len()
+    let prompt_tokens = estimate_tokens(prompt)
+    let tools_bytes = tools_json.len()
+    let tools_tokens = estimate_tokens(tools_json)
+    Stats {
+        overhead_tokens: prompt_tokens + tools_tokens,
+        prompt_bytes: prompt_bytes,
+        prompt_tokens: prompt_tokens,
+        tools_bytes: tools_bytes,
+        tools_tokens: tools_tokens,
+        tool_count: tool_count,
+        estimate: ESTIMATE.clone(),
+    }
+}
+
+pub fn to_json(s: Stats) -> str {
+    std.json.encode(s)
+}
+
+pub fn format_human(s: Stats) -> str {
+    let out = Vec.new<str>()
+    out.push("harness overhead (${s.estimate}): ${s.overhead_tokens} tokens")
+    out.push("  system prompt: ${s.prompt_tokens} tokens (${s.prompt_bytes} bytes)")
+    out.push("  tool schemas:  ${s.tools_tokens} tokens (${s.tools_bytes} bytes, ${s.tool_count} tools)")
+    std.text.join(out, "\n")
+}

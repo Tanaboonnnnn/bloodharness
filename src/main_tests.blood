@@ -1,0 +1,40 @@
+// Tests for bloodharness.main: stats --json reports real numbers under the 1200-token goal.
+
+namespace bloodharness.main_tests
+
+priv fn cfg() -> bloodharness.config.Config {
+    let paths = bloodharness.config.Paths {
+        config_dir: "/tmp/bh",
+        config_file: "/tmp/bh/config.json",
+        auth_file: "/tmp/bh/auth.json",
+        data_dir: "/tmp/bh-data",
+        sessions_dir: "/tmp/bh-data/sessions",
+    }
+    bloodharness.config.resolve(bloodharness.config.parse_args([]), bloodharness.config.FileConfig.empty(), paths, "/work")
+}
+
+test "stats json reports overhead under 1200 tokens" {
+    provide { std.sys.Stdio.Capture } {
+        let code = bloodharness.cmd_stats(cfg(), true)
+        assert code == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        let v = std.json.Value.parse(out)?
+        assert v.get("estimate")?.as_str() is .Some("chars/4")
+        assert v.get("tool_count")?.as_u64() is .Some(4)
+        let overhead = v.get("overhead_tokens")?.as_u64() ?? 99999
+        assert overhead > 0
+        assert overhead <= 1200
+        let prompt_bytes = v.get("prompt_bytes")?.as_u64() ?? 0
+        let prompt_tokens = v.get("prompt_tokens")?.as_u64() ?? 0
+        assert prompt_tokens == (prompt_bytes + 3) / 4
+        let tools_bytes = v.get("tools_bytes")?.as_u64() ?? 0
+        let tools_tokens = v.get("tools_tokens")?.as_u64() ?? 0
+        assert tools_tokens == (tools_bytes + 3) / 4
+        assert overhead == prompt_tokens + tools_tokens
+    }
+}
+
+test "version and help text" {
+    assert bloodharness.config.version_text() == "bloodharness 0.1.0"
+    assert bloodharness.config.help_text().contains("usage: bloodharness")
+}

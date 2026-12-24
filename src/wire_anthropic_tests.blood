@@ -1,0 +1,18 @@
+// Tests for bloodharness.wire_anthropic: endpoint resolution and empty-stream finish.
+
+namespace bloodharness.wire_anthropic_tests
+
+test "anthropic endpoint joins base and v1 messages" {
+    assert bloodharness.wire_anthropic.endpoint("") == "https://api.anthropic.com/v1/messages"
+    assert bloodharness.wire_anthropic.endpoint("http://127.0.0.1:8765") == "http://127.0.0.1:8765/v1/messages"
+    assert bloodharness.wire_anthropic.endpoint("http://127.0.0.1:8765/v1") == "http://127.0.0.1:8765/v1/messages"
+    assert bloodharness.wire_anthropic.endpoint("http://127.0.0.1:8765/v1/messages") == "http://127.0.0.1:8765/v1/messages"
+    assert bloodharness.wire_anthropic.default_base_url() == "https://api.anthropic.com"
+}
+
+test "anthropic empty stream finishes with stop" {
+    let s = bloodharness.wire_anthropic.AnthropicStream.new()
+    let r = bloodharness.wire_anthropic.AnthropicStream.finish(s)
+    assert r.stop == .Stop
+    assert r.message.content.len() == 0
+}

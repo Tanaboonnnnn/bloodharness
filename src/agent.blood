@@ -1,0 +1,93 @@
+// The agent loop: outer follow-up loop + inner tool-call loop, retries (3 attempts, 2s base
+// exponential backoff capped at 60s, transient errors only), one compact-and-retry on context
+// overflow, max turns, Ctrl-C abort, permissions, and session persistence.
+// Wave 2 (S2) implements run_turn; the spine fixes the state, events and options.
+
+namespace bloodharness.agent
+
+pub struct AgentOptions {
+    pub cwd: str,
+    pub max_turns: u64,
+    pub yolo: bool,
+    pub readonly: bool,
+    pub context_window: u64,
+    pub max_tokens: u64,
+    pub temperature: Option<f64>,
+    pub enabled_tools: Vec<str>,
+    pub system_prompt: str,
+    pub tool_specs: Vec<bloodharness.types.ToolSpec>,
+    pub provider: bloodharness.types.ProviderKind,
+    pub model: str,
+    pub session_id: str,
+    pub base_url: str,
+    pub allow_insecure_http: bool,
+}
+
+pub enum AgentEvent {
+    TurnStart { turn: u64 },
+    TextDelta { text: str },
+    ThinkingDelta { text: str },
+    ToolCall { id: str, name: str, arguments: str },
+    ToolResult { id: str, name: str, content: str, is_error: bool, diff: str },
+    Usage { usage: bloodharness.types.Usage, context_tokens: u64 },
+    Compaction { tokens_before: u64, tokens_after: u64, summary: str },
+    Retry { attempt: u64, delay_ms: u64, reason: str },
+    Error { message: str },
+    TurnEnd { stop: bloodharness.types.StopReason },
+    Done { stop: bloodharness.types.StopReason },
+}
+
+pub enum Approval {
+    Allow,
+    Deny,
+    AllowAll,
+}
+
+pub struct AgentState {
+    pub messages: Vec<bloodharness.types.Message>,
+    pub entry_ids: Vec<str>,
+    pub session: bloodharness.session.Session,
+    pub options: AgentOptions,
+    pub total_usage: bloodharness.types.Usage,
+    pub turn: u64,
+    pub aborted: bool,
+    pub overflow_retries: u64,
+    pub read_files: Vec<str>,
+    pub modified_files: Vec<str>,
+    pub last_summary: Option<str>,
+    pub last_context_tokens: u64,
+}
+
+pub fn new_state(options: AgentOptions, session: bloodharness.session.Session, messages: Vec<bloodharness.types.Message>) -> AgentState {
+    AgentState {
+        messages: messages.clone(),
+        entry_ids: Vec.new(),
+        session: session.clone(),
+        options: options.clone(),
+        total_usage: bloodharness.types.Usage {},
+        turn: 0,
+        aborted: false,
+        overflow_retries: 0,
+        read_files: Vec.new(),
+        modified_files: Vec.new(),
+        last_summary: .None,
+        last_context_tokens: 0,
+    }
+}
+
+pub fn provider_options(state: AgentState) -> bloodharness.types.ProviderOptions {
+    bloodharness.types.ProviderOptions {
+        base_url: state.options.base_url.clone(),
+        max_tokens: state.options.max_tokens,
+        temperature: state.options.temperature,
+        session_id: state.options.session_id.clone(),
+        allow_insecure_http: state.options.allow_insecure_http,
+    }
+}
+
+pub fn run_turn(move state: AgentState, user_text: str, on_event: AgentEvent -> (), approve: bloodharness.types.ToolCall -> Approval) -> AgentState needs { bloodharness.provider.Provider, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks } {
+    on_event(AgentEvent.TurnStart { turn: state.turn + 1 })
+    on_event(AgentEvent.Error { message: "agent loop is not implemented yet (Wave 2 S2)" })
+    on_event(AgentEvent.Done { stop: .Error })
+    state
+}

@@ -1,0 +1,111 @@
+// Headless commands: -p/--print, exec [--json], login, logout, models. `stats` lives in
+// main.blood. Wave 2 (S5) implements cmd_print and cmd_exec; models/logout/login are real.
+
+namespace bloodharness.cli
+
+fn write_line(text: str) -> bool needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(std.bytes.of_str("${text}\n"))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+pub fn run(cfg: bloodharness.config.Config) -> u8 needs { bloodharness.provider.Provider, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Signals, std.tasks.Tasks, http.Client, http.App, bloodharness.oauth.CallbackControl, std.sys.Net, std.sys.Poll } {
+    let cmd = cfg.command.clone()
+    match cmd {
+        .Print { prompt } => cmd_print(cfg, prompt),
+        .Exec { prompt, json } => cmd_exec(cfg, prompt, json),
+        .Login { provider, device } => cmd_login(cfg, provider, device),
+        .Logout { provider } => cmd_logout(cfg, provider),
+        .Models { json } => cmd_models(cfg, json),
+        .Repl => bloodharness.repl.run(cfg),
+        .Version => {
+            write_line(bloodharness.config.version_text())
+            0
+        },
+        .Help => {
+            write_line(bloodharness.config.help_text())
+            0
+        },
+        .Stats { .. } => {
+            std.sys.Stdio.eprintln("error: stats is handled by main")
+            1
+        },
+        .Invalid { message } => {
+            std.sys.Stdio.eprintln("error: ${message}")
+            1
+        },
+    }
+}
+
+pub fn cmd_models(cfg: bloodharness.config.Config, json: bool) -> u8 needs { std.sys.Stdio } {
+    let models = bloodharness.config.models_for(cfg.provider)
+    if json {
+        write_line(std.json.encode(models))
+    } else {
+        for m in models {
+            write_line("${m.id}  (${m.provider}, context ${m.context_window}, max output ${m.max_output})")
+        }
+    }
+    0
+}
+
+pub fn cmd_logout(cfg: bloodharness.config.Config, provider: Option<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let kind: Option<bloodharness.types.ProviderKind> = .None
+    if provider is .Some(name) {
+        let .Some(k) = bloodharness.types.provider_from_name(name) else {
+            std.sys.Stdio.eprintln("error: unknown provider: ${name}")
+            return 1
+        }
+        kind = .Some(k)
+    }
+    let removed: Option<bool> = try { .Some(bloodharness.auth.logout(kind)?) } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    if removed is .Some(true) {
+        write_line("logged out")
+        0
+    } else if removed is .Some(false) {
+        write_line("no stored credentials")
+        0
+    } else {
+        std.sys.Stdio.eprintln("error: could not update auth.json")
+        1
+    }
+}
+
+pub fn cmd_login(cfg: bloodharness.config.Config, provider: str, device: bool) -> u8 needs { http.Client, http.App, bloodharness.oauth.CallbackControl, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Env } {
+    if provider != "openai" && provider != "openai-codex" && provider != "codex" {
+        std.sys.Stdio.eprintln("error: login supports openai (OAuth); for anthropic set ANTHROPIC_API_KEY")
+        return 1
+    }
+    let result: Option<bloodharness.auth.StoredCredential> = try { .Some(bloodharness.auth.login_codex(device)?) } catch {
+        e => {
+            std.sys.Stdio.eprintln("error: login failed: ${std.text.show(e)}")
+            return 1
+        },
+    }
+    if result is .Some(cred) {
+        let acct = cred.account_id ?? ""
+        if acct.is_empty() {
+            write_line("logged in to openai-codex")
+        } else {
+            write_line("logged in to openai-codex (account ${acct})")
+        }
+        0
+    } else {
+        1
+    }
+}
+
+pub fn cmd_print(cfg: bloodharness.config.Config, prompt: str) -> u8 needs { bloodharness.provider.Provider, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Signals, std.tasks.Tasks } {
+    std.sys.Stdio.eprintln("error: headless print is not implemented yet (Wave 2 S5)")
+    1
+}
+
+pub fn cmd_exec(cfg: bloodharness.config.Config, prompt: str, json: bool) -> u8 needs { bloodharness.provider.Provider, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Signals, std.tasks.Tasks } {
+    std.sys.Stdio.eprintln("error: headless exec is not implemented yet (Wave 2 S5)")
+    1
+}

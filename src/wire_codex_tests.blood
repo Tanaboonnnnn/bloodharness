@@ -1,0 +1,17 @@
+// Tests for bloodharness.wire_codex: endpoint resolution and empty-stream finish.
+
+namespace bloodharness.wire_codex_tests
+
+test "codex endpoint joins base and responses" {
+    assert bloodharness.wire_codex.endpoint("") == "https://chatgpt.com/backend-api/codex/responses"
+    assert bloodharness.wire_codex.endpoint("http://127.0.0.1:8765") == "http://127.0.0.1:8765/responses"
+    assert bloodharness.wire_codex.endpoint("http://127.0.0.1:8765/responses") == "http://127.0.0.1:8765/responses"
+    assert bloodharness.wire_codex.default_base_url() == "https://chatgpt.com/backend-api/codex"
+}
+
+test "codex empty stream finishes with stop" {
+    let s = bloodharness.wire_codex.CodexStream.new()
+    let r = bloodharness.wire_codex.CodexStream.finish(s)
+    assert r.stop == .Stop
+    assert r.message.content.len() == 0
+}

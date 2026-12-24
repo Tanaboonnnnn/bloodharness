@@ -1,0 +1,244 @@
+// Blood-red terminal theme: crimson/arterial truecolor tokens with a 256-colour fallback,
+// the Caphar capybara mascot, ANSI styling helpers, diff colouring and streaming markdown.
+
+namespace bloodharness.theme
+
+pub const RESET: str = "\x1b[0m"
+pub const BOLD: str = "\x1b[1m"
+pub const DIM: str = "\x1b[2m"
+pub const ITALIC: str = "\x1b[3m"
+
+// Truecolor palette (blood red).
+pub const CRIMSON: str = "\x1b[38;2;220;20;60m"
+pub const ARTERIAL: str = "\x1b[38;2;178;34;52m"
+pub const BLOOD_DARK: str = "\x1b[38;2;139;0;0m"
+pub const EMBER: str = "\x1b[38;2;255;99;71m"
+pub const ROSE: str = "\x1b[38;2;255;160;170m"
+pub const BONE: str = "\x1b[38;2;245;235;230m"
+pub const ASH: str = "\x1b[38;2;140;130;130m"
+
+// 256-colour fallback.
+pub const CRIMSON_256: str = "\x1b[38;5;161m"
+pub const ARTERIAL_256: str = "\x1b[38;5;124m"
+pub const BLOOD_DARK_256: str = "\x1b[38;5;88m"
+pub const EMBER_256: str = "\x1b[38;5;203m"
+pub const ROSE_256: str = "\x1b[38;5;217m"
+pub const BONE_256: str = "\x1b[38;5;255m"
+pub const ASH_256: str = "\x1b[38;5;245m"
+
+pub const MASCOT_ART: str = "        .-~~~-.\n      .'  . .  '.\n     /  (o   o)  \\\n    |  .-------.  |\n    | (  .---.  ) |\n     \\ '-------' /\n      '-._____.-'\n        _|   |_"
+
+pub enum ColorToken {
+    Crimson,
+    Arterial,
+    Dark,
+    Ember,
+    Rose,
+    Bone,
+    Ash,
+}
+
+pub struct Theme {
+    pub enabled: bool,
+    pub truecolor: bool,
+}
+
+pub fn make(mode: str, tty: bool, truecolor: bool) -> Theme {
+    let enabled = mode != "plain" && tty
+    Theme { enabled: enabled, truecolor: enabled && truecolor }
+}
+
+pub fn plain() -> Theme {
+    Theme { enabled: false, truecolor: false }
+}
+
+pub fn blood() -> Theme {
+    Theme { enabled: true, truecolor: true }
+}
+
+pub fn fg(t: Theme, token: ColorToken) -> str {
+    if !t.enabled {
+        return ""
+    }
+    match token {
+        .Crimson => if t.truecolor { CRIMSON.clone() } else { CRIMSON_256.clone() },
+        .Arterial => if t.truecolor { ARTERIAL.clone() } else { ARTERIAL_256.clone() },
+        .Dark => if t.truecolor { BLOOD_DARK.clone() } else { BLOOD_DARK_256.clone() },
+        .Ember => if t.truecolor { EMBER.clone() } else { EMBER_256.clone() },
+        .Rose => if t.truecolor { ROSE.clone() } else { ROSE_256.clone() },
+        .Bone => if t.truecolor { BONE.clone() } else { BONE_256.clone() },
+        .Ash => if t.truecolor { ASH.clone() } else { ASH_256.clone() },
+    }
+}
+
+pub fn paint(t: Theme, token: ColorToken, text: str) -> str {
+    if !t.enabled {
+        return text.clone()
+    }
+    "${fg(t, token)}${text}${RESET}"
+}
+
+pub fn bold(t: Theme, text: str) -> str {
+    if !t.enabled {
+        return text.clone()
+    }
+    "${BOLD}${text}${RESET}"
+}
+
+pub fn dim(t: Theme, text: str) -> str {
+    if !t.enabled {
+        return text.clone()
+    }
+    "${DIM}${text}${RESET}"
+}
+
+pub fn bold_color(t: Theme, token: ColorToken, text: str) -> str {
+    if !t.enabled {
+        return text.clone()
+    }
+    "${BOLD}${fg(t, token)}${text}${RESET}"
+}
+
+fn pad_right(s: str, width: u64) -> str {
+    if s.len() >= width {
+        return s.clone()
+    }
+    let out = s.clone()
+    let i = s.len()
+    while i < width {
+        out.push(" ")
+        i += 1
+    }
+    out
+}
+
+pub fn mascot(t: Theme) -> str {
+    paint(t, ColorToken.Crimson, MASCOT_ART)
+}
+
+pub fn banner(t: Theme, version: str) -> str {
+    let art = std.text.lines(MASCOT_ART)
+    let right = Vec.new<str>()
+    right.push("bloodharness  v${version}")
+    right.push("Caphar the capybara · arterial coding agent")
+    right.push("")
+    right.push("type /help for commands, /quit to exit")
+    let out = Vec.new<str>()
+    let i: u64 = 0
+    while i < art.len() {
+        let left = pad_right(art[i].clone(), 22)
+        let painted = paint(t, ColorToken.Crimson, left)
+        let mut_line = painted
+        if i < right.len() {
+            let r = right[i].clone()
+            if !r.is_empty() {
+                let styled = if i == 0 {
+                    bold_color(t, ColorToken.Crimson, r)
+                } else if i == 1 {
+                    paint(t, ColorToken.Rose, r)
+                } else {
+                    dim(t, r)
+                }
+                mut_line.push(styled)
+            }
+        }
+        out.push(mut_line)
+        i += 1
+    }
+    std.text.join(out, "\n")
+}
+
+pub fn prompt_marker(t: Theme) -> str {
+    if !t.enabled {
+        return "> ".clone()
+    }
+    "${BOLD}${CRIMSON}❯ ${RESET}"
+}
+
+pub fn diff_line(t: Theme, line: str) -> str {
+    if !t.enabled {
+        return line.clone()
+    }
+    if line.starts_with("+++") || line.starts_with("---") {
+        return bold_color(t, ColorToken.Ash, line)
+    }
+    if line.starts_with("@@") {
+        return paint(t, ColorToken.Ash, line)
+    }
+    if line.starts_with("+") {
+        return paint(t, ColorToken.Ember, line)
+    }
+    if line.starts_with("-") {
+        return paint(t, ColorToken.Crimson, line)
+    }
+    line.clone()
+}
+
+pub fn tool_line(t: Theme, name: str, summary: str) -> str {
+    "  ${paint(t, ColorToken.Arterial, "●")} ${bold(t, name)} ${dim(t, summary)}"
+}
+
+pub fn tool_result_line(t: Theme, name: str, summary: str, is_error: bool) -> str {
+    let mark = if is_error { "✗" } else { "✓" }
+    let token = if is_error { ColorToken.Ember } else { ColorToken.Rose }
+    "  ${paint(t, token, mark)} ${name} ${dim(t, summary)}"
+}
+
+pub fn error_line(t: Theme, text: str) -> str {
+    "${bold_color(t, ColorToken.Crimson, "error:")} ${text}"
+}
+
+pub fn usage_line(t: Theme, text: str) -> str {
+    dim(t, text)
+}
+
+pub fn welcome(t: Theme, model: str, provider: str, cwd: str, session_id: str) -> str {
+    let out = Vec.new<str>()
+    out.push(banner(t, bloodharness.types.VERSION))
+    out.push("")
+    out.push("  ${dim(t, "model:")}   ${bold(t, model)} ${dim(t, "(${provider})")}")
+    out.push("  ${dim(t, "cwd:")}     ${cwd}")
+    out.push("  ${dim(t, "session:")} ${session_id}")
+    std.text.join(out, "\n")
+}
+
+pub fn render_markdown(t: Theme, text: str, width: u64) -> str {
+    if !t.enabled {
+        return text.clone()
+    }
+    md.to_ansi(text, width)
+}
+
+pub struct MarkdownStream {
+    pub enabled: bool,
+    pub renderer: md.Renderer,
+    pub out: md.Out,
+}
+
+pub fn markdown_stream(t: Theme, width: u64) -> MarkdownStream {
+    MarkdownStream {
+        enabled: t.enabled,
+        renderer: md.Renderer.ansi(width, md.Flavor.Gfm),
+        out: md.Out.new(1024),
+    }
+}
+
+pub fn MarkdownStream.feed(mut s: MarkdownStream, chunk: str) -> str {
+    if !s.enabled {
+        return chunk.clone()
+    }
+    s.renderer.feed(std.bytes.of_str(chunk), mut s.out)
+    let text = std.text.from_utf8_lossy(md.Out.view_of(s.out))
+    md.Out.clear(mut s.out)
+    text
+}
+
+pub fn MarkdownStream.finish(mut s: MarkdownStream) -> str {
+    if !s.enabled {
+        return ""
+    }
+    s.renderer.finish_into(mut s.out)
+    let text = std.text.from_utf8_lossy(md.Out.view_of(s.out))
+    md.Out.clear(mut s.out)
+    text
+}

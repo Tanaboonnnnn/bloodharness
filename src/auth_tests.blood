@@ -1,0 +1,53 @@
+// Tests for bloodharness.auth: credential store roundtrip, env fallback and logout.
+
+namespace bloodharness.auth_tests
+
+test "credential constructors" {
+    let k = bloodharness.auth.StoredCredential.api_key("sk-test")
+    assert k.kind == "api_key"
+    assert k.key is .Some("sk-test")
+    let o = bloodharness.auth.StoredCredential.oauth("acc", "ref", 1234, "acct", "client")
+    assert o.kind == "oauth"
+    assert o.access is .Some("acc")
+    assert o.expires is .Some(1234)
+}
+
+test "store roundtrip in a temp config dir" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live } {
+        let t = std.r#test.TempDir.with_prefix("bh-auth")?
+        defer std.r#test.TempDir.close(move t)?
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", t.path())
+        assert bloodharness.auth.auth_path().ends_with("/bloodharness/auth.json")
+        bloodharness.auth.set_credential(.OpenAi, bloodharness.auth.StoredCredential.api_key("sk-1"))?
+        bloodharness.auth.set_credential(.Anthropic, bloodharness.auth.StoredCredential.api_key("sk-2"))?
+        let a = bloodharness.auth.get_credential(.OpenAi)
+        assert a is .Some(c) && c.key is .Some("sk-1")
+        let b = bloodharness.auth.get_credential(.Anthropic)
+        assert b is .Some(c) && c.key is .Some("sk-2")
+        bloodharness.auth.remove_credential(.OpenAi)?
+        assert bloodharness.auth.get_credential(.OpenAi) is .None
+        assert bloodharness.auth.get_credential(.Anthropic) is .Some(_)
+        assert bloodharness.auth.logout(.None)?
+        assert bloodharness.auth.get_credential(.Anthropic) is .None
+    }
+}
+
+test "resolve reads env api key and reports missing auth" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, http.Client.Stub(.empty()) } {
+        let t = std.r#test.TempDir.with_prefix("bh-auth2")?
+        defer std.r#test.TempDir.close(move t)?
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", t.path())
+        std.sys.Env.Test.set("OPENAI_API_KEY", "sk-env")
+        let a = bloodharness.auth.resolve(.OpenAi, bloodharness.types.ProviderOptions.new())?
+        assert a.kind == "api_key"
+        assert a.api_key == "sk-env"
+        let missing = false
+        try {
+            let _ = bloodharness.auth.resolve(.Anthropic, bloodharness.types.ProviderOptions.new())?;
+        } catch {
+            bloodharness.types.ProviderError.Auth { .. } => missing = true,
+            _ => (),
+        }
+        assert missing
+    }
+}

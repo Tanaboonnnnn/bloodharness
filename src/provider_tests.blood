@@ -1,0 +1,88 @@
+// Tests for bloodharness.provider: StubProvider streaming, retry backoff and HTTP error
+// classification.
+
+namespace bloodharness.provider_tests
+
+priv fn req() -> bloodharness.types.ChatRequest {
+    bloodharness.types.ChatRequest {
+        provider: .OpenAi,
+        model: "mock",
+        system: "sys",
+        messages: Vec.new(),
+        tools: Vec.new(),
+        options: bloodharness.types.ProviderOptions.new(),
+    }
+}
+
+test "stub provider streams text and done" {
+    provide { bloodharness.provider.StubProvider(bloodharness.provider.StubReply.text("hello")) } {
+        let deltas = Vec.new<str>()
+        let done = false
+        let r = bloodharness.provider.Provider.stream(req(), .None, { ev => match ev {
+            .TextDelta { text } => deltas.push(text.clone()),
+            .Done { .. } => done = true,
+            _ => (),
+        } })?
+        assert r.message.text() == "hello"
+        assert r.stop == .Stop
+        assert bloodharness.types.ChatResult.ok(r)
+        assert deltas.len() == 1
+        assert deltas[0] == "hello"
+        assert done
+    }
+}
+
+test "stub provider emits tool calls" {
+    provide { bloodharness.provider.StubProvider(bloodharness.provider.StubReply.tool_call("c1", "read", "{\"path\":\"a\"}")) } {
+        let starts: u64 = 0
+        let r = bloodharness.provider.Provider.stream(req(), .None, { ev => match ev {
+            .ToolCallStart { .. } => starts += 1,
+            _ => (),
+        } })?
+        assert r.stop == .ToolUse
+        let calls = r.message.tool_calls()
+        assert calls.len() == 1
+        assert calls[0].id == "c1"
+        assert calls[0].name == "read"
+        assert starts == 1
+    }
+}
+
+test "stub provider fails before stream when asked" {
+    let reply = bloodharness.provider.StubReply.text("x").with_fail(bloodharness.types.ProviderError.Network { message: "down" })
+    provide { bloodharness.provider.StubProvider(reply) } {
+        let failed = false
+        try {
+            let _ = bloodharness.provider.Provider.stream(req(), .None, { ev => () })?;
+        } catch {
+            bloodharness.types.ProviderError.Network { message } => {
+                assert message == "down"
+                failed = true
+            },
+            _ => (),
+        }
+        assert failed
+    }
+}
+
+test "retry backoff doubles and caps at 60s" {
+    assert bloodharness.provider.retry_delay_ms(1) == 2000
+    assert bloodharness.provider.retry_delay_ms(2) == 4000
+    assert bloodharness.provider.retry_delay_ms(3) == 8000
+    assert bloodharness.provider.retry_delay_ms(4) == 16000
+    assert bloodharness.provider.retry_delay_ms(10) == 60000
+}
+
+test "http errors classify auth, retryable and overflow" {
+    let e401 = bloodharness.provider.from_http(401, "bad key")
+    assert e401 is .Auth { .. }
+    let e429 = bloodharness.provider.from_http(429, "slow down")
+    assert bloodharness.types.ProviderError.is_retryable(e429)
+    let e500 = bloodharness.provider.from_http(503, "overloaded")
+    assert bloodharness.types.ProviderError.is_retryable(e500)
+    let eover = bloodharness.provider.from_http(400, "This model's maximum context length is 128000 tokens")
+    assert bloodharness.types.ProviderError.is_overflow(eover)
+    let e400 = bloodharness.provider.from_http(400, "invalid tool schema")
+    assert !bloodharness.types.ProviderError.is_retryable(e400)
+    assert !bloodharness.types.ProviderError.is_overflow(e400)
+}

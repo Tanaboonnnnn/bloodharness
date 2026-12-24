@@ -1,0 +1,82 @@
+// OpenAI-compatible Chat Completions wire adapter: POST <base>/chat/completions with
+// stream:true, SSE chunks with delta.content / delta.tool_calls / finish_reason / usage and a
+// final data: [DONE]. Wave 2 (S1) implements build_request and OpenAiStream.feed.
+
+namespace bloodharness.wire_openai
+
+pub const DEFAULT_BASE_URL: str = "https://api.openai.com/v1"
+
+pub fn default_base_url() -> str {
+    DEFAULT_BASE_URL.clone()
+}
+
+pub fn trim_slash(s: str) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == '/' {
+        end -= 1
+    }
+    s[..end].clone()
+}
+
+pub fn endpoint(base_url: str) -> str {
+    let base = if base_url.is_empty() { DEFAULT_BASE_URL.clone() } else { base_url.clone() }
+    let trimmed = trim_slash(base.trim())
+    if trimmed.ends_with("/chat/completions") {
+        return trimmed
+    }
+    "${trimmed}/chat/completions"
+}
+
+pub struct OpenAiStream {
+    pub model: str,
+    pub text: str,
+    pub thinking: str,
+    pub tool_calls: Vec<bloodharness.types.PartialToolCall>,
+    pub usage: bloodharness.types.Usage,
+    pub stop: bloodharness.types.StopReason,
+    pub response_id: str,
+    pub done: bool,
+    pub error: Option<bloodharness.types.ProviderError>,
+}
+
+pub fn OpenAiStream.new() -> OpenAiStream {
+    OpenAiStream {
+        model: "", text: "", thinking: "", tool_calls: Vec.new(), usage: bloodharness.types.Usage {},
+        stop: .Stop, response_id: "", done: false, error: .None,
+    }
+}
+
+pub fn OpenAiStream.feed(mut s: OpenAiStream, event_name: str, data: str) -> Vec<bloodharness.types.StreamEvent> {
+    Vec.new()
+}
+
+pub fn OpenAiStream.finish(s: OpenAiStream) -> bloodharness.types.ChatResult {
+    let blocks = Vec.new<bloodharness.types.Block>()
+    if !s.thinking.is_empty() {
+        blocks.push(bloodharness.types.Block.Thinking { text: s.thinking.clone() })
+    }
+    if !s.text.is_empty() {
+        blocks.push(bloodharness.types.Block.Text { text: s.text.clone() })
+    }
+    for tc in s.tool_calls {
+        blocks.push(bloodharness.types.Block.ToolCall { id: tc.id.clone(), name: tc.name.clone(), arguments: tc.arguments.clone() })
+    }
+    let stop = if s.error is .Some(_) {
+        bloodharness.types.StopReason.Error
+    } else if s.stop == .Pending {
+        bloodharness.types.StopReason.Stop
+    } else {
+        s.stop.clone()
+    }
+    bloodharness.types.ChatResult {
+        message: bloodharness.types.Message { role: .Assistant, content: blocks },
+        usage: s.usage.clone(),
+        stop: stop,
+        response_id: s.response_id.clone(),
+        error: s.error.clone(),
+    }
+}
+
+pub fn build_request(req: bloodharness.types.ChatRequest, auth: bloodharness.types.ProviderAuth) -> bloodharness.types.WireRequest {
+    bloodharness.types.WireRequest { url: endpoint(req.options.base_url), headers: Vec.new(), body: "{}" }
+}

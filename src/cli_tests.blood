@@ -1,0 +1,37 @@
+// Tests for bloodharness.cli: models listing and logout.
+
+namespace bloodharness.cli_tests
+
+priv fn cfg() -> bloodharness.config.Config {
+    let paths = bloodharness.config.Paths {
+        config_dir: "/tmp/bh",
+        config_file: "/tmp/bh/config.json",
+        auth_file: "/tmp/bh/auth.json",
+        data_dir: "/tmp/bh-data",
+        sessions_dir: "/tmp/bh-data/sessions",
+    }
+    bloodharness.config.resolve(bloodharness.config.parse_args([]), bloodharness.config.FileConfig.empty(), paths, "/work")
+}
+
+test "models json lists the provider catalog" {
+    provide { std.sys.Stdio.Capture } {
+        let code = bloodharness.cli.cmd_models(cfg(), true)
+        assert code == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("\"id\":\"gpt-5.2\"")
+        assert out.contains("\"provider\":\"openai\"")
+        assert out.contains("\"contextWindow\":128000")
+    }
+}
+
+test "logout with no credentials reports nothing stored" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Stdio.Capture } {
+        let t = std.r#test.TempDir.with_prefix("bh-cli")?
+        defer std.r#test.TempDir.close(move t)?
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", t.path())
+        let code = bloodharness.cli.cmd_logout(cfg(), .None)
+        assert code == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("no stored credentials")
+    }
+}

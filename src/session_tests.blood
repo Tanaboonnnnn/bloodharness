@@ -1,0 +1,60 @@
+// Tests for bloodharness.session: in-memory tree, compaction replay, file roundtrip and fork.
+
+namespace bloodharness.session_tests
+
+test "valid ids and entry ids" {
+    assert bloodharness.session.valid_id("abc-123_x")
+    assert !bloodharness.session.valid_id("")
+    assert !bloodharness.session.valid_id("../etc/passwd")
+    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let id = bloodharness.session.new_entry_id()
+        assert id.len() == 8
+    }
+}
+
+test "in-memory append builds a branch and compaction replays" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let s = bloodharness.session.create_in_memory("/work", "openai", "mock")
+        let m1 = bloodharness.session.append_message(mut s, bloodharness.types.Message.user("one"))?
+        let m2 = bloodharness.session.append_message(mut s, bloodharness.types.Message.user("two"))?
+        let m3 = bloodharness.session.append_message(mut s, bloodharness.types.Message.user("three"))?
+        assert bloodharness.session.messages(s).len() == 3
+        assert bloodharness.session.active_branch(s).len() == 3
+        let comp = bloodharness.session.append_compaction(mut s, "## Goal\nkeep going", m3.id.clone(), 100)?
+        let m4 = bloodharness.session.append_message(mut s, bloodharness.types.Message.user("four"))?
+        let model_msgs = bloodharness.session.model_messages(s)
+        assert model_msgs.len() == 3
+        assert model_msgs[0].text().contains("keep going")
+        assert model_msgs[1].text() == "three"
+        assert model_msgs[2].text() == "four"
+        assert bloodharness.session.messages(s).len() == 4
+        assert comp.kind == "compaction"
+        assert m1.kind == "message"
+        assert m2.kind == "message"
+        assert m4.kind == "message"
+    }
+}
+
+test "file roundtrip and fork" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live } {
+        let t = std.r#test.TempDir.with_prefix("bh-sess")?
+        defer std.r#test.TempDir.close(move t)?
+        std.sys.Env.Test.set("XDG_DATA_HOME", t.path())
+        let s = bloodharness.session.create("/work", "openai", "mock")?
+        let id = s.header.id.clone()
+        let _ = bloodharness.session.append_message(mut s, bloodharness.types.Message.user("hello"))?
+        let _ = bloodharness.session.append_message(mut s, bloodharness.types.Message.user("world"))?
+        let opened = bloodharness.session.open(id.clone())?
+        assert opened.header.id == id
+        assert opened.header.cwd == "/work"
+        assert bloodharness.session.messages(opened).len() == 2
+        assert bloodharness.session.export_jsonl(opened).contains("\"type\":\"session\"")
+        let forked = bloodharness.session.fork(id.clone(), .None)?
+        assert forked.header.id != id
+        assert forked.header.parent_session is .Some(_)
+        assert bloodharness.session.messages(forked).len() == 2
+        let latest = bloodharness.session.latest_for_cwd("/work")
+        assert latest is .Some(_)
+        assert bloodharness.session.list_sessions().len() == 2
+    }
+}

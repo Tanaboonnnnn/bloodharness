@@ -1,0 +1,39 @@
+// Tests for bloodharness.agent: state construction and provider options.
+
+namespace bloodharness.agent_tests
+
+priv fn options() -> bloodharness.agent.AgentOptions {
+    bloodharness.agent.AgentOptions {
+        cwd: "/work",
+        max_turns: 5,
+        yolo: false,
+        readonly: false,
+        context_window: 128000,
+        max_tokens: 4096,
+        temperature: .None,
+        enabled_tools: bloodharness.tools.default_tools(),
+        system_prompt: "sys",
+        tool_specs: Vec.new(),
+        provider: .OpenAi,
+        model: "mock",
+        session_id: "s1",
+        base_url: "http://127.0.0.1:8765",
+        allow_insecure_http: true,
+    }
+}
+
+test "new state starts empty and carries options" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let s = bloodharness.session.create_in_memory("/work", "openai", "mock")
+        let st = bloodharness.agent.new_state(options(), s, Vec.new())
+        assert st.messages.len() == 0
+        assert st.turn == 0
+        assert !st.aborted
+        assert st.options.max_turns == 5
+        let po = bloodharness.agent.provider_options(st)
+        assert po.base_url == "http://127.0.0.1:8765"
+        assert po.session_id == "s1"
+        assert po.allow_insecure_http
+        assert po.max_tokens == 4096
+    }
+}

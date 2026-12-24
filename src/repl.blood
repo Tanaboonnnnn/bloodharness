@@ -1,0 +1,28 @@
+// Interactive line-mode REPL: blood-red banner, prompt, streaming markdown, tool call lines,
+// diff display, usage footer and slash commands (/help /model /provider /new /resume /fork
+// /compact /context /export /quit). Wave 2 (S5) implements run.
+
+namespace bloodharness.repl
+
+pub fn is_slash(line: str) -> bool {
+    line.trim().starts_with("/")
+}
+
+// "/model gpt-5" -> "model"; "" when the line is not a slash command.
+pub fn slash_name(line: str) -> str {
+    let t = line.trim()
+    if !t.starts_with("/") {
+        return ""
+    }
+    let rest = t[1..].clone()
+    let parts = rest.split(" ")
+    if parts.len() == 0 {
+        return ""
+    }
+    parts[0].trim().clone()
+}
+
+pub fn run(cfg: bloodharness.config.Config) -> u8 needs { bloodharness.provider.Provider, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Signals, std.tasks.Tasks, http.Client } {
+    std.sys.Stdio.eprintln("error: the interactive REPL is not implemented yet (Wave 2 S5)")
+    1
+}

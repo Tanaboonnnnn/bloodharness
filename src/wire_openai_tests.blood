@@ -1,0 +1,18 @@
+// Tests for bloodharness.wire_openai: endpoint resolution and empty-stream finish.
+
+namespace bloodharness.wire_openai_tests
+
+test "openai endpoint joins base and chat completions" {
+    assert bloodharness.wire_openai.endpoint("") == "https://api.openai.com/v1/chat/completions"
+    assert bloodharness.wire_openai.endpoint("http://127.0.0.1:8765/v1/") == "http://127.0.0.1:8765/v1/chat/completions"
+    assert bloodharness.wire_openai.endpoint("http://127.0.0.1:8765/v1/chat/completions") == "http://127.0.0.1:8765/v1/chat/completions"
+    assert bloodharness.wire_openai.default_base_url() == "https://api.openai.com/v1"
+}
+
+test "openai empty stream finishes with stop" {
+    let s = bloodharness.wire_openai.OpenAiStream.new()
+    let r = bloodharness.wire_openai.OpenAiStream.finish(s)
+    assert r.stop == .Stop
+    assert r.message.content.len() == 0
+    assert bloodharness.types.ChatResult.ok(r)
+}

@@ -1,0 +1,228 @@
+// Tool declarations, argument validation, execution, truncation and permissions.
+// The default schema is read/bash/edit/write; grep/glob/ls are opt-in via --tools.
+// Wave 2 (S3) implements execution; the spine fixes the schemas and the read-only split.
+
+namespace bloodharness.tools
+
+pub const READ_MAX_LINES: u64 = 2000
+pub const READ_MAX_BYTES: u64 = 50 * 1024
+pub const BASH_MAX_BYTES: u64 = 50 * 1024
+pub const GREP_MAX_MATCHES: u64 = 100
+pub const GREP_MAX_LINE_CHARS: u64 = 500
+pub const GLOB_MAX_RESULTS: u64 = 1000
+pub const LS_MAX_ENTRIES: u64 = 500
+
+pub const READ_DESC: str = "Read a file and return its lines with line numbers. Output is capped at 2000 lines or 50KB; use offset and limit to page."
+pub const BASH_DESC: str = "Run a shell command in the working directory. Returns stdout, stderr and exit code; output is capped to the last 50KB with the full output saved to a temp file."
+pub const EDIT_DESC: str = "Edit a file by replacing exact text blocks. Each oldText must match exactly once and edits must not overlap."
+pub const WRITE_DESC: str = "Create or overwrite a file with the given content. Creates parent directories as needed."
+pub const GREP_DESC: str = "Search file contents with a regular expression. Returns path:line: text, capped at 100 matches and 500 chars per line."
+pub const GLOB_DESC: str = "Find files matching a glob pattern, respecting .gitignore. Returns relative paths, capped at 1000 results."
+pub const LS_DESC: str = "List directory entries alphabetically, with a trailing / for directories. Capped at 500 entries."
+
+pub const READ_PARAMS: str = r#"{"type":"object","properties":{"path":{"type":"string","description":"File path, relative to cwd or absolute."},"offset":{"type":"integer","description":"1-based first line to read."},"limit":{"type":"integer","description":"Maximum number of lines to read."}},"required":["path"]}"#
+pub const BASH_PARAMS: str = r#"{"type":"object","properties":{"command":{"type":"string","description":"Shell command to run with bash -c."},"timeout":{"type":"integer","description":"Timeout in seconds."}},"required":["command"]}"#
+pub const EDIT_PARAMS: str = r#"{"type":"object","properties":{"path":{"type":"string","description":"File path to edit."},"edits":{"type":"array","description":"Exact replacements applied in order; each oldText must match once and edits must not overlap.","items":{"type":"object","properties":{"oldText":{"type":"string","description":"Exact text to replace."},"newText":{"type":"string","description":"Replacement text."}},"required":["oldText","newText"]}}},"required":["path","edits"]}"#
+pub const WRITE_PARAMS: str = r#"{"type":"object","properties":{"path":{"type":"string","description":"File path to write."},"content":{"type":"string","description":"Full file content."}},"required":["path","content"]}"#
+pub const GREP_PARAMS: str = r#"{"type":"object","properties":{"pattern":{"type":"string","description":"Regular expression to search for."},"path":{"type":"string","description":"File or directory to search (default cwd)."},"glob":{"type":"string","description":"Glob filter for file paths, e.g. *.blood."},"ignoreCase":{"type":"boolean","description":"Case-insensitive search."},"literal":{"type":"boolean","description":"Treat pattern as literal text."},"limit":{"type":"integer","description":"Maximum matches to return (default 100)."}},"required":["pattern"]}"#
+pub const GLOB_PARAMS: str = r#"{"type":"object","properties":{"pattern":{"type":"string","description":"Glob pattern, e.g. src/**/*.blood."},"path":{"type":"string","description":"Directory to search (default cwd)."},"limit":{"type":"integer","description":"Maximum results (default 1000)."}},"required":["pattern"]}"#
+pub const LS_PARAMS: str = r#"{"type":"object","properties":{"path":{"type":"string","description":"Directory to list (default cwd)."},"limit":{"type":"integer","description":"Maximum entries (default 500)."}}}"#
+
+pub struct EditSpec {
+    pub old_text: str,
+    pub new_text: str,
+}
+
+pub struct ToolCallOutcome {
+    pub content: str,
+    pub is_error: bool,
+    pub diff: str,
+    pub read_files: Vec<str>,
+    pub modified_files: Vec<str>,
+}
+
+pub fn ToolCallOutcome.ok(content: str) -> ToolCallOutcome {
+    ToolCallOutcome { content: content.clone(), is_error: false, diff: "", read_files: Vec.new(), modified_files: Vec.new() }
+}
+
+pub fn ToolCallOutcome.err(content: str) -> ToolCallOutcome {
+    ToolCallOutcome { content: content.clone(), is_error: true, diff: "", read_files: Vec.new(), modified_files: Vec.new() }
+}
+
+pub fn default_tools() -> Vec<str> {
+    let out = Vec.new<str>()
+    out.push("read")
+    out.push("bash")
+    out.push("edit")
+    out.push("write")
+    out
+}
+
+pub fn optional_tools() -> Vec<str> {
+    let out = Vec.new<str>()
+    out.push("grep")
+    out.push("glob")
+    out.push("ls")
+    out
+}
+
+pub fn all_tools() -> Vec<str> {
+    let out = default_tools()
+    for t in optional_tools() {
+        out.push(t.clone())
+    }
+    out
+}
+
+pub fn is_known(name: str) -> bool {
+    for t in all_tools() {
+        if t == name {
+            return true
+        }
+    }
+    false
+}
+
+pub fn is_read_only(name: str) -> bool {
+    name == "read" || name == "grep" || name == "glob" || name == "ls"
+}
+
+pub fn requires_approval(name: str) -> bool {
+    name == "bash" || name == "edit" || name == "write"
+}
+
+pub fn validate_tool_list(names: Vec<str>) -> Option<str> {
+    for name in names {
+        if !is_known(name) {
+            return .Some("unknown tool: ${name} (known: read, bash, edit, write, grep, glob, ls)")
+        }
+    }
+    .None
+}
+
+// `--tools grep,glob,ls` adds opt-in tools to the default four; `all` enables all seven;
+// `default` keeps the default four. Returns None when a name is unknown.
+pub fn parse_tool_list(spec: str) -> Option<Vec<str>> {
+    let trimmed = spec.trim()
+    if trimmed.is_empty() || trimmed == "default" {
+        return .Some(default_tools())
+    }
+    if trimmed == "all" {
+        return .Some(all_tools())
+    }
+    let out = default_tools()
+    for raw in trimmed.split(",") {
+        let name = raw.trim()
+        if name.is_empty() {
+            continue
+        }
+        if !is_known(name) {
+            return .None
+        }
+        let present = false
+        for t in out {
+            if t == name {
+                present = true
+            }
+        }
+        if !present {
+            out.push(name.clone())
+        }
+    }
+    .Some(out)
+}
+
+fn schema(json: str) -> std.json.Value {
+    try { std.json.Value.parse(json)? } catch {
+        std.json.Bad { .. } => std.json.Value.Null,
+    }
+}
+
+pub fn spec_for(name: str) -> Option<bloodharness.types.ToolSpec> {
+    if name == "read" {
+        return .Some(bloodharness.types.ToolSpec { name: "read", description: READ_DESC.clone(), parameters: schema(READ_PARAMS) })
+    }
+    if name == "bash" {
+        return .Some(bloodharness.types.ToolSpec { name: "bash", description: BASH_DESC.clone(), parameters: schema(BASH_PARAMS) })
+    }
+    if name == "edit" {
+        return .Some(bloodharness.types.ToolSpec { name: "edit", description: EDIT_DESC.clone(), parameters: schema(EDIT_PARAMS) })
+    }
+    if name == "write" {
+        return .Some(bloodharness.types.ToolSpec { name: "write", description: WRITE_DESC.clone(), parameters: schema(WRITE_PARAMS) })
+    }
+    if name == "grep" {
+        return .Some(bloodharness.types.ToolSpec { name: "grep", description: GREP_DESC.clone(), parameters: schema(GREP_PARAMS) })
+    }
+    if name == "glob" {
+        return .Some(bloodharness.types.ToolSpec { name: "glob", description: GLOB_DESC.clone(), parameters: schema(GLOB_PARAMS) })
+    }
+    if name == "ls" {
+        return .Some(bloodharness.types.ToolSpec { name: "ls", description: LS_DESC.clone(), parameters: schema(LS_PARAMS) })
+    }
+    .None
+}
+
+pub fn specs(enabled: Vec<str>) -> Vec<bloodharness.types.ToolSpec> {
+    let out = Vec.new<bloodharness.types.ToolSpec>()
+    for name in enabled {
+        if spec_for(name) is .Some(spec) {
+            out.push(spec)
+        }
+    }
+    out
+}
+
+pub fn declarations_json(enabled: Vec<str>) -> str {
+    std.json.encode(specs(enabled))
+}
+
+pub fn validate_args(name: str, args: std.json.Value) -> Option<str> {
+    if !is_known(name) {
+        return .Some("unknown tool: ${name}")
+    }
+    if !args.is_object() {
+        return .Some("arguments must be a JSON object")
+    }
+    .None
+}
+
+// Wave 2 (S3) replaces the stub bodies below. The permission checks stay here so every
+// caller gets the same read-only and unknown-tool behavior.
+pub fn execute(call: bloodharness.types.ToolCall, cwd: str, readonly: bool) -> ToolCallOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    if !is_known(call.name) {
+        return ToolCallOutcome.err("unknown tool: ${call.name}")
+    }
+    if readonly && requires_approval(call.name) {
+        return ToolCallOutcome.err("read-only mode: ${call.name} is disabled")
+    }
+    ToolCallOutcome.err("tool execution is not implemented yet: ${call.name}")
+}
+
+pub fn read_file(path: str, offset: Option<u64>, limit: Option<u64>, cwd: str) -> ToolCallOutcome needs { std.sys.Fs } {
+    ToolCallOutcome.err("read is not implemented yet")
+}
+
+pub fn run_bash(command: str, timeout_s: Option<u64>, cwd: str) -> ToolCallOutcome needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    ToolCallOutcome.err("bash is not implemented yet")
+}
+
+pub fn edit_file(path: str, edits: Vec<EditSpec>, cwd: str) -> ToolCallOutcome needs { std.sys.Fs } {
+    ToolCallOutcome.err("edit is not implemented yet")
+}
+
+pub fn write_file(path: str, content: str, cwd: str) -> ToolCallOutcome needs { std.sys.Fs } {
+    ToolCallOutcome.err("write is not implemented yet")
+}
+
+pub fn grep_files(pattern: str, path: Option<str>, glob: Option<str>, ignore_case: bool, literal: bool, limit: Option<u64>, cwd: str) -> ToolCallOutcome needs { std.sys.Fs, std.sys.Env } {
+    ToolCallOutcome.err("grep is not implemented yet")
+}
+
+pub fn glob_files(pattern: str, path: Option<str>, limit: Option<u64>, cwd: str) -> ToolCallOutcome needs { std.sys.Fs, std.sys.Env } {
+    ToolCallOutcome.err("glob is not implemented yet")
+}
+
+pub fn list_dir(path: Option<str>, limit: Option<u64>, cwd: str) -> ToolCallOutcome needs { std.sys.Fs } {
+    ToolCallOutcome.err("ls is not implemented yet")
+}

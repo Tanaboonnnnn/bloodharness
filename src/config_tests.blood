@@ -1,0 +1,95 @@
+// Tests for bloodharness.config: argument parsing, resolution, model catalog and paths.
+
+namespace bloodharness.config_tests
+
+priv fn dummy_paths() -> bloodharness.config.Paths {
+    bloodharness.config.Paths {
+        config_dir: "/tmp/bh",
+        config_file: "/tmp/bh/config.json",
+        auth_file: "/tmp/bh/auth.json",
+        data_dir: "/tmp/bh-data",
+        sessions_dir: "/tmp/bh-data/sessions",
+    }
+}
+
+test "parse args commands" {
+    assert bloodharness.config.parse_args([]).command is .Repl
+    assert bloodharness.config.parse_args(["--version"]).command is .Version
+    assert bloodharness.config.parse_args(["--help"]).command is .Help
+    let p = bloodharness.config.parse_args(["-p", "hello"])
+    assert p.command is .Print { prompt: "hello" }
+    let e = bloodharness.config.parse_args(["exec", "hi", "--json"])
+    assert e.command is .Exec { prompt: "hi", json: true }
+    let l = bloodharness.config.parse_args(["login", "openai", "--device"])
+    assert l.command is .Login { provider: "openai", device: true }
+    let s = bloodharness.config.parse_args(["stats", "--json"])
+    assert s.command is .Stats { json: true }
+    let m = bloodharness.config.parse_args(["models", "--json"])
+    assert m.command is .Models { json: true }
+    let bad = bloodharness.config.parse_args(["--bogus"])
+    assert bad.command is .Invalid { .. }
+}
+
+test "parse args options" {
+    let a = bloodharness.config.parse_args(["--provider", "anthropic", "--model", "claude-sonnet-4-5", "--max-turns", "7", "--yolo", "--readonly", "--no-context-files", "--base-url", "http://127.0.0.1:4000", "--theme", "plain", "--continue", "--resume", "abc", "--session", "s1", "--fork", "f1"])
+    assert a.provider is .Some("anthropic")
+    assert a.model is .Some("claude-sonnet-4-5")
+    assert a.max_turns is .Some(7)
+    assert a.yolo
+    assert a.readonly
+    assert a.no_context_files
+    assert a.base_url is .Some("http://127.0.0.1:4000")
+    assert a.theme is .Some("plain")
+    assert a.continue_session
+    assert a.resume is .Some("abc")
+    assert a.session is .Some("s1")
+    assert a.fork is .Some("f1")
+    let t = bloodharness.config.parse_args(["--tools", "grep,glob,ls"])
+    assert t.tools is .Some(xs) && xs.len() == 7
+    let bad = bloodharness.config.parse_args(["--max-turns", "0"])
+    assert bad.command is .Invalid { .. }
+}
+
+test "resolve defaults and overrides" {
+    let cli = bloodharness.config.parse_args([])
+    let cfg = bloodharness.config.resolve(cli, bloodharness.config.FileConfig.empty(), dummy_paths(), "/work")
+    assert cfg.provider == "openai"
+    assert cfg.model == "gpt-5.2"
+    assert cfg.theme == "blood"
+    assert cfg.tools.len() == 4
+    assert cfg.max_turns == 50
+    assert cfg.context_window == 128000
+    let cli2 = bloodharness.config.parse_args(["--provider", "anthropic"])
+    let cfg2 = bloodharness.config.resolve(cli2, bloodharness.config.FileConfig.empty(), dummy_paths(), "/work")
+    assert cfg2.model == "claude-sonnet-4-5"
+    assert cfg2.context_window == 200000
+    let cli3 = bloodharness.config.parse_args(["--provider", "nope"])
+    let cfg3 = bloodharness.config.resolve(cli3, bloodharness.config.FileConfig.empty(), dummy_paths(), "/work")
+    assert cfg3.command is .Invalid { .. }
+}
+
+test "model catalog and context windows" {
+    assert bloodharness.config.model_catalog().len() >= 10
+    assert bloodharness.config.models_for("anthropic").len() == 3
+    assert bloodharness.config.default_model("openai-codex") == "gpt-5.3-codex"
+    assert bloodharness.config.context_window_for("openai-codex", "gpt-5.3-codex") == 272000
+    assert bloodharness.config.context_window_for("openai", "unknown-model") == 128000
+    assert bloodharness.config.find_model("openai", "gpt-4o") is .Some(m) && m.max_output == 16384
+}
+
+test "paths honor XDG and help mentions commands" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/cfg")
+        std.sys.Env.Test.set("XDG_DATA_HOME", "/data")
+        let p = bloodharness.config.paths()
+        assert p.config_file == "/cfg/bloodharness/config.json"
+        assert p.auth_file == "/cfg/bloodharness/auth.json"
+        assert p.sessions_dir == "/data/bloodharness/sessions"
+    }
+    let h = bloodharness.config.help_text()
+    assert h.contains("bloodharness")
+    assert h.contains("stats")
+    assert h.contains("--yolo")
+    assert bloodharness.config.version_text().contains("0.1.0")
+}

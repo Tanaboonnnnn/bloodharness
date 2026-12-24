@@ -1,0 +1,138 @@
+// Provider seam: one normalized streaming interface over the three wire adapters.
+// `StubProvider` is real (tests and the agent loop use it); `HttpProvider` is the Wave 2 (S1)
+// HTTP/SSE driver that resolves auth, builds a wire request, opens an HttpStream and feeds
+// the wire parser.
+
+namespace bloodharness.provider
+
+pub const MAX_RETRIES: u64 = 3
+pub const RETRY_BASE_MS: u64 = 2000
+pub const RETRY_CAP_MS: u64 = 60_000
+
+pub service Provider {
+    fn stream(req: bloodharness.types.ChatRequest, cancel: Option<std.tasks.CancelToken>, on_event: bloodharness.types.StreamEvent -> ()) -> bloodharness.types.ChatResult fails { bloodharness.types.ProviderError };
+}
+
+pub struct StubReply {
+    pub text: str,
+    pub thinking: str,
+    pub tool_calls: Vec<bloodharness.types.ToolCall>,
+    pub usage: bloodharness.types.Usage,
+    pub stop: bloodharness.types.StopReason,
+    pub error: Option<bloodharness.types.ProviderError>,
+    pub fail_with: Option<bloodharness.types.ProviderError>,
+}
+
+pub fn StubReply.text(reply: str) -> StubReply {
+    StubReply { text: reply.clone(), thinking: "", tool_calls: Vec.new(), usage: bloodharness.types.Usage {}, stop: .Stop, error: .None, fail_with: .None }
+}
+
+pub fn StubReply.tool_call(id: str, name: str, arguments: str) -> StubReply {
+    let calls = Vec.new<bloodharness.types.ToolCall>()
+    calls.push(bloodharness.types.ToolCall { id: id.clone(), name: name.clone(), arguments: arguments.clone() })
+    StubReply { text: "", thinking: "", tool_calls: calls, usage: bloodharness.types.Usage {}, stop: .ToolUse, error: .None, fail_with: .None }
+}
+
+pub fn StubReply.with_usage(reply: StubReply, usage: bloodharness.types.Usage) -> StubReply {
+    let out = reply.clone()
+    out.usage = usage.clone()
+    out
+}
+
+pub fn StubReply.with_error(reply: StubReply, e: bloodharness.types.ProviderError) -> StubReply {
+    let out = reply.clone()
+    out.error = .Some(e.clone())
+    out.stop = .Error
+    out
+}
+
+pub fn StubReply.with_fail(reply: StubReply, e: bloodharness.types.ProviderError) -> StubReply {
+    let out = reply.clone()
+    out.fail_with = .Some(e.clone())
+    out
+}
+
+pub layer StubProvider(reply: StubReply): Provider {
+    fn stream(req: bloodharness.types.ChatRequest, cancel: Option<std.tasks.CancelToken>, on_event: bloodharness.types.StreamEvent -> ()) -> bloodharness.types.ChatResult fails { bloodharness.types.ProviderError } {
+        if reply.fail_with is .Some(e) {
+            fail e.clone()
+        }
+        on_event(bloodharness.types.StreamEvent.Start { model: req.model.clone() })
+        let blocks = Vec.new<bloodharness.types.Block>()
+        if !reply.thinking.is_empty() {
+            on_event(bloodharness.types.StreamEvent.ThinkingDelta { text: reply.thinking.clone() })
+            blocks.push(bloodharness.types.Block.Thinking { text: reply.thinking.clone() })
+        }
+        if !reply.text.is_empty() {
+            on_event(bloodharness.types.StreamEvent.TextDelta { text: reply.text.clone() })
+            blocks.push(bloodharness.types.Block.Text { text: reply.text.clone() })
+        }
+        let idx: u64 = 0
+        for tc in reply.tool_calls {
+            on_event(bloodharness.types.StreamEvent.ToolCallStart { index: idx, id: tc.id.clone(), name: tc.name.clone() })
+            on_event(bloodharness.types.StreamEvent.ToolCallDelta { index: idx, arguments: tc.arguments.clone() })
+            on_event(bloodharness.types.StreamEvent.ToolCallEnd { index: idx })
+            blocks.push(bloodharness.types.Block.ToolCall { id: tc.id.clone(), name: tc.name.clone(), arguments: tc.arguments.clone() })
+            idx += 1
+        }
+        on_event(bloodharness.types.StreamEvent.Usage { usage: reply.usage.clone() })
+        let stop = if reply.error is .Some(_) { bloodharness.types.StopReason.Error } else { reply.stop.clone() }
+        if reply.error is .Some(e) {
+            on_event(bloodharness.types.StreamEvent.Error { message: bloodharness.types.ProviderError.message(e), retryable: bloodharness.types.ProviderError.is_retryable(e), overflow: bloodharness.types.ProviderError.is_overflow(e) })
+        }
+        on_event(bloodharness.types.StreamEvent.Done { stop: stop.clone() })
+        bloodharness.types.ChatResult {
+            message: bloodharness.types.Message { role: .Assistant, content: blocks },
+            usage: reply.usage.clone(),
+            stop: stop,
+            response_id: "stub",
+            error: reply.error.clone(),
+        }
+    }
+}
+
+pub layer HttpProvider: Provider needs { http.Client, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.sys.Fs, std.sys.Env } {
+    fn stream(req: bloodharness.types.ChatRequest, cancel: Option<std.tasks.CancelToken>, on_event: bloodharness.types.StreamEvent -> ()) -> bloodharness.types.ChatResult fails { bloodharness.types.ProviderError } {
+        fail bloodharness.types.ProviderError.Protocol { message: "HttpProvider is not implemented yet (Wave 2 S1)" }
+    }
+}
+
+pub fn retry_delay_ms(attempt: u64) -> u64 {
+    let d: u64 = RETRY_BASE_MS
+    let i: u64 = 1
+    while i < attempt && d < RETRY_CAP_MS {
+        d *= 2
+        i += 1
+    }
+    if d > RETRY_CAP_MS {
+        RETRY_CAP_MS
+    } else {
+        d
+    }
+}
+
+pub fn from_http(status: u64, body: str) -> bloodharness.types.ProviderError {
+    let trimmed = body.trim()
+    let msg = if trimmed.len() > 400 {
+        trimmed[..trimmed.floor_char_boundary(400)].clone()
+    } else {
+        trimmed.clone()
+    }
+    if status == 401 || status == 403 {
+        return bloodharness.types.ProviderError.Auth { message: "HTTP ${status}: ${msg}" }
+    }
+    if status == 429 {
+        return bloodharness.types.ProviderError.Http { status: status, message: msg, retryable: true }
+    }
+    if status >= 500 {
+        return bloodharness.types.ProviderError.Http { status: status, message: msg, retryable: true }
+    }
+    if (status == 400 || status == 413 || status == 422) && bloodharness.types.is_overflow_text(msg) {
+        return bloodharness.types.ProviderError.Overflow { message: msg }
+    }
+    let lower = std.text.lower(msg)
+    if status == 400 && (lower.contains("api key") || lower.contains("authentication") || lower.contains("unauthorized")) {
+        return bloodharness.types.ProviderError.Auth { message: "HTTP ${status}: ${msg}" }
+    }
+    bloodharness.types.ProviderError.Http { status: status, message: msg, retryable: false }
+}

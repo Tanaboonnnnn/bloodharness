@@ -1,0 +1,50 @@
+// Tests for bloodharness.theme: palette tokens, plain mode, mascot banner, diff lines and
+// streaming markdown.
+
+namespace bloodharness.theme_tests
+
+test "plain theme emits no ansi" {
+    let t = bloodharness.theme.plain()
+    assert bloodharness.theme.paint(t, .Crimson, "hi") == "hi"
+    assert bloodharness.theme.bold(t, "hi") == "hi"
+    assert bloodharness.theme.prompt_marker(t) == "> "
+    let b = bloodharness.theme.banner(t, "0.1.0")
+    assert b.contains("bloodharness")
+    assert b.contains("Caphar")
+    assert !b.contains("\x1b[")
+}
+
+test "blood theme uses truecolor and 256 fallback" {
+    let t = bloodharness.theme.blood()
+    let painted = bloodharness.theme.paint(t, .Crimson, "hi")
+    assert painted.contains("\x1b[38;2;220;20;60m")
+    assert painted.ends_with("\x1b[0m")
+    let t256 = bloodharness.theme.Theme { enabled: true, truecolor: false }
+    let p256 = bloodharness.theme.paint(t256, .Crimson, "hi")
+    assert p256.contains("\x1b[38;5;161m")
+    let b = bloodharness.theme.banner(t, "0.1.0")
+    assert b.contains("Caphar the capybara")
+    assert b.contains("\x1b[")
+}
+
+test "diff lines are colored by sign" {
+    let t = bloodharness.theme.blood()
+    assert bloodharness.theme.diff_line(t, "+added").contains("\x1b[38;2;255;99;71m")
+    assert bloodharness.theme.diff_line(t, "-removed").contains("\x1b[38;2;220;20;60m")
+    assert bloodharness.theme.diff_line(t, "@@ -1 +1 @@").contains("\x1b[38;2;140;130;130m")
+    assert bloodharness.theme.diff_line(t, " context") == " context"
+}
+
+test "markdown stream renders in blood mode and passes through in plain" {
+    let plain = bloodharness.theme.plain()
+    let ps = bloodharness.theme.markdown_stream(plain, 80)
+    assert ps.feed("hello") == "hello"
+    assert ps.finish() == ""
+    let t = bloodharness.theme.blood()
+    let s = bloodharness.theme.markdown_stream(t, 80)
+    let a = s.feed("# Title\n\n**bold** text\n\n")
+    let b = s.finish()
+    let all = "${a}${b}"
+    assert all.contains("Title")
+    assert all.contains("bold")
+}

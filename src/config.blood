@@ -1,0 +1,494 @@
+// CLI flags, config.json, paths, defaults and the static model catalog.
+// `parse_args` is pure; `load_config` resolves cwd and merges ~/.config/bloodharness/config.json
+// under the CLI flags.
+
+namespace bloodharness.config
+
+pub const DEFAULT_PROVIDER: str = "openai"
+pub const DEFAULT_MAX_TURNS: u64 = 50
+pub const DEFAULT_MAX_TOKENS: u64 = 8192
+pub const DEFAULT_CONTEXT_WINDOW: u64 = 128_000
+pub const COMPACT_RESERVE_TOKENS: u64 = 16_384
+pub const COMPACT_KEEP_TOKENS: u64 = 20_000
+pub const DEFAULT_THEME: str = "blood"
+
+pub enum Command {
+    Repl,
+    Print { prompt: str },
+    Exec { prompt: str, json: bool },
+    Login { provider: str, device: bool },
+    Logout { provider: Option<str> },
+    Models { json: bool },
+    Stats { json: bool },
+    Version,
+    Help,
+    Invalid { message: str },
+}
+
+pub struct Paths {
+    pub config_dir: str,
+    pub config_file: str,
+    pub auth_file: str,
+    pub data_dir: str,
+    pub sessions_dir: str,
+}
+
+pub struct CliArgs {
+    pub command: Command,
+    pub provider: Option<str>,
+    pub model: Option<str>,
+    pub cwd: Option<str>,
+    pub max_turns: Option<u64>,
+    pub yolo: bool,
+    pub readonly: bool,
+    pub tools: Option<Vec<str>>,
+    pub no_context_files: bool,
+    pub base_url: Option<str>,
+    pub theme: Option<str>,
+    pub continue_session: bool,
+    pub resume: Option<str>,
+    pub session: Option<str>,
+    pub fork: Option<str>,
+    pub json: bool,
+    pub device: bool,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct FileConfig {
+    @std.Json(omit_empty: true) pub provider: Option<str>,
+    @std.Json(omit_empty: true) pub model: Option<str>,
+    @std.Json(omit_empty: true) pub max_turns: Option<u64>,
+    @std.Json(omit_empty: true) pub tools: Option<Vec<str>>,
+    @std.Json(omit_empty: true) pub base_url: Option<str>,
+    @std.Json(omit_empty: true) pub theme: Option<str>,
+    @std.Json(omit_empty: true) pub context_window: Option<u64>,
+    @std.Json(omit_empty: true) pub max_tokens: Option<u64>,
+    @std.Json(omit_empty: true) pub temperature: Option<f64>,
+    @std.Json(omit_empty: true) pub yolo: Option<bool>,
+    @std.Json(omit_empty: true) pub readonly: Option<bool>,
+    @std.Json(omit_empty: true) pub no_context_files: Option<bool>,
+}
+
+pub fn FileConfig.empty() -> FileConfig {
+    FileConfig {
+        provider: .None, model: .None, max_turns: .None, tools: .None, base_url: .None,
+        theme: .None, context_window: .None, max_tokens: .None, temperature: .None,
+        yolo: .None, readonly: .None, no_context_files: .None,
+    }
+}
+
+pub struct Config {
+    pub provider: str,
+    pub model: str,
+    pub cwd: str,
+    pub max_turns: u64,
+    pub yolo: bool,
+    pub readonly: bool,
+    pub tools: Vec<str>,
+    pub no_context_files: bool,
+    pub base_url: str,
+    pub theme: str,
+    pub continue_session: bool,
+    pub resume: str,
+    pub session: str,
+    pub fork: str,
+    pub context_window: u64,
+    pub max_tokens: u64,
+    pub temperature: Option<f64>,
+    pub paths: Paths,
+    pub command: Command,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ModelInfo {
+    pub id: str,
+    pub provider: str,
+    pub context_window: u64,
+    pub max_output: u64,
+    pub reasoning: bool,
+}
+
+pub fn model_catalog() -> Vec<ModelInfo> {
+    let out = Vec.new<ModelInfo>()
+    out.push(ModelInfo { id: "gpt-5.2", provider: "openai", context_window: 128_000, max_output: 32_768, reasoning: true })
+    out.push(ModelInfo { id: "gpt-5", provider: "openai", context_window: 128_000, max_output: 32_768, reasoning: true })
+    out.push(ModelInfo { id: "gpt-4.1", provider: "openai", context_window: 128_000, max_output: 32_768, reasoning: false })
+    out.push(ModelInfo { id: "gpt-4o", provider: "openai", context_window: 128_000, max_output: 16_384, reasoning: false })
+    out.push(ModelInfo { id: "gpt-4o-mini", provider: "openai", context_window: 128_000, max_output: 16_384, reasoning: false })
+    out.push(ModelInfo { id: "claude-sonnet-4-5", provider: "anthropic", context_window: 200_000, max_output: 64_000, reasoning: true })
+    out.push(ModelInfo { id: "claude-opus-4-1", provider: "anthropic", context_window: 200_000, max_output: 32_000, reasoning: true })
+    out.push(ModelInfo { id: "claude-haiku-4-5", provider: "anthropic", context_window: 200_000, max_output: 32_000, reasoning: true })
+    out.push(ModelInfo { id: "gpt-5.3-codex", provider: "openai-codex", context_window: 272_000, max_output: 128_000, reasoning: true })
+    out.push(ModelInfo { id: "gpt-5.2-codex", provider: "openai-codex", context_window: 272_000, max_output: 128_000, reasoning: true })
+    out.push(ModelInfo { id: "gpt-5.1-codex", provider: "openai-codex", context_window: 272_000, max_output: 128_000, reasoning: true })
+    out.push(ModelInfo { id: "gpt-5-codex", provider: "openai-codex", context_window: 272_000, max_output: 128_000, reasoning: true })
+    out
+}
+
+pub fn models_for(provider: str) -> Vec<ModelInfo> {
+    let out = Vec.new<ModelInfo>()
+    for m in model_catalog() {
+        if m.provider == provider {
+            out.push(m.clone())
+        }
+    }
+    out
+}
+
+pub fn find_model(provider: str, id: str) -> Option<ModelInfo> {
+    for m in model_catalog() {
+        if m.provider == provider && m.id == id {
+            return .Some(m.clone())
+        }
+    }
+    .None
+}
+
+pub fn default_model(provider: str) -> str {
+    if provider == "anthropic" {
+        return "claude-sonnet-4-5"
+    }
+    if provider == "openai-codex" {
+        return "gpt-5.3-codex"
+    }
+    "gpt-5.2"
+}
+
+pub fn context_window_for(provider: str, model: str) -> u64 {
+    if find_model(provider, model) is .Some(m) {
+        return m.context_window
+    }
+    DEFAULT_CONTEXT_WINDOW
+}
+
+pub fn paths() -> Paths needs { std.sys.Env } {
+    let home = std.sys.Env.var_non_empty("HOME") ?? "."
+    let config_base: str = ""
+    if std.sys.Env.var_non_empty("XDG_CONFIG_HOME") is .Some(x) {
+        config_base = x
+    } else {
+        config_base = std.path.join(home, ".config")
+    }
+    let data_base: str = ""
+    if std.sys.Env.var_non_empty("XDG_DATA_HOME") is .Some(x) {
+        data_base = x
+    } else {
+        data_base = std.path.join(std.path.join(home, ".local"), "share")
+    }
+    let config_dir = std.path.join(config_base, "bloodharness")
+    let data_dir = std.path.join(data_base, "bloodharness")
+    Paths {
+        config_dir: config_dir.clone(),
+        config_file: std.path.join(config_dir, "config.json"),
+        auth_file: std.path.join(config_dir, "auth.json"),
+        data_dir: data_dir.clone(),
+        sessions_dir: std.path.join(data_dir, "sessions"),
+    }
+}
+
+pub fn parse_args(args: [str]) -> CliArgs {
+    let cli = CliArgs {
+        command: Command.Repl,
+        provider: .None, model: .None, cwd: .None, max_turns: .None,
+        yolo: false, readonly: false, tools: .None, no_context_files: false,
+        base_url: .None, theme: .None, continue_session: false,
+        resume: .None, session: .None, fork: .None, json: false, device: false,
+    }
+    let i: u64 = 0
+    let n = args.len()
+    while i < n {
+        let a = args[i].clone()
+        if a == "--version" || a == "-v" {
+            cli.command = Command.Version
+            return cli
+        }
+        if a == "--help" || a == "-h" {
+            cli.command = Command.Help
+            return cli
+        }
+        if a == "-p" || a == "--print" {
+            if i + 1 >= n {
+                cli.command = Command.Invalid { message: "${a} requires a prompt" }
+                return cli
+            }
+            cli.command = Command.Print { prompt: args[i + 1].clone() }
+            i += 2
+            continue
+        }
+        if a == "--provider" || a == "--model" || a == "--cwd" || a == "--base-url" || a == "--theme" || a == "--resume" || a == "--session" || a == "--fork" || a == "--tools" || a == "--max-turns" {
+            if i + 1 >= n {
+                cli.command = Command.Invalid { message: "${a} requires a value" }
+                return cli
+            }
+            let v = args[i + 1].clone()
+            if a == "--provider" {
+                cli.provider = .Some(v)
+            } else if a == "--model" {
+                cli.model = .Some(v)
+            } else if a == "--cwd" {
+                cli.cwd = .Some(v)
+            } else if a == "--base-url" {
+                cli.base_url = .Some(v)
+            } else if a == "--theme" {
+                cli.theme = .Some(v)
+            } else if a == "--resume" {
+                cli.resume = .Some(v)
+            } else if a == "--session" {
+                cli.session = .Some(v)
+            } else if a == "--fork" {
+                cli.fork = .Some(v)
+            } else if a == "--tools" {
+                if bloodharness.tools.parse_tool_list(v) is .Some(list) {
+                    cli.tools = .Some(list)
+                } else {
+                    cli.command = Command.Invalid { message: "unknown tool in --tools ${v}" }
+                    return cli
+                }
+            } else if a == "--max-turns" {
+                let parsed: Option<u64> = try { .Some(std.text.parse_u64(v)?) } catch {
+                    std.Malformed { .. } => .None,
+                    std.Overflow { .. } => .None,
+                }
+                if parsed is .Some(m) && m > 0 {
+                    cli.max_turns = .Some(m)
+                } else {
+                    cli.command = Command.Invalid { message: "--max-turns requires a positive integer" }
+                    return cli
+                }
+            }
+            i += 2
+            continue
+        }
+        if a == "--yolo" {
+            cli.yolo = true
+            i += 1
+            continue
+        }
+        if a == "--readonly" {
+            cli.readonly = true
+            i += 1
+            continue
+        }
+        if a == "--no-context-files" {
+            cli.no_context_files = true
+            i += 1
+            continue
+        }
+        if a == "--continue" || a == "-c" {
+            cli.continue_session = true
+            i += 1
+            continue
+        }
+        if a == "--json" {
+            cli.json = true
+            i += 1
+            continue
+        }
+        if a == "--device" {
+            cli.device = true
+            i += 1
+            continue
+        }
+        if a == "exec" {
+            if i + 1 >= n {
+                cli.command = Command.Invalid { message: "exec requires a prompt" }
+                return cli
+            }
+            cli.command = Command.Exec { prompt: args[i + 1].clone(), json: false }
+            i += 2
+            continue
+        }
+        if a == "login" {
+            if i + 1 >= n {
+                cli.command = Command.Invalid { message: "login requires a provider (openai)" }
+                return cli
+            }
+            cli.command = Command.Login { provider: args[i + 1].clone(), device: false }
+            i += 2
+            continue
+        }
+        if a == "logout" {
+            let provider: Option<str> = if i + 1 < n && !args[i + 1].starts_with("-") {
+                .Some(args[i + 1].clone())
+            } else {
+                .None
+            }
+            cli.command = Command.Logout { provider: provider }
+            if i + 1 < n && !args[i + 1].starts_with("-") {
+                i += 2
+            } else {
+                i += 1
+            }
+            continue
+        }
+        if a == "models" {
+            cli.command = Command.Models { json: false }
+            i += 1
+            continue
+        }
+        if a == "stats" {
+            cli.command = Command.Stats { json: false }
+            i += 1
+            continue
+        }
+        if a.starts_with("-") {
+            cli.command = Command.Invalid { message: "unknown option: ${a}" }
+            return cli
+        }
+        cli.command = Command.Invalid { message: "unknown command: ${a}" }
+        return cli
+    }
+    let cmd = cli.command.clone()
+    match cmd {
+        .Exec { prompt, .. } => {
+            cli.command = Command.Exec { prompt: prompt, json: cli.json }
+        },
+        .Models { .. } => {
+            cli.command = Command.Models { json: cli.json }
+        },
+        .Stats { .. } => {
+            cli.command = Command.Stats { json: cli.json }
+        },
+        .Login { provider, .. } => {
+            cli.command = Command.Login { provider: provider, device: cli.device }
+        },
+        _ => (),
+    }
+    cli
+}
+
+pub fn load_file(path: str) -> FileConfig needs { std.sys.Fs } {
+    let text: Option<str> = try { .Some(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    let .Some(t) = text else {
+        return FileConfig.empty()
+    }
+    let parsed: Option<FileConfig> = try { .Some(std.json.decode<FileConfig>(t)?) } catch {
+        std.json.Bad { .. } => .None,
+    }
+    parsed ?? FileConfig.empty()
+}
+
+pub fn resolve(cli: CliArgs, file: FileConfig, p: Paths, cwd: str) -> Config {
+    let provider = cli.provider.clone() ?? file.provider.clone() ?? DEFAULT_PROVIDER.clone()
+    let model = cli.model.clone() ?? file.model.clone() ?? default_model(provider)
+    let tools = cli.tools.clone() ?? file.tools.clone() ?? bloodharness.tools.default_tools()
+    let theme = cli.theme.clone() ?? file.theme.clone() ?? DEFAULT_THEME.clone()
+    let max_turns = cli.max_turns ?? file.max_turns ?? DEFAULT_MAX_TURNS
+    let yolo = cli.yolo || (file.yolo ?? false)
+    let readonly = cli.readonly || (file.readonly ?? false)
+    let no_context_files = cli.no_context_files || (file.no_context_files ?? false)
+    let base_url = cli.base_url.clone() ?? file.base_url.clone() ?? ""
+    let context_window = file.context_window ?? context_window_for(provider, model)
+    let max_tokens = file.max_tokens ?? DEFAULT_MAX_TOKENS
+    let temperature = file.temperature
+    let resume = cli.resume.clone() ?? ""
+    let session = cli.session.clone() ?? ""
+    let fork = cli.fork.clone() ?? ""
+    let command = cli.command.clone()
+    let cfg = Config {
+        provider: provider,
+        model: model,
+        cwd: cwd.clone(),
+        max_turns: max_turns,
+        yolo: yolo,
+        readonly: readonly,
+        tools: tools,
+        no_context_files: no_context_files,
+        base_url: base_url,
+        theme: theme,
+        continue_session: cli.continue_session,
+        resume: resume,
+        session: session,
+        fork: fork,
+        context_window: context_window,
+        max_tokens: max_tokens,
+        temperature: temperature,
+        paths: p.clone(),
+        command: command,
+    }
+    validate(mut cfg)
+    cfg
+}
+
+fn validate(mut cfg: Config) -> () {
+    if bloodharness.types.provider_from_name(cfg.provider) is .None {
+        cfg.command = Command.Invalid { message: "unknown provider: ${cfg.provider} (use openai, anthropic, or openai-codex)" }
+        return
+    }
+    if cfg.theme != "blood" && cfg.theme != "plain" {
+        cfg.command = Command.Invalid { message: "unknown theme: ${cfg.theme} (use blood or plain)" }
+        return
+    }
+    if bloodharness.tools.validate_tool_list(cfg.tools) is .Some(msg) {
+        cfg.command = Command.Invalid { message: msg }
+        return
+    }
+}
+
+pub fn load_config(args: [str]) -> Config needs { std.sys.Fs, std.sys.Env } {
+    let cli = parse_args(args)
+    let p = paths()
+    let file = load_file(p.config_file)
+    let cwd: str = ""
+    if cli.cwd is .Some(c) {
+        cwd = try { std.sys.Fs.resolve(c)? } catch {
+            std.sys.IoError { .. } => c.clone(),
+        }
+    } else {
+        cwd = try { std.sys.Fs.resolve(".")? } catch {
+            std.sys.IoError { .. } => ".".clone(),
+        }
+    }
+    resolve(cli, file, p, cwd)
+}
+
+pub fn version_text() -> str {
+    "${bloodharness.types.APP_NAME} ${bloodharness.types.VERSION}"
+}
+
+pub fn help_text() -> str {
+    let out = Vec.new<str>()
+    out.push("${bloodharness.types.APP_NAME} ${bloodharness.types.VERSION} — a pure-Blood terminal coding agent")
+    out.push("")
+    out.push("usage: bloodharness [options] [command]")
+    out.push("")
+    out.push("commands:")
+    out.push("  (none)                    start the interactive REPL")
+    out.push("  -p, --print \"prompt\"      print the final response and exit")
+    out.push("  exec \"prompt\" [--json]    run one prompt headless (JSONL events with --json)")
+    out.push("  login openai [--device]   sign in with OpenAI OAuth (ChatGPT/Codex)")
+    out.push("  logout [provider]         remove stored credentials")
+    out.push("  models [--json]           list known models")
+    out.push("  stats [--json]            report harness overhead tokens")
+    out.push("  --version, -v             print the version")
+    out.push("  --help, -h                print this help")
+    out.push("")
+    out.push("options:")
+    out.push("  --provider <openai|anthropic|openai-codex>")
+    out.push("  --model <id>              model id (default per provider)")
+    out.push("  --cwd <dir>               working directory (default: current)")
+    out.push("  --max-turns <n>           max model requests per prompt (default 50)")
+    out.push("  --yolo                    allow bash/edit/write without asking")
+    out.push("  --readonly                deny bash/edit/write")
+    out.push("  --tools <list>            add opt-in tools: grep,glob,ls (or all)")
+    out.push("  --no-context-files        skip AGENTS.md project context")
+    out.push("  --base-url <url>          override the provider API base URL")
+    out.push("  --theme <blood|plain>     terminal colour theme (default blood)")
+    out.push("  --continue                resume the most recent session for this cwd")
+    out.push("  --resume <id>             resume an existing session")
+    out.push("  --session <id>            use or create a session with this id")
+    out.push("  --fork <id>               fork an existing session into a new one")
+    out.push("")
+    out.push("files:")
+    out.push("  config:   ~/.config/bloodharness/config.json")
+    out.push("  auth:     ~/.config/bloodharness/auth.json (0600)")
+    out.push("  sessions: ~/.local/share/bloodharness/sessions/<id>.jsonl")
+    out.push("")
+    out.push("environment: OPENAI_API_KEY, ANTHROPIC_API_KEY, XDG_CONFIG_HOME, XDG_DATA_HOME")
+    std.text.join(out, "\n")
+}

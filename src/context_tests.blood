@@ -1,0 +1,77 @@
+// Tests for bloodharness.context: compaction trigger, cut boundaries, serialization and the
+// summary call through bloodharness.provider.StubProvider.
+
+namespace bloodharness.context_tests
+
+test "compaction triggers at window minus reserve" {
+    assert !bloodharness.context.should_compact(128000 - 16384, 128000)
+    assert bloodharness.context.should_compact(128000 - 16384 + 1, 128000)
+    assert bloodharness.context.should_compact(1, 16384)
+}
+
+test "cut index lands on user or plain assistant boundaries" {
+    let ms = Vec.new<bloodharness.types.Message>()
+    ms.push(bloodharness.types.Message.user("u1"))
+    let call_blocks = Vec.new<bloodharness.types.Block>()
+    call_blocks.push(bloodharness.types.Block.tool_call("c1", "read", "{}"))
+    ms.push(bloodharness.types.Message.assistant(call_blocks))
+    let res = Vec.new<bloodharness.types.Block>()
+    res.push(bloodharness.types.Block.tool_result("c1", "read", "data", false))
+    ms.push(bloodharness.types.Message.tool(res))
+    ms.push(bloodharness.types.Message.user("u2"))
+    ms.push(bloodharness.types.Message.assistant([bloodharness.types.Block.text("a2")]))
+    let cut = bloodharness.context.cut_index(ms, 1)
+    assert cut == 4
+    let cut2 = bloodharness.context.cut_index(ms, 100000)
+    assert cut2 == 0
+    let ms2 = Vec.new<bloodharness.types.Message>()
+    ms2.push(bloodharness.types.Message.user("u1"))
+    let c2 = Vec.new<bloodharness.types.Block>()
+    c2.push(bloodharness.types.Block.tool_call("c1", "read", "{}"))
+    ms2.push(bloodharness.types.Message.assistant(c2))
+    let r2 = Vec.new<bloodharness.types.Block>()
+    r2.push(bloodharness.types.Block.tool_result("c1", "read", "data", false))
+    ms2.push(bloodharness.types.Message.tool(r2))
+    ms2.push(bloodharness.types.Message.user("u2"))
+    let c3 = Vec.new<bloodharness.types.Block>()
+    c3.push(bloodharness.types.Block.tool_call("c2", "read", "{}"))
+    ms2.push(bloodharness.types.Message.assistant(c3))
+    let r3 = Vec.new<bloodharness.types.Block>()
+    r3.push(bloodharness.types.Block.tool_result("c2", "read", "data", false))
+    ms2.push(bloodharness.types.Message.tool(r3))
+    assert bloodharness.context.cut_index(ms2, 1) == 3
+}
+
+test "serialize and summary prompt include sections" {
+    let ms = Vec.new<bloodharness.types.Message>()
+    ms.push(bloodharness.types.Message.user("fix the bug"))
+    let blocks = Vec.new<bloodharness.types.Block>()
+    blocks.push(bloodharness.types.Block.tool_call("c1", "read", "{\"path\":\"a.blood\"}"))
+    ms.push(bloodharness.types.Message.assistant(blocks))
+    let res = Vec.new<bloodharness.types.Block>()
+    res.push(bloodharness.types.Block.tool_result("c1", "read", "file body", false))
+    ms.push(bloodharness.types.Message.tool(res))
+    let text = bloodharness.context.serialize_messages(ms)
+    assert text.contains("[User]: fix the bug")
+    assert text.contains("[Assistant tool calls]: read(")
+    assert text.contains("[Tool result read]: file body")
+    let ms2 = Vec.new<bloodharness.types.Message>()
+    ms2.push(bloodharness.types.Message.user("fix the bug"))
+    let rf = Vec.new<str>()
+    rf.push("a.blood")
+    let prompt = bloodharness.context.summary_prompt(ms2, .None, rf, Vec.new(), "focus on tests")
+    assert prompt.contains("<conversation>")
+    assert prompt.contains("Files read: a.blood")
+    assert prompt.contains("focus on tests")
+}
+
+test "summarize calls the provider and returns the summary" {
+    let reply = bloodharness.provider.StubReply.text("## Goal\nShip the harness.\n## Progress\n### Done\n- spec")
+    provide { bloodharness.provider.StubProvider(reply) } {
+        let ms = Vec.new<bloodharness.types.Message>()
+        ms.push(bloodharness.types.Message.user("do the thing"))
+        let summary = bloodharness.context.summarize(.OpenAi, "mock", bloodharness.types.ProviderOptions.new(), ms, .None, Vec.new(), Vec.new(), "")?
+        assert summary.contains("## Goal")
+        assert summary.contains("Ship the harness.")
+    }
+}

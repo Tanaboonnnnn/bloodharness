@@ -1,0 +1,149 @@
+// Context management and compaction: trigger at contextWindow - 16384, keep ~20k recent
+// tokens, cut only at user/assistant boundaries (never tool results), structured summary with
+// the six sections plus read/modified file lists. Originals stay in the session file.
+
+namespace bloodharness.context
+
+pub const RESERVE_TOKENS: u64 = 16_384
+pub const KEEP_RECENT_TOKENS: u64 = 20_000
+pub const SUMMARY_MAX_TOKENS: u64 = 4_096
+
+pub const SUMMARY_SYSTEM: str = "You summarize a coding session so another agent can continue the work. Be precise and concise. Output markdown with exactly these sections: ## Goal, ## Constraints & Preferences, ## Progress (### Done, ### In Progress, ### Blocked), ## Key Decisions, ## Next Steps, ## Critical Context. End with <read-files> and <modified-files> lists."
+
+pub fn should_compact(context_tokens: u64, context_window: u64) -> bool {
+    let limit = if context_window > RESERVE_TOKENS { context_window - RESERVE_TOKENS } else { 0 }
+    context_tokens > limit
+}
+
+pub fn is_cut_boundary(ms: Vec<bloodharness.types.Message>, i: u64) -> bool {
+    if i >= ms.len() {
+        return false
+    }
+    let .Some(m) = ms.get_cloned(i) else {
+        return false
+    }
+    if m.role == .User {
+        return true
+    }
+    if m.role == .Assistant && !m.has_tool_calls() {
+        return true
+    }
+    false
+}
+
+// Index of the first kept message: walk back until ~keep_tokens are covered, then advance to
+// the next valid cut boundary. Returns 0 when there is nothing to compact.
+pub fn cut_index(ms: Vec<bloodharness.types.Message>, keep_tokens: u64) -> u64 {
+    let n = ms.len()
+    if n == 0 {
+        return 0
+    }
+    let acc: u64 = 0
+    let i = n
+    while i > 0 && acc < keep_tokens {
+        i -= 1
+        if ms.get_cloned(i) is .Some(m) {
+            acc += bloodharness.stats.estimate_message(m)
+        }
+    }
+    while i < n && !is_cut_boundary(ms, i) {
+        i += 1
+    }
+    if i >= n {
+        let j = n
+        while j > 0 {
+            j -= 1
+            if ms.get_cloned(j) is .Some(m) && m.role == .User {
+                return j
+            }
+        }
+        return 0
+    }
+    i
+}
+
+pub fn serialize_messages(ms: Vec<bloodharness.types.Message>) -> str {
+    let out = Vec.new<str>()
+    for m in ms {
+        match m.role {
+            .User => out.push("[User]: ${m.text()}"),
+            .Assistant => {
+                let t = m.text()
+                if !t.is_empty() {
+                    out.push("[Assistant]: ${t}")
+                }
+                let calls = m.tool_calls()
+                if calls.len() > 0 {
+                    let parts = Vec.new<str>()
+                    for c in calls {
+                        parts.push("${c.name}(${c.arguments})")
+                    }
+                    out.push("[Assistant tool calls]: ${std.text.join(parts, "; ")}")
+                }
+            },
+            .Tool => {
+                for r in m.tool_results() {
+                    let tag = if r.is_error { "Tool error" } else { "Tool result" }
+                    out.push("[${tag} ${r.name}]: ${r.content}")
+                }
+            },
+            .System => out.push("[System]: ${m.text()}"),
+        }
+    }
+    std.text.join(out, "\n\n")
+}
+
+pub fn summary_prompt(ms: Vec<bloodharness.types.Message>, previous_summary: Option<str>, read_files: Vec<str>, modified_files: Vec<str>, instructions: str) -> str {
+    let out = Vec.new<str>()
+    if previous_summary is .Some(prev) {
+        out.push("Update the existing summary with the new conversation below. Keep the same sections and merge new facts.")
+        out.push("<previous_summary>\n${prev}\n</previous_summary>")
+    } else {
+        out.push("Summarize the conversation below for continuing the work.")
+    }
+    if !instructions.is_empty() {
+        out.push("Extra instructions: ${instructions}")
+    }
+    out.push("<conversation>\n${serialize_messages(ms)}\n</conversation>")
+    let rf = if read_files.is_empty() { "(none)".clone() } else { std.text.join(read_files, ", ") }
+    let mf = if modified_files.is_empty() { "(none)".clone() } else { std.text.join(modified_files, ", ") }
+    out.push("Files read: ${rf}")
+    out.push("Files modified: ${mf}")
+    out.push("Write the summary now.")
+    std.text.join(out, "\n\n")
+}
+
+pub fn summarize(provider: bloodharness.types.ProviderKind, model: str, options: bloodharness.types.ProviderOptions, ms: Vec<bloodharness.types.Message>, previous_summary: Option<str>, read_files: Vec<str>, modified_files: Vec<str>, instructions: str) -> str needs { bloodharness.provider.Provider } fails { bloodharness.types.ProviderError } {
+    let prompt = summary_prompt(ms, previous_summary, read_files, modified_files, instructions)
+    let req = bloodharness.types.ChatRequest {
+        provider: provider,
+        model: model.clone(),
+        system: SUMMARY_SYSTEM.clone(),
+        messages: [bloodharness.types.Message.user(prompt)],
+        tools: Vec.new(),
+        options: bloodharness.types.ProviderOptions {
+            base_url: options.base_url.clone(),
+            max_tokens: SUMMARY_MAX_TOKENS,
+            temperature: .None,
+            session_id: options.session_id.clone(),
+            allow_insecure_http: options.allow_insecure_http,
+        },
+    }
+    let result = bloodharness.provider.Provider.stream(req, .None, { ev => () })?
+    if result.stop == .Length || result.stop == .Error || result.stop == .Aborted || result.error is .Some(_) {
+        fail bloodharness.types.ProviderError.Protocol { message: "compaction summary failed (${bloodharness.types.stop_name(result.stop)})" }
+    }
+    let text = result.message.text().trim()
+    if text.is_empty() {
+        fail bloodharness.types.ProviderError.Protocol { message: "compaction summary was empty" }
+    }
+    text.clone()
+}
+
+pub fn compaction_message(summary: str) -> bloodharness.types.Message {
+    bloodharness.types.compaction_message(summary)
+}
+
+pub fn context_window_for(provider: str, model: str) -> u64 {
+    bloodharness.config.context_window_for(provider, model)
+}

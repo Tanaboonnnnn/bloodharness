@@ -1,0 +1,492 @@
+// JSONL session tree: header {type:"session",version,id,timestamp,cwd,provider,model} and
+// entries {type,id,parentId,timestamp,...} of kinds message, model_change, compaction, label,
+// session_info. Active branch = leaf -> root. Compaction entries replace older messages in the
+// model context only; originals stay in the file.
+
+namespace bloodharness.session
+
+pub const SESSION_VERSION: u64 = 1
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct SessionHeader {
+    @std.Json(rename: "type") pub kind: str,
+    pub version: u64,
+    pub id: str,
+    pub timestamp: str,
+    pub cwd: str,
+    pub provider: str,
+    pub model: str,
+    @std.Json(omit_empty: true) pub parent_session: Option<str>,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct SessionEntry {
+    @std.Json(rename: "type") pub kind: str,
+    pub id: str,
+    @std.Json(omit_empty: true) pub parent_id: Option<str>,
+    pub timestamp: str,
+    @std.Json(omit_empty: true) pub message: Option<bloodharness.types.Message>,
+    @std.Json(omit_empty: true) pub provider: Option<str>,
+    @std.Json(omit_empty: true) pub model: Option<str>,
+    @std.Json(omit_empty: true) pub summary: Option<str>,
+    @std.Json(omit_empty: true) pub first_kept_entry_id: Option<str>,
+    @std.Json(omit_empty: true) pub tokens_before: Option<u64>,
+    @std.Json(omit_empty: true) pub target_id: Option<str>,
+    @std.Json(omit_empty: true) pub label: Option<str>,
+    @std.Json(omit_empty: true) pub name: Option<str>,
+}
+
+pub struct Session {
+    pub header: SessionHeader,
+    pub entries: Vec<SessionEntry>,
+    pub leaf: Option<str>,
+    pub path: str,
+}
+
+pub struct SessionSummary {
+    pub id: str,
+    pub path: str,
+    pub cwd: str,
+    pub provider: str,
+    pub model: str,
+    pub timestamp: str,
+    pub message_count: u64,
+}
+
+pub fn now_iso() -> str needs { std.sys.Clock } {
+    std.time.format_rfc3339(std.sys.Clock.wall())
+}
+
+pub fn new_entry_id() -> str needs { std.sys.Random, std.sys.Clock } {
+    let bytes: Option<Vec<u8>> = try { .Some(std.sys.Random.bytes(4)?) } catch {
+        std.os.Errno { .. } => .None,
+    }
+    if bytes is .Some(b) {
+        return std.enc.hex_str(b.view_of())
+    }
+    let n = std.sys.Clock.now()
+    let s = ""
+    std.text.push_hex_u64_upper(mut s, n, 8)
+    std.text.lower(s)
+}
+
+pub fn new_session_id() -> str needs { std.sys.Random, std.sys.Clock } {
+    let ts = now_iso()
+    let date = "${ts[0..4]}${ts[5..7]}${ts[8..10]}-${ts[11..13]}${ts[14..16]}${ts[17..19]}"
+    let bytes: Option<Vec<u8>> = try { .Some(std.sys.Random.bytes(3)?) } catch {
+        std.os.Errno { .. } => .None,
+    }
+    let suffix = if bytes is .Some(b) { std.enc.hex_str(b.view_of()) } else { "000000".clone() }
+    "${date}-${suffix}"
+}
+
+pub fn valid_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 64 {
+        return false
+    }
+    let bytes: [u8] = id
+    for i in 0..bytes.len {
+        let b = bytes[i]
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+pub fn session_path(id: str) -> str needs { std.sys.Env } {
+    std.path.join(bloodharness.config.paths().sessions_dir, "${id}.jsonl")
+}
+
+pub fn empty_entry(kind: str, id: str, parent_id: Option<str>, timestamp: str) -> SessionEntry {
+    SessionEntry {
+        kind: kind.clone(), id: id.clone(), parent_id: parent_id.clone(), timestamp: timestamp.clone(),
+        message: .None, provider: .None, model: .None, summary: .None,
+        first_kept_entry_id: .None, tokens_before: .None, target_id: .None,
+        label: .None, name: .None,
+    }
+}
+
+pub fn message_entry(id: str, parent_id: Option<str>, timestamp: str, message: bloodharness.types.Message) -> SessionEntry {
+    let e = empty_entry("message", id, parent_id, timestamp)
+    e.message = .Some(message.clone())
+    e
+}
+
+pub fn model_change_entry(id: str, parent_id: Option<str>, timestamp: str, provider: str, model: str) -> SessionEntry {
+    let e = empty_entry("model_change", id, parent_id, timestamp)
+    e.provider = .Some(provider.clone())
+    e.model = .Some(model.clone())
+    e
+}
+
+pub fn compaction_entry(id: str, parent_id: Option<str>, timestamp: str, summary: str, first_kept_entry_id: str, tokens_before: u64) -> SessionEntry {
+    let e = empty_entry("compaction", id, parent_id, timestamp)
+    e.summary = .Some(summary.clone())
+    e.first_kept_entry_id = .Some(first_kept_entry_id.clone())
+    e.tokens_before = .Some(tokens_before)
+    e
+}
+
+pub fn label_entry(id: str, parent_id: Option<str>, timestamp: str, target_id: str, label: str) -> SessionEntry {
+    let e = empty_entry("label", id, parent_id, timestamp)
+    e.target_id = .Some(target_id.clone())
+    e.label = .Some(label.clone())
+    e
+}
+
+pub fn session_info_entry(id: str, parent_id: Option<str>, timestamp: str, name: str) -> SessionEntry {
+    let e = empty_entry("session_info", id, parent_id, timestamp)
+    e.name = .Some(name.clone())
+    e
+}
+
+pub fn create_in_memory(cwd: str, provider: str, model: str) -> Session needs { std.sys.Random, std.sys.Clock } {
+    let id = new_session_id()
+    let header = SessionHeader {
+        kind: "session", version: SESSION_VERSION, id: id, timestamp: now_iso(),
+        cwd: cwd.clone(), provider: provider.clone(), model: model.clone(), parent_session: .None,
+    }
+    Session { header: header, entries: Vec.new(), leaf: .None, path: "" }
+}
+
+pub fn create(cwd: str, provider: str, model: str) -> Session needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    let s = create_in_memory(cwd, provider, model)
+    let p = session_path(s.header.id)
+    s.path = p
+    let dir = bloodharness.config.paths().sessions_dir
+    try { std.sys.Fs.make_dir_all(dir)? } catch {
+        std.sys.IoError { .. } => (),
+    }
+    let line = "${std.json.encode(s.header)}\n"
+    std.sys.Fs.write_atomic(s.path, std.bytes.of_str(line))?
+    s
+}
+
+pub fn create_with_id(id: str, cwd: str, provider: str, model: str) -> Session needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, SessionError } {
+    if !valid_id(id) {
+        fail SessionError.InvalidId { id: id.clone() }
+    }
+    let header = SessionHeader {
+        kind: "session", version: SESSION_VERSION, id: id.clone(), timestamp: now_iso(),
+        cwd: cwd.clone(), provider: provider.clone(), model: model.clone(), parent_session: .None,
+    }
+    let s = Session { header: header, entries: Vec.new(), leaf: .None, path: session_path(id) }
+    let dir = bloodharness.config.paths().sessions_dir
+    try { std.sys.Fs.make_dir_all(dir)? } catch {
+        std.sys.IoError { .. } => (),
+    }
+    let line = "${std.json.encode(s.header)}\n"
+    std.sys.Fs.write_atomic(s.path, std.bytes.of_str(line))?
+    s
+}
+
+@derive(Show)
+pub enum SessionError {
+    InvalidId { id: str },
+    NotFound { id: str },
+    Corrupt { message: str },
+}
+
+fn parse_lines(text: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    for line in text.lines() {
+        let t = line.trim()
+        if !t.is_empty() {
+            out.push(t.clone())
+        }
+    }
+    out
+}
+
+pub fn open(id: str) -> Session needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, SessionError } {
+    if !valid_id(id) {
+        fail SessionError.InvalidId { id: id.clone() }
+    }
+    let p = session_path(id)
+    let exists = try { std.sys.Fs.exists(p)? } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !exists {
+        fail SessionError.NotFound { id: id.clone() }
+    }
+    let text = try { std.sys.Fs.read_text(p)? } catch {
+        std.Malformed { .. } => { fail SessionError.Corrupt { message: "invalid UTF-8: ${p}" } },
+        _ => ?,
+    }
+    let lines = parse_lines(text)
+    if lines.len() == 0 {
+        fail SessionError.Corrupt { message: "empty session file: ${p}" }
+    }
+    let header: Option<SessionHeader> = try { .Some(std.json.decode<SessionHeader>(lines[0])?) } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(h) = header else {
+        fail SessionError.Corrupt { message: "bad session header: ${p}" }
+    }
+    let entries = Vec.new<SessionEntry>()
+    let i: u64 = 1
+    while i < lines.len() {
+        let e: Option<SessionEntry> = try { .Some(std.json.decode<SessionEntry>(lines[i])?) } catch {
+            std.json.Bad { .. } => .None,
+        }
+        if e is .Some(entry) {
+            entries.push(entry)
+        }
+        i += 1
+    }
+    let leaf: Option<str> = if entries.len() > 0 { .Some(entries[entries.len() - 1].id.clone()) } else { .None }
+    Session { header: h, entries: entries, leaf: leaf, path: p }
+}
+
+pub fn open_or_create(id: str, cwd: str, provider: str, model: str) -> Session needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, SessionError } {
+    let p = session_path(id)
+    let exists = try { std.sys.Fs.exists(p)? } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if exists {
+        return open(id)?
+    }
+    create_with_id(id, cwd, provider, model)?
+}
+
+pub fn append(mut s: Session, entry: SessionEntry) -> SessionEntry needs { std.sys.Fs } fails { std.sys.IoError } {
+    let e = entry.clone()
+    if e.parent_id is .None {
+        e.parent_id = s.leaf.clone()
+    }
+    s.leaf = .Some(e.id.clone())
+    let line = "${std.json.encode(e)}\n"
+    if !s.path.is_empty() {
+        let existing: Option<str> = try { .Some(std.sys.Fs.read_text(s.path)?) } catch {
+            std.sys.IoError { .. } => .None,
+            std.Malformed { .. } => .None,
+        }
+        let base = existing ?? ""
+        let next = "${base}${line}"
+        std.sys.Fs.write_atomic(s.path, std.bytes.of_str(next))?
+    }
+    s.entries.push(e.clone())
+    e
+}
+
+pub fn append_message(mut s: Session, message: bloodharness.types.Message) -> SessionEntry needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    let e = message_entry(new_entry_id(), s.leaf.clone(), now_iso(), message)
+    append(mut s, e)?
+}
+
+pub fn append_model_change(mut s: Session, provider: str, model: str) -> SessionEntry needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    let e = model_change_entry(new_entry_id(), s.leaf.clone(), now_iso(), provider, model)
+    append(mut s, e)?
+}
+
+pub fn append_compaction(mut s: Session, summary: str, first_kept_entry_id: str, tokens_before: u64) -> SessionEntry needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    let e = compaction_entry(new_entry_id(), s.leaf.clone(), now_iso(), summary, first_kept_entry_id, tokens_before)
+    append(mut s, e)?
+}
+
+pub fn active_branch(s: Session) -> Vec<SessionEntry> {
+    let out = Vec.new<SessionEntry>()
+    let cur = s.leaf.clone()
+    let guard: u64 = 0
+    while guard < 100_000 {
+        let .Some(id) = cur else {
+            break
+        }
+        let found: Option<SessionEntry> = .None
+        for e in s.entries {
+            if e.id == id {
+                found = .Some(e.clone())
+                break
+            }
+        }
+        let .Some(entry) = found else {
+            break
+        }
+        cur = entry.parent_id.clone()
+        out.push(entry)
+    }
+    let rev = Vec.new<SessionEntry>()
+    let i = out.len()
+    while i > 0 {
+        i -= 1
+        rev.push(out[i].clone())
+    }
+    rev
+}
+
+pub fn messages(s: Session) -> Vec<bloodharness.types.Message> {
+    let out = Vec.new<bloodharness.types.Message>()
+    for e in active_branch(s) {
+        if e.kind == "message" && e.message is .Some(m) {
+            out.push(m.clone())
+        }
+    }
+    out
+}
+
+// Messages the model sees: the latest compaction summary plus the kept messages and everything
+// appended after the compaction entry. Originals stay in the file.
+pub fn model_messages(s: Session) -> Vec<bloodharness.types.Message> {
+    let branch = active_branch(s)
+    let ci: Option<u64> = .None
+    let i: u64 = 0
+    while i < branch.len() {
+        if branch[i].kind == "compaction" {
+            ci = .Some(i)
+        }
+        i += 1
+    }
+    let .Some(compaction_index) = ci else {
+        return messages(s)
+    }
+    let comp = branch[compaction_index].clone()
+    let summary = comp.summary ?? ""
+    let first_kept = comp.first_kept_entry_id ?? ""
+    let start: u64 = 0
+    let j: u64 = 0
+    while j < compaction_index {
+        if branch[j].id == first_kept {
+            start = j
+            break
+        }
+        j += 1
+    }
+    let out = Vec.new<bloodharness.types.Message>()
+    out.push(bloodharness.types.compaction_message(summary))
+    let k: u64 = start
+    while k < compaction_index {
+        if branch[k].kind == "message" && branch[k].message is .Some(m) {
+            out.push(m.clone())
+        }
+        k += 1
+    }
+    let r: u64 = compaction_index + 1
+    while r < branch.len() {
+        if branch[r].kind == "message" && branch[r].message is .Some(m) {
+            out.push(m.clone())
+        }
+        r += 1
+    }
+    out
+}
+
+pub fn export_jsonl(s: Session) -> str {
+    let out = Vec.new<str>()
+    out.push(std.json.encode(s.header))
+    for e in s.entries {
+        out.push(std.json.encode(e))
+    }
+    let text = std.text.join(out, "\n")
+    "${text}\n"
+}
+
+fn read_header(path: str) -> Option<SessionHeader> needs { std.sys.Fs } {
+    let text: Option<str> = try { .Some(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    let .Some(t) = text else {
+        return .None
+    }
+    for line in t.lines() {
+        let trimmed = line.trim()
+        if !trimmed.is_empty() {
+            let h: Option<SessionHeader> = try { .Some(std.json.decode<SessionHeader>(trimmed)?) } catch {
+                std.json.Bad { .. } => .None,
+            }
+            return h
+        }
+    }
+    .None
+}
+
+pub fn list_sessions() -> Vec<SessionSummary> needs { std.sys.Fs, std.sys.Env } {
+    let out = Vec.new<SessionSummary>()
+    let dir = bloodharness.config.paths().sessions_dir
+    let entries: Option<Vec<std.sys.DirEntry>> = try { .Some(std.sys.Fs.list(dir)?) } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(items) = entries else {
+        return out
+    }
+    for item in items {
+        if !item.name.ends_with(".jsonl") {
+            continue
+        }
+        let path = std.path.join(dir, item.name.clone())
+        if read_header(path) is .Some(h) {
+            let text: Option<str> = try { .Some(std.sys.Fs.read_text(path)?) } catch {
+                std.sys.IoError { .. } => .None,
+                std.Malformed { .. } => .None,
+            }
+            let count: u64 = 0
+            if text is .Some(t) {
+                for line in t.lines() {
+                    if line.contains("\"type\":\"message\"") {
+                        count += 1
+                    }
+                }
+            }
+            out.push(SessionSummary {
+                id: h.id, path: path, cwd: h.cwd, provider: h.provider, model: h.model,
+                timestamp: h.timestamp, message_count: count,
+            })
+        }
+    }
+    out
+}
+
+pub fn latest_for_cwd(cwd: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let best: Option<SessionSummary> = .None
+    for s in list_sessions() {
+        if s.cwd == cwd {
+            if best is .None {
+                best = .Some(s.clone())
+            } else if best is .Some(b) && std.text.cmp(s.timestamp, b.timestamp) == .Greater {
+                best = .Some(s.clone())
+            }
+        }
+    }
+    if best is .Some(b) {
+        return .Some(b.id.clone())
+    }
+    .None
+}
+
+pub fn fork(id: str, from_entry: Option<str>) -> Session needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, SessionError } {
+    let src = open(id)?
+    let branch = active_branch(src)
+    let keep = Vec.new<SessionEntry>()
+    let stop_at = from_entry ?? ""
+    for e in branch {
+        keep.push(e.clone())
+        if !stop_at.is_empty() && e.id == stop_at {
+            break
+        }
+    }
+    let new_id = new_session_id()
+    let header = SessionHeader {
+        kind: "session", version: SESSION_VERSION, id: new_id.clone(), timestamp: now_iso(),
+        cwd: src.header.cwd.clone(), provider: src.header.provider.clone(), model: src.header.model.clone(),
+        parent_session: .Some(src.path.clone()),
+    }
+    let path = session_path(new_id)
+    let dir = bloodharness.config.paths().sessions_dir
+    try { std.sys.Fs.make_dir_all(dir)? } catch {
+        std.sys.IoError { .. } => (),
+    }
+    let lines = Vec.new<str>()
+    lines.push(std.json.encode(header))
+    let leaf: Option<str> = .None
+    for e in keep {
+        leaf = .Some(e.id.clone())
+        lines.push(std.json.encode(e))
+    }
+    let text = std.text.join(lines, "\n")
+    std.sys.Fs.write_atomic(path, std.bytes.of_str("${text}\n"))?
+    Session { header: header, entries: keep, leaf: leaf, path: path }
+}

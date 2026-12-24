@@ -1,0 +1,194 @@
+// OpenAI Codex OAuth: PKCE S256, localhost callback on port 1455, token exchange/refresh at
+// auth.openai.com, account id from the JWT claim, device-code fallback. The pure pieces
+// (PKCE, authorize URL, callback parsing, JWT claim) and the callback app are real; the HTTP
+// flows are Wave 2 (S4).
+
+namespace bloodharness.oauth
+
+pub const CLIENT_ID: str = "app_EMoamEEZ73f0CkXaXp7hrann"
+pub const AUTH_BASE: str = "https://auth.openai.com"
+pub const AUTHORIZE_URL: str = "https://auth.openai.com/oauth/authorize"
+pub const TOKEN_URL: str = "https://auth.openai.com/oauth/token"
+pub const REDIRECT_URI: str = "http://localhost:1455/auth/callback"
+pub const CALLBACK_PORT: u16 = 1455
+pub const CALLBACK_PATH: str = "/auth/callback"
+pub const SCOPE: str = "openid profile email offline_access"
+pub const DEVICE_USERCODE_URL: str = "https://auth.openai.com/api/accounts/deviceauth/usercode"
+pub const DEVICE_TOKEN_URL: str = "https://auth.openai.com/api/accounts/deviceauth/token"
+pub const DEVICE_VERIFY_URL: str = "https://auth.openai.com/codex/device"
+pub const DEVICE_REDIRECT_URI: str = "https://auth.openai.com/deviceauth/callback"
+pub const JWT_CLAIM_PATH: str = "https://api.openai.com/auth"
+
+@derive(Show)
+pub enum OAuthError {
+    NotImplemented,
+    Network { message: str },
+    Http { status: u64, message: str },
+    Protocol { message: str },
+    StateMismatch,
+    Denied { message: str },
+    Timeout,
+    PortInUse,
+}
+
+pub struct Pkce {
+    pub verifier: str,
+    pub challenge: str,
+    pub state: str,
+}
+
+pub struct TokenSet {
+    pub access_token: str,
+    pub refresh_token: str,
+    pub expires_at_ms: u64,
+    pub account_id: str,
+    pub id_token: str,
+}
+
+pub enum CallbackOutcome {
+    Code { code: str },
+    Denied { message: str },
+}
+
+pub fn challenge_for(verifier: str) -> str {
+    let vb = std.bytes.of_str(verifier)
+    let digest = std.crypto.sha256(vb.view_of())
+    std.enc.base64_str(digest, std.enc.Base64.UrlNoPad)
+}
+
+pub fn new_pkce() -> Pkce needs { std.sys.Random } fails { std.os.Errno } {
+    let verifier_bytes = std.sys.Random.bytes(32)?
+    let verifier = std.enc.base64_str(verifier_bytes.view_of(), std.enc.Base64.UrlNoPad)
+    let challenge = challenge_for(verifier)
+    let state_bytes = std.sys.Random.bytes(16)?
+    let state = std.enc.hex_str(state_bytes.view_of())
+    Pkce { verifier: verifier, challenge: challenge, state: state }
+}
+
+fn enc(x: str) -> str {
+    let out = ""
+    std.url.encode_component(mut out, x)
+    out
+}
+
+pub fn authorize_url(pkce: Pkce, redirect_uri: str, client_id: str) -> str {
+    "${AUTHORIZE_URL}?response_type=code&client_id=${enc(client_id)}&redirect_uri=${enc(redirect_uri)}&scope=${enc(SCOPE)}&code_challenge=${enc(pkce.challenge)}&code_challenge_method=S256&state=${enc(pkce.state)}&id_token_add_organizations=true&codex_cli_simplified_flow=true&originator=bloodharness"
+}
+
+pub fn parse_callback(query: str, expected_state: str) -> CallbackOutcome fails { OAuthError } {
+    let err: Option<str> = try { .Some(std.url.query_param(query, "error")?) } catch {
+        std.NotFound { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    if err is .Some(e) {
+        let desc: Option<str> = try { .Some(std.url.query_param(query, "error_description")?) } catch {
+            std.NotFound { .. } => .None,
+            std.Malformed { .. } => .None,
+        }
+        let msg = desc ?? e
+        return CallbackOutcome.Denied { message: msg }
+    }
+    let state: Option<str> = try { .Some(std.url.query_param(query, "state")?) } catch {
+        std.NotFound { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    let .Some(st) = state else {
+        fail OAuthError.StateMismatch
+    }
+    if st != expected_state {
+        fail OAuthError.StateMismatch
+    }
+    let code: Option<str> = try { .Some(std.url.query_param(query, "code")?) } catch {
+        std.NotFound { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    let .Some(c) = code else {
+        fail OAuthError.Protocol { message: "callback is missing code" }
+    }
+    CallbackOutcome.Code { code: c }
+}
+
+pub fn account_id_from_jwt(jwt: str) -> Option<str> {
+    let parts = jwt.split(".")
+    if parts.len() < 2 {
+        return .None
+    }
+    let payload = parts[1].clone()
+    let decoded: Option<Vec<u8>> = try { .Some(std.enc.base64_decode_vec(std.bytes.of_str(payload), std.enc.Base64.UrlNoPad)?) } catch {
+        std.Malformed { .. } => .None,
+    }
+    let .Some(bytes) = decoded else {
+        return .None
+    }
+    let text = std.text.from_utf8_lossy(bytes.view_of())
+    let value: Option<std.json.Value> = try { .Some(std.json.Value.parse(text)?) } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(v) = value else {
+        return .None
+    }
+    let claim: Option<std.json.Value> = try { .Some(v.get(JWT_CLAIM_PATH)?) } catch {
+        std.NotFound { .. } => .None,
+    }
+    let .Some(c) = claim else {
+        return .None
+    }
+    let idv: Option<std.json.Value> = try { .Some(c.get("chatgpt_account_id")?) } catch {
+        std.NotFound { .. } => .None,
+    }
+    let .Some(iv) = idv else {
+        return .None
+    }
+    iv.as_str()
+}
+
+pub fn exchange_code(code: str, verifier: str, redirect_uri: str, client_id: str, token_url: str) -> TokenSet needs { http.Client, std.sys.Clock } fails { OAuthError } {
+    fail OAuthError.NotImplemented
+}
+
+pub fn refresh_token(refresh_token: str, client_id: str, token_url: str) -> TokenSet needs { http.Client, std.sys.Clock } fails { OAuthError } {
+    fail OAuthError.NotImplemented
+}
+
+pub fn login_browser(client_id: str, auth_base: str, token_url: str, redirect_uri: str, open_browser: bool) -> TokenSet needs { http.Client, http.App, CallbackControl, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { OAuthError } {
+    fail OAuthError.NotImplemented
+}
+
+pub fn login_device(client_id: str, auth_base: str, token_url: str) -> TokenSet needs { http.Client, std.sys.Clock, std.sys.Stdio } fails { OAuthError } {
+    fail OAuthError.NotImplemented
+}
+
+pub shareable service CallbackControl {
+    fn query() -> Option<str>;
+    fn clear() -> ();
+}
+
+pub layer CallbackApp: http.App, CallbackControl {
+    let inbox: std.sync.Shared<std.sync.Mutex<str>> = std.sync.Shared.new_mutex<str>("")
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, CALLBACK_PATH, 0)?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(r) {
+            return r
+        }
+        let raw = req.query()
+        let q = try { std.bytes.to_str(raw)? } catch {
+            std.Malformed { .. } => "",
+        }
+        std.sync.Shared.with_mutex(inbox, { mut s => s = q.clone() })
+        http.Response.html(200, http.SafeHtml.raw_trusted("<html><body><h1>bloodharness login complete</h1><p>You can close this tab and return to the terminal.</p></body></html>"))
+    }
+    fn query() -> Option<str> {
+        let out = ""
+        std.sync.Shared.with_mutex(inbox, { mut s => out = s.clone() })
+        if out.is_empty() {
+            .None
+        } else {
+            .Some(out)
+        }
+    }
+    fn clear() -> () {
+        std.sync.Shared.with_mutex(inbox, { mut s => s = "" })
+    }
+}

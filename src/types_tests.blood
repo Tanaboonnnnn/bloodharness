@@ -1,0 +1,61 @@
+// Tests for bloodharness.types: message helpers, usage, provider names and error classification.
+
+namespace bloodharness.types_tests
+
+test "message helpers build and read blocks" {
+    let u = bloodharness.types.Message.user("hello")
+    assert u.role == .User
+    assert u.text() == "hello"
+    let blocks = Vec.new<bloodharness.types.Block>()
+    blocks.push(bloodharness.types.Block.thinking("hmm"))
+    blocks.push(bloodharness.types.Block.text("answer"))
+    blocks.push(bloodharness.types.Block.tool_call("c1", "read", "{\"path\":\"a\"}"))
+    let a = bloodharness.types.Message.assistant(blocks)
+    assert a.text() == "answer"
+    assert a.thinking() == "hmm"
+    assert a.has_tool_calls()
+    let calls = a.tool_calls()
+    assert calls.len() == 1
+    assert calls[0].name == "read"
+}
+
+test "usage adds and totals" {
+    let a = bloodharness.types.Usage { input: 10, output: 5, cache_read: 2, cache_write: 1, total: 18 }
+    let b = bloodharness.types.Usage { input: 1, output: 1, cache_read: 0, cache_write: 0, total: 2 }
+    let c = bloodharness.types.Usage.add(a, b)
+    assert c.input == 11
+    assert c.output == 6
+    assert bloodharness.types.Usage.total_tokens(c) == 20
+    let d = bloodharness.types.Usage { input: 3, output: 4, cache_read: 0, cache_write: 0, total: 0 }
+    assert bloodharness.types.Usage.total_tokens(d) == 7
+}
+
+test "provider names roundtrip" {
+    assert bloodharness.types.provider_name(.OpenAi) == "openai"
+    assert bloodharness.types.provider_name(.Anthropic) == "anthropic"
+    assert bloodharness.types.provider_name(.OpenAiCodex) == "openai-codex"
+    assert bloodharness.types.provider_from_name("anthropic") is .Some(.Anthropic)
+    assert bloodharness.types.provider_from_name("codex") is .Some(.OpenAiCodex)
+    assert bloodharness.types.provider_from_name("nope") is .None
+}
+
+test "provider errors classify retryable and overflow" {
+    let net = bloodharness.types.ProviderError.Network { message: "reset" }
+    assert bloodharness.types.ProviderError.is_retryable(net)
+    let auth = bloodharness.types.ProviderError.Auth { message: "no key" }
+    assert !bloodharness.types.ProviderError.is_retryable(auth)
+    let over = bloodharness.types.ProviderError.Http { status: 400, message: "maximum context length exceeded", retryable: false }
+    assert bloodharness.types.ProviderError.is_overflow(over)
+    assert !bloodharness.types.ProviderError.is_retryable(over)
+    assert bloodharness.types.is_overflow_text("Prompt is too long for this model")
+    assert !bloodharness.types.is_overflow_text("invalid tool name")
+}
+
+test "stop names and compaction message" {
+    assert bloodharness.types.stop_name(.ToolUse) == "tool_use"
+    assert bloodharness.types.stop_name(.Stop) == "stop"
+    let m = bloodharness.types.compaction_message("## Goal\nship it")
+    assert m.role == .User
+    assert m.text().contains("## Goal")
+    assert m.text().contains("compacted")
+}

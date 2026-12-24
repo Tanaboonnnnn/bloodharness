@@ -1,0 +1,61 @@
+// Tests for bloodharness.tools: tool lists, schemas, read-only split and permission checks.
+
+namespace bloodharness.tools_tests
+
+test "default and optional tool lists" {
+    let d = bloodharness.tools.default_tools()
+    assert d.len() == 4
+    assert d[0] == "read"
+    assert d[1] == "bash"
+    assert d[2] == "edit"
+    assert d[3] == "write"
+    assert bloodharness.tools.all_tools().len() == 7
+    assert bloodharness.tools.is_known("grep")
+    assert !bloodharness.tools.is_known("nope")
+}
+
+test "parse tool list adds opt-ins" {
+    let list = bloodharness.tools.parse_tool_list("grep,glob,ls")
+    assert list is .Some(xs) && xs.len() == 7
+    let all = bloodharness.tools.parse_tool_list("all")
+    assert all is .Some(ys) && ys.len() == 7
+    let def = bloodharness.tools.parse_tool_list("default")
+    assert def is .Some(zs) && zs.len() == 4
+    assert bloodharness.tools.parse_tool_list("bogus") is .None
+}
+
+test "read-only split and approval" {
+    assert bloodharness.tools.is_read_only("read")
+    assert bloodharness.tools.is_read_only("grep")
+    assert bloodharness.tools.is_read_only("glob")
+    assert bloodharness.tools.is_read_only("ls")
+    assert !bloodharness.tools.is_read_only("bash")
+    assert bloodharness.tools.requires_approval("bash")
+    assert bloodharness.tools.requires_approval("edit")
+    assert bloodharness.tools.requires_approval("write")
+    assert !bloodharness.tools.requires_approval("read")
+}
+
+test "specs serialize to declarations" {
+    let specs = bloodharness.tools.specs(bloodharness.tools.default_tools())
+    assert specs.len() == 4
+    let json = bloodharness.tools.declarations_json(bloodharness.tools.default_tools())
+    assert json.contains("\"name\":\"read\"")
+    assert json.contains("\"name\":\"edit\"")
+    assert json.contains("\"parameters\":{\"type\":\"object\"")
+    let edit = bloodharness.tools.spec_for("edit")
+    assert edit is .Some(s) && s.parameters.is_object()
+}
+
+test "execute rejects unknown and read-only mutating tools" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test } {
+        let unknown = bloodharness.types.ToolCall { id: "c1", name: "nope", arguments: "{}" }
+        let out = bloodharness.tools.execute(unknown, "/tmp", false)
+        assert out.is_error
+        assert out.content.contains("unknown tool")
+        let bash = bloodharness.types.ToolCall { id: "c2", name: "bash", arguments: "{\"command\":\"ls\"}" }
+        let denied = bloodharness.tools.execute(bash, "/tmp", true)
+        assert denied.is_error
+        assert denied.content.contains("read-only")
+    }
+}
