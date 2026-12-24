@@ -1,7 +1,5 @@
 // OpenAI Codex OAuth: PKCE S256, localhost callback on port 1455, token exchange/refresh at
-// auth.openai.com, account id from the JWT claim, device-code fallback. The pure pieces
-// (PKCE, authorize URL, callback parsing, JWT claim) and the callback app are real; the HTTP
-// flows are Wave 2 (S4).
+// auth.openai.com, account id from the JWT claim, device-code fallback.
 
 namespace bloodharness.oauth
 
@@ -18,6 +16,9 @@ pub const DEVICE_TOKEN_URL: str = "https://auth.openai.com/api/accounts/deviceau
 pub const DEVICE_VERIFY_URL: str = "https://auth.openai.com/codex/device"
 pub const DEVICE_REDIRECT_URI: str = "https://auth.openai.com/deviceauth/callback"
 pub const JWT_CLAIM_PATH: str = "https://api.openai.com/auth"
+pub const DEVICE_TIMEOUT_MS: u64 = 15 * 60 * 1000
+pub const DEVICE_POLL_INTERVAL_S: u64 = 5
+pub const DEVICE_SLOW_DOWN_S: u64 = 5
 
 @derive(Show)
 pub enum OAuthError {
@@ -142,20 +143,356 @@ pub fn account_id_from_jwt(jwt: str) -> Option<str> {
     iv.as_str()
 }
 
+priv fn now_ms() -> u64 needs { std.sys.Clock } {
+    let ns = std.time.wall_ns()
+    if ns <= 0 {
+        0
+    } else {
+        ns.to_u64() / 1_000_000
+    }
+}
+
+priv fn snippet(text: str) -> str {
+    let t = text.trim()
+    if t.len() > 400 {
+        t[..t.floor_char_boundary(400)].clone()
+    } else {
+        t.clone()
+    }
+}
+
+priv fn parse_json(text: str) -> Option<std.json.Value> {
+    try { .Some(std.json.Value.parse(text)?) } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+priv fn json_str(v: std.json.Value, key: str) -> Option<str> {
+    let field: Option<std.json.Value> = try { .Some(v.get(key)?) } catch {
+        std.NotFound { .. } => .None,
+    }
+    if field is .Some(f) {
+        return f.as_str()
+    }
+    .None
+}
+
+priv fn json_u64(v: std.json.Value, key: str) -> Option<u64> {
+    let field: Option<std.json.Value> = try { .Some(v.get(key)?) } catch {
+        std.NotFound { .. } => .None,
+    }
+    if field is .Some(f) {
+        if f.as_u64() is .Some(n) {
+            return .Some(n)
+        }
+        if f.as_str() is .Some(s) {
+            return try { .Some(std.num.parse_u64(s)?) } catch {
+                std.Malformed { .. } => .None,
+                std.Overflow { .. } => .None,
+            }
+        }
+    }
+    .None
+}
+
+priv fn post_body(url: str, content_type: str, body: str) -> http.ClientResponse needs { http.Client } fails { OAuthError } {
+    let r = http.ClientRequest.post(url)
+    let ct: Option<http.ClientRequest> = try { .Some(r.with_header("Content-Type", content_type)?) } catch {
+        http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => .None,
+    }
+    let .Some(r1) = ct else {
+        fail OAuthError.Protocol { message: "invalid token request header" }
+    }
+    let acc: Option<http.ClientRequest> = try { .Some(r1.with_header("Accept", "application/json")?) } catch {
+        http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => .None,
+    }
+    let .Some(r2) = acc else {
+        fail OAuthError.Protocol { message: "invalid token request header" }
+    }
+    let req = r2.with_text_body(body).with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: 30_000, total_ms: 30_000, idle_ms: 30_000 })
+    let resp: std.Result<http.ClientResponse, http.ClientError> = try {
+        .Ok(http.Client.execute(req)?)
+    } catch {
+        e => .Err(e),
+    }
+    match resp {
+        .Ok(r) => r,
+        .Err(e) => fail OAuthError.Network { message: http.ClientError.describe(e) },
+    }
+}
+
+priv fn response_text(resp: http.ClientResponse) -> str fails { OAuthError } {
+    try {
+        resp.text()?
+    } catch {
+        _ => fail OAuthError.Protocol { message: "token response is not valid UTF-8" },
+    }
+}
+
+priv fn parse_token_response(body: str, now: u64, old_refresh: str, require_refresh: bool) -> TokenSet fails { OAuthError } {
+    let value = parse_json(body)
+    let .Some(v) = value else {
+        fail OAuthError.Protocol { message: "token response is not valid JSON" }
+    }
+    let access_opt = json_str(v, "access_token")
+    let .Some(access) = access_opt else {
+        fail OAuthError.Protocol { message: "token response is missing access_token" }
+    }
+    if access.is_empty() {
+        fail OAuthError.Protocol { message: "token response has an empty access_token" }
+    }
+    let refresh: str = old_refresh.clone()
+    let refresh_opt = json_str(v, "refresh_token")
+    if refresh_opt is .Some(r) {
+        if !r.is_empty() {
+            refresh = r.clone()
+        }
+    }
+    if require_refresh && refresh.is_empty() {
+        fail OAuthError.Protocol { message: "token response is missing refresh_token" }
+    }
+    let expires_opt = json_u64(v, "expires_in")
+    let .Some(expires_in) = expires_opt else {
+        fail OAuthError.Protocol { message: "token response is missing expires_in" }
+    }
+    let id_token = json_str(v, "id_token") ?? ""
+    let account_id: str = ""
+    if account_id_from_jwt(id_token) is .Some(a) {
+        account_id = a
+    } else if account_id_from_jwt(access) is .Some(a2) {
+        account_id = a2
+    }
+    let expires_at_ms = now.saturating_add(expires_in.saturating_mul(1000))
+    TokenSet {
+        access_token: access,
+        refresh_token: refresh,
+        expires_at_ms: expires_at_ms,
+        account_id: account_id,
+        id_token: id_token,
+    }
+}
+
 pub fn exchange_code(code: str, verifier: str, redirect_uri: str, client_id: str, token_url: str) -> TokenSet needs { http.Client, std.sys.Clock } fails { OAuthError } {
-    fail OAuthError.NotImplemented
+    let body = "grant_type=authorization_code&client_id=${enc(client_id)}&code=${enc(code)}&code_verifier=${enc(verifier)}&redirect_uri=${enc(redirect_uri)}"
+    let resp = post_body(token_url, "application/x-www-form-urlencoded", body)?
+    let text = response_text(resp)?
+    if resp.status < 200 || resp.status >= 300 {
+        fail OAuthError.Http { status: resp.status.to_u64(), message: snippet(text) }
+    }
+    parse_token_response(text, now_ms(), "", true)?
 }
 
 pub fn refresh_token(refresh_token: str, client_id: str, token_url: str) -> TokenSet needs { http.Client, std.sys.Clock } fails { OAuthError } {
-    fail OAuthError.NotImplemented
+    let body = "grant_type=refresh_token&refresh_token=${enc(refresh_token)}&client_id=${enc(client_id)}"
+    let resp = post_body(token_url, "application/x-www-form-urlencoded", body)?
+    let text = response_text(resp)?
+    if resp.status < 200 || resp.status >= 300 {
+        fail OAuthError.Http { status: resp.status.to_u64(), message: snippet(text) }
+    }
+    parse_token_response(text, now_ms(), refresh_token, false)?
 }
 
-pub fn login_browser(client_id: str, auth_base: str, token_url: str, redirect_uri: str, open_browser: bool) -> TokenSet needs { http.Client, http.App, CallbackControl, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { OAuthError } {
-    fail OAuthError.NotImplemented
+priv fn serve_callback() -> std.Result<(), OAuthError> needs { http.App, CallbackControl, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    try {
+        http.serve_with(CALLBACK_PORT, http.ServeOptions { tick_ms: .Some(50), drain_ms: 200 }, { _ => if CallbackControl.query() is .Some(_) { http.TickAction.Stop } else { http.TickAction.Continue } })?
+        .Ok(())
+    } catch {
+        std.sys.IoError { .. } => .Err(OAuthError.PortInUse),
+        http.RouteConflict.Duplicate { .. } | http.RouteConflict.AmbiguousParam { .. } | http.RouteConflict.AmbiguousAffix { .. } | http.RouteConflict.DuplicateRouteId { .. } | http.RouteConflict.InvalidPattern { .. } | http.RouteConflict.BacktrackLimitExceeded { .. } => .Err(OAuthError.Protocol { message: "callback route conflict" }),
+    }
+}
+
+priv fn read_line() -> Option<str> needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.new()
+    let text = ""
+    loop {
+        let n: u64 = try { std.sys.Stdio.read_in(mut buf)? } catch {
+            std.sys.IoError { .. } => 0,
+        }
+        if n == 0 {
+            break
+        }
+        text = std.text.from_utf8_lossy(buf.view_of())
+        if text.contains("\n") {
+            break
+        }
+    }
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        .None
+    } else {
+        .Some(trimmed.clone())
+    }
+}
+
+pub fn extract_query(pasted: str) -> str {
+    let t = pasted.trim()
+    let idx: Option<u64> = try { .Some(t.find("?")?) } catch {
+        std.NotFound { .. } => .None,
+    }
+    if idx is .Some(i) {
+        if i + 1 >= t.len() {
+            return ""
+        }
+        return t[i + 1..].trim().clone()
+    }
+    t.clone()
+}
+
+pub fn login_browser(client_id: str, auth_base: str, token_url: str, redirect_uri: str, open_browser: bool) -> TokenSet needs { http.Client, http.App, CallbackControl, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Random } fails { OAuthError } {
+    let _ = auth_base
+    let pkce_opt: Option<Pkce> = try { .Some(new_pkce()?) } catch {
+        std.os.Errno { .. } => .None,
+    }
+    let .Some(pkce) = pkce_opt else {
+        fail OAuthError.Protocol { message: "could not generate PKCE randomness" }
+    }
+    let url = authorize_url(pkce, redirect_uri, client_id)
+    std.sys.Stdio.eprintln("Open this URL to sign in:\n${url}")
+    if open_browser {
+        let cmd = std.sys.command("xdg-open")
+        std.sys.arg(mut cmd, url)
+        std.sys.timeout(mut cmd, 5_000_000_000)
+        try {
+            let _ = std.sys.Process.run_status(cmd)?;
+        } catch {
+            std.sys.IoError { .. } => (),
+        }
+    }
+    CallbackControl.clear()
+    let query: Option<str> = .None
+    let served = serve_callback()
+    match served {
+        .Ok(()) => {
+            query = CallbackControl.query()
+        },
+        .Err(OAuthError.PortInUse) => {
+            std.sys.Stdio.eprintln("Could not listen on port ${CALLBACK_PORT}. Paste the redirect URL here:")
+            let pasted = read_line() ?? ""
+            if pasted.is_empty() {
+                fail OAuthError.PortInUse
+            }
+            query = .Some(extract_query(pasted))
+        },
+        .Err(e) => fail e,
+    }
+    let .Some(q) = query else {
+        fail OAuthError.Protocol { message: "callback did not arrive" }
+    }
+    let outcome = parse_callback(q, pkce.state)?
+    match outcome {
+        .Denied { message } => fail OAuthError.Denied { message },
+        .Code { code } => exchange_code(code, pkce.verifier, redirect_uri, client_id, token_url)?,
+    }
+}
+
+@derive(std.Json)
+struct DeviceCodeRequest {
+    client_id: str,
+}
+
+@derive(std.Json)
+struct DeviceTokenRequest {
+    device_auth_id: str,
+    user_code: str,
+}
+
+priv fn error_code_of(text: str) -> str {
+    let value = parse_json(text)
+    let .Some(v) = value else {
+        return ""
+    }
+    let err_opt: Option<std.json.Value> = try { .Some(v.get("error")?) } catch {
+        std.NotFound { .. } => .None,
+    }
+    let .Some(e) = err_opt else {
+        return ""
+    }
+    if e.as_str() is .Some(s) {
+        return s
+    }
+    let code_opt: Option<std.json.Value> = try { .Some(e.get("code")?) } catch {
+        std.NotFound { .. } => .None,
+    }
+    if code_opt is .Some(c) {
+        if c.as_str() is .Some(s2) {
+            return s2
+        }
+    }
+    ""
 }
 
 pub fn login_device(client_id: str, auth_base: str, token_url: str) -> TokenSet needs { http.Client, std.sys.Clock, std.sys.Stdio } fails { OAuthError } {
-    fail OAuthError.NotImplemented
+    let usercode_url = "${auth_base}/api/accounts/deviceauth/usercode"
+    let poll_url = "${auth_base}/api/accounts/deviceauth/token"
+    let start_body = std.json.encode(DeviceCodeRequest { client_id: client_id.clone() })
+    let start_resp = post_body(usercode_url, "application/json", start_body)?
+    let start_text = response_text(start_resp)?
+    if start_resp.status < 200 || start_resp.status >= 300 {
+        fail OAuthError.Http { status: start_resp.status.to_u64(), message: snippet(start_text) }
+    }
+    let start_value = parse_json(start_text)
+    let .Some(sv) = start_value else {
+        fail OAuthError.Protocol { message: "device code response is not valid JSON" }
+    }
+    let device_auth_id_opt = json_str(sv, "device_auth_id")
+    let .Some(device_auth_id) = device_auth_id_opt else {
+        fail OAuthError.Protocol { message: "device code response is missing device_auth_id" }
+    }
+    let user_code_opt = json_str(sv, "user_code")
+    let .Some(user_code) = user_code_opt else {
+        fail OAuthError.Protocol { message: "device code response is missing user_code" }
+    }
+    let interval: u64 = DEVICE_POLL_INTERVAL_S
+    let interval_opt = json_u64(sv, "interval")
+    if interval_opt is .Some(iv) {
+        if iv > 0 {
+            interval = iv
+        }
+    }
+    std.sys.Stdio.eprintln("Go to ${DEVICE_VERIFY_URL} and enter code ${user_code}")
+    let deadline = std.sys.Clock.now().saturating_add(DEVICE_TIMEOUT_MS * 1_000_000)
+    let poll_body = std.json.encode(DeviceTokenRequest { device_auth_id: device_auth_id.clone(), user_code: user_code.clone() })
+    let auth_code = ""
+    let code_verifier = ""
+    let done = false
+    while !done {
+        if std.sys.Clock.now() >= deadline {
+            fail OAuthError.Timeout
+        }
+        let resp = post_body(poll_url, "application/json", poll_body)?
+        let text = response_text(resp)?
+        if resp.status >= 200 && resp.status < 300 {
+            let value = parse_json(text)
+            let .Some(v) = value else {
+                fail OAuthError.Protocol { message: "device token response is not valid JSON" }
+            }
+            let ac_opt = json_str(v, "authorization_code")
+            let .Some(ac) = ac_opt else {
+                fail OAuthError.Protocol { message: "device token response is missing authorization_code" }
+            }
+            let cv_opt = json_str(v, "code_verifier")
+            let .Some(cv) = cv_opt else {
+                fail OAuthError.Protocol { message: "device token response is missing code_verifier" }
+            }
+            auth_code = ac
+            code_verifier = cv
+            done = true
+        } else {
+            let err_code = error_code_of(text)
+            if resp.status == 403 || resp.status == 404 || err_code == "deviceauth_authorization_pending" {
+                // pending
+            } else if err_code == "slow_down" {
+                interval += DEVICE_SLOW_DOWN_S
+            } else {
+                fail OAuthError.Http { status: resp.status.to_u64(), message: snippet(text) }
+            }
+            if !done {
+                std.time.sleep(std.time.seconds(interval.to_i64()))
+            }
+        }
+    }
+    exchange_code(auth_code, code_verifier, DEVICE_REDIRECT_URI, client_id, token_url)?
 }
 
 pub shareable service CallbackControl {

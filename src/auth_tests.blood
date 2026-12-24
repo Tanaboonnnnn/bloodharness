@@ -1,6 +1,13 @@
-// Tests for bloodharness.auth: credential store roundtrip, env fallback and logout.
+// Tests for bloodharness.auth: credential store roundtrip, 0600/0700 permissions, env
+// fallback, resolve precedence, OAuth refresh under the lockfile, logout and login persistence.
 
 namespace bloodharness.auth_tests
+
+priv fn fake_jwt(account_id: str) -> str {
+    let payload = "{\"https://api.openai.com/auth\":{\"chatgpt_account_id\":\"${account_id}\"}}"
+    let b64 = std.enc.base64_str(std.bytes.of_str(payload).view_of(), std.enc.Base64.UrlNoPad)
+    "eyJhbGciOiJub25lIn0.${b64}.sig"
+}
 
 test "credential constructors" {
     let k = bloodharness.auth.StoredCredential.api_key("sk-test")
@@ -32,6 +39,25 @@ test "store roundtrip in a temp config dir" {
     }
 }
 
+test "auth file is written 0600 and config dir 0700" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
+        let t = std.r#test.TempDir.with_prefix("bh-auth-perm")?
+        defer std.r#test.TempDir.close(move t)?
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", t.path())
+        bloodharness.auth.set_credential(.OpenAiCodex, bloodharness.auth.StoredCredential.oauth("acc", "ref", 1234, "acct", "cid"))?
+        let path = bloodharness.auth.auth_path()
+        let dir = bloodharness.config.paths().config_dir
+        assert (std.sys.Fs.stat(path)?.mode & 511u16) == 384u16
+        assert (std.sys.Fs.stat(dir)?.mode & 511u16) == 448u16
+        let text = std.sys.Fs.read_text(path)?
+        assert text.contains("\"openai-codex\"")
+        assert text.contains("\"type\":\"oauth\"")
+        assert text.contains("\"accountId\":\"acct\"")
+        assert text.contains("\"clientId\":\"cid\"")
+        assert text.contains("\"expires\":1234")
+    }
+}
+
 test "resolve reads env api key and reports missing auth" {
     provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, http.Client.Stub(.empty()) } {
         let t = std.r#test.TempDir.with_prefix("bh-auth2")?
@@ -49,5 +75,194 @@ test "resolve reads env api key and reports missing auth" {
             _ => (),
         }
         assert missing
+    }
+}
+
+test "resolve prefers stored credentials over env" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
+        let t = std.r#test.TempDir.with_prefix("bh-auth-prec")?
+        defer std.r#test.TempDir.close(move t)?
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", t.path())
+        std.sys.Env.Test.set("OPENAI_API_KEY", "sk-env")
+        std.sys.Env.Test.set("ANTHROPIC_API_KEY", "sk-ant-env")
+        bloodharness.auth.set_credential(.OpenAi, bloodharness.auth.StoredCredential.api_key("sk-stored"))?
+        bloodharness.auth.set_credential(.Anthropic, bloodharness.auth.StoredCredential.api_key("sk-ant-stored"))?
+        let o = bloodharness.auth.resolve(.OpenAi, bloodharness.types.ProviderOptions.new())?
+        assert o.api_key == "sk-stored"
+        let a = bloodharness.auth.resolve(.Anthropic, bloodharness.types.ProviderOptions.new())?
+        assert a.api_key == "sk-ant-stored"
+        bloodharness.auth.remove_credential(.OpenAi)?
+        bloodharness.auth.remove_credential(.Anthropic)?
+        let o2 = bloodharness.auth.resolve(.OpenAi, bloodharness.types.ProviderOptions.new())?
+        assert o2.api_key == "sk-env"
+        let a2 = bloodharness.auth.resolve(.Anthropic, bloodharness.types.ProviderOptions.new())?
+        assert a2.api_key == "sk-ant-env"
+    }
+}
+
+test "resolve codex returns fresh stored token without refresh" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
+        let t = std.r#test.TempDir.with_prefix("bh-auth-fresh")?
+        defer std.r#test.TempDir.close(move t)?
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", t.path())
+        bloodharness.auth.set_credential(.OpenAiCodex, bloodharness.auth.StoredCredential.oauth("acc", "ref", 3_600_000, "acct_1", "cid"))?
+        let opts = bloodharness.types.ProviderOptions.for_base_url("https://example.test", "sess")
+        let a = bloodharness.auth.resolve(.OpenAiCodex, opts)?
+        assert a.kind == "oauth"
+        assert a.access_token == "acc"
+        assert a.refresh_token == "ref"
+        assert a.expires_at_ms == 3_600_000
+        assert a.account_id == "acct_1"
+        assert a.client_id == "cid"
+        assert a.base_url == "https://example.test"
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "resolve codex refreshes near expiry and persists" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
+        let t = std.r#test.TempDir.with_prefix("bh-auth-refresh")?
+        defer std.r#test.TempDir.close(move t)?
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", t.path())
+        bloodharness.auth.set_credential(.OpenAiCodex, bloodharness.auth.StoredCredential.oauth("old", "old-ref", 100_000, "acct_old", "cid"))?
+        let jwt = fake_jwt("acct_new")
+        let body = "{\"access_token\":\"new\",\"refresh_token\":\"new-ref\",\"expires_in\":3600,\"id_token\":\"${jwt}\"}"
+        http.ClientStubCtrl.on_post("/oauth/token", 200, body)
+        let a = bloodharness.auth.resolve(.OpenAiCodex, bloodharness.types.ProviderOptions.new())?
+        assert a.access_token == "new"
+        assert a.refresh_token == "new-ref"
+        assert a.expires_at_ms == 3_600_000
+        assert a.account_id == "acct_new"
+        assert a.client_id == "cid"
+        let stored = bloodharness.auth.get_credential(.OpenAiCodex)
+        assert stored is .Some(c) && c.access is .Some("new") && c.refresh is .Some("new-ref") && c.expires is .Some(3_600_000) && c.account_id is .Some("acct_new")
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1
+        let sent = match reqs[0].body { .Text { data } => data.clone(), _ => "" }
+        assert sent.contains("grant_type=refresh_token")
+        assert sent.contains("refresh_token=old-ref")
+        assert sent.contains("client_id=cid")
+        let lock_path = std.path.join(bloodharness.config.paths().config_dir, bloodharness.auth.LOCK_FILE_NAME)
+        assert std.sys.Fs.exists(lock_path)?
+    }
+}
+
+test "resolve codex keeps stored account id when refresh has none" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
+        let t = std.r#test.TempDir.with_prefix("bh-auth-keep")?
+        defer std.r#test.TempDir.close(move t)?
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", t.path())
+        bloodharness.auth.set_credential(.OpenAiCodex, bloodharness.auth.StoredCredential.oauth("old", "old-ref", 1000, "acct_old", "cid"))?
+        http.ClientStubCtrl.on_post("/oauth/token", 200, "{\"access_token\":\"new2\",\"expires_in\":60}")
+        let a = bloodharness.auth.resolve(.OpenAiCodex, bloodharness.types.ProviderOptions.new())?
+        assert a.access_token == "new2"
+        assert a.refresh_token == "old-ref"
+        assert a.expires_at_ms == 60_000
+        assert a.account_id == "acct_old"
+        let stored = bloodharness.auth.get_credential(.OpenAiCodex)
+        assert stored is .Some(c) && c.access is .Some("new2") && c.refresh is .Some("old-ref") && c.account_id is .Some("acct_old")
+    }
+}
+
+test "resolve codex refresh failure is auth without env fallback" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
+        let t = std.r#test.TempDir.with_prefix("bh-auth-fail")?
+        defer std.r#test.TempDir.close(move t)?
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", t.path())
+        std.sys.Env.Test.set("OPENAI_API_KEY", "sk-env")
+        bloodharness.auth.set_credential(.OpenAiCodex, bloodharness.auth.StoredCredential.oauth("old", "old-ref", 1000, "acct_old", "cid"))?
+        http.ClientStubCtrl.on_post("/oauth/token", 400, "{\"error\":\"invalid_grant\"}")
+        let failed = false
+        try {
+            let _ = bloodharness.auth.resolve(.OpenAiCodex, bloodharness.types.ProviderOptions.new())?;
+        } catch {
+            bloodharness.types.ProviderError.Auth { message } => {
+                assert message.contains("token refresh failed")
+                failed = true
+            },
+            _ => (),
+        }
+        assert failed
+        let stored = bloodharness.auth.get_credential(.OpenAiCodex)
+        assert stored is .Some(c) && c.access is .Some("old")
+    }
+}
+
+test "resolve codex missing credential fails auth" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
+        let t = std.r#test.TempDir.with_prefix("bh-auth-none")?
+        defer std.r#test.TempDir.close(move t)?
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", t.path())
+        let failed = false
+        try {
+            let _ = bloodharness.auth.resolve(.OpenAiCodex, bloodharness.types.ProviderOptions.new())?;
+        } catch {
+            bloodharness.types.ProviderError.Auth { message } => {
+                assert message.contains("not logged in")
+                failed = true
+            },
+            _ => (),
+        }
+        assert failed
+    }
+}
+
+test "resolve codex expired without refresh returns stored token" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
+        let t = std.r#test.TempDir.with_prefix("bh-auth-noref")?
+        defer std.r#test.TempDir.close(move t)?
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", t.path())
+        bloodharness.auth.set_credential(.OpenAiCodex, bloodharness.auth.StoredCredential.oauth("acc", "", 1000, "acct", "cid"))?
+        let a = bloodharness.auth.resolve(.OpenAiCodex, bloodharness.types.ProviderOptions.new())?
+        assert a.access_token == "acc"
+        assert a.refresh_token == ""
+        assert a.expires_at_ms == 1000
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "logout removes one provider or all and reports changes" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
+        let t = std.r#test.TempDir.with_prefix("bh-auth-logout")?
+        defer std.r#test.TempDir.close(move t)?
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", t.path())
+        bloodharness.auth.set_credential(.OpenAi, bloodharness.auth.StoredCredential.api_key("sk-1"))?
+        bloodharness.auth.set_credential(.Anthropic, bloodharness.auth.StoredCredential.api_key("sk-2"))?
+        bloodharness.auth.set_credential(.OpenAiCodex, bloodharness.auth.StoredCredential.oauth("acc", "ref", 1234, "acct", "cid"))?
+        assert bloodharness.auth.logout(.Some(.OpenAi))?
+        assert bloodharness.auth.get_credential(.OpenAi) is .None
+        assert bloodharness.auth.get_credential(.Anthropic) is .Some(_)
+        assert bloodharness.auth.get_credential(.OpenAiCodex) is .Some(_)
+        assert !bloodharness.auth.logout(.Some(.OpenAi))?
+        assert bloodharness.auth.logout(.None)?
+        assert bloodharness.auth.get_credential(.Anthropic) is .None
+        assert bloodharness.auth.get_credential(.OpenAiCodex) is .None
+        assert !bloodharness.auth.logout(.None)?
+    }
+}
+
+test "store tokens persists login credential" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
+        let t = std.r#test.TempDir.with_prefix("bh-auth-store")?
+        defer std.r#test.TempDir.close(move t)?
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", t.path())
+        let tokens = bloodharness.oauth.TokenSet {
+            access_token: "a",
+            refresh_token: "r",
+            expires_at_ms: 123,
+            account_id: "acct",
+            id_token: "id",
+        }
+        let cred = bloodharness.auth.store_tokens(tokens)?
+        assert cred.kind == "oauth"
+        assert cred.access is .Some("a")
+        assert cred.refresh is .Some("r")
+        assert cred.expires is .Some(123)
+        assert cred.account_id is .Some("acct")
+        let cid = cred.client_id ?? ""
+        assert cid == bloodharness.oauth.CLIENT_ID
+        let stored = bloodharness.auth.get_credential(.OpenAiCodex)
+        assert stored is .Some(c) && c.access is .Some("a") && c.account_id is .Some("acct")
+        assert (std.sys.Fs.stat(bloodharness.auth.auth_path())?.mode & 511u16) == 384u16
     }
 }

@@ -1,7 +1,75 @@
-// Tests for bloodharness.oauth: PKCE S256 vector, authorize URL, callback parsing and the
-// chatgpt_account_id JWT claim.
+// Tests for bloodharness.oauth: PKCE S256 vector, authorize URL, callback parsing, the
+// chatgpt_account_id JWT claim, token exchange/refresh against http.Client.Stub, and the
+// device-code flow against an in-process loopback http.App mock server.
 
 namespace bloodharness.oauth_tests
+
+priv fn fake_jwt(account_id: str) -> str {
+    let payload = "{\"https://api.openai.com/auth\":{\"chatgpt_account_id\":\"${account_id}\"}}"
+    let b64 = std.enc.base64_str(std.bytes.of_str(payload).view_of(), std.enc.Base64.UrlNoPad)
+    "eyJhbGciOiJub25lIn0.${b64}.sig"
+}
+
+priv fn body_text(req: http.Request) -> str {
+    std.text.from_utf8_lossy(req.body_bytes())
+}
+
+priv layer MockAuthApp: http.App {
+    let polls: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Post, "/api/accounts/deviceauth/usercode", 0)?
+        b.add(.Post, "/api/accounts/deviceauth/token", 1)?
+        b.add(.Post, "/oauth/token", 2)?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(r) {
+            return r
+        }
+        let id = req.route_id()
+        let body = body_text(req)
+        if id == 0 {
+            if !body.contains("\"client_id\":\"app_test\"") {
+                return http.Response.text(400, "bad usercode body: ${body}")
+            }
+            return http.Response.text(200, "{\"device_auth_id\":\"dev-1\",\"user_code\":\"ABCD-1234\",\"interval\":5}")
+        }
+        if id == 1 {
+            if !body.contains("\"device_auth_id\":\"dev-1\"") || !body.contains("\"user_code\":\"ABCD-1234\"") {
+                return http.Response.text(400, "bad poll body: ${body}")
+            }
+            let n = std.sync.Atomic.load(polls, std.sync.Ordering.AcqRel)
+            let _ = std.sync.Atomic.store(polls, n + 1, std.sync.Ordering.Release)
+            if n == 0 {
+                return http.Response.text(403, "{\"error\":\"deviceauth_authorization_pending\"}")
+            }
+            if n == 1 {
+                return http.Response.text(400, "{\"error\":\"slow_down\"}")
+            }
+            return http.Response.text(200, "{\"authorization_code\":\"dev-code\",\"code_verifier\":\"dev-verifier\"}")
+        }
+        if !body.contains("grant_type=authorization_code") || !body.contains("code=dev-code") || !body.contains("code_verifier=dev-verifier") || !body.contains("redirect_uri=https%3A%2F%2Fauth.openai.com%2Fdeviceauth%2Fcallback") {
+            return http.Response.text(400, "bad exchange body: ${body}")
+        }
+        let jwt = fake_jwt("acct_dev")
+        http.Response.text(200, "{\"access_token\":\"dev-access\",\"refresh_token\":\"dev-refresh\",\"expires_in\":3600,\"id_token\":\"${jwt}\"}")
+    }
+}
+
+priv layer PendingApp: http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Post, "/api/accounts/deviceauth/usercode", 0)?
+        b.add(.Post, "/api/accounts/deviceauth/token", 1)?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(r) {
+            return r
+        }
+        if req.route_id() == 0 {
+            return http.Response.text(200, "{\"device_auth_id\":\"dev-1\",\"user_code\":\"ABCD-1234\",\"interval\":5}")
+        }
+        http.Response.text(403, "{\"error\":\"deviceauth_authorization_pending\"}")
+    }
+}
 
 test "pkce challenge matches rfc7636 s256 vector" {
     assert bloodharness.oauth.challenge_for("abc") == "ungWv48Bz-pBQUDeXa4iI7ADYaOWF3qctBD_YfIAFa0"
@@ -50,4 +118,463 @@ test "account id comes from the jwt claim" {
     let jwt = "eyJhbGciOiJub25lIn0.${b64}.sig"
     assert bloodharness.oauth.account_id_from_jwt(jwt) is .Some("acct_123")
     assert bloodharness.oauth.account_id_from_jwt("not-a-jwt") is .None
+}
+
+test "exchange code posts form and parses tokens" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed } {
+        let jwt = fake_jwt("acct_123")
+        let body = "{\"access_token\":\"at-1\",\"refresh_token\":\"rt-1\",\"expires_in\":3600,\"id_token\":\"${jwt}\"}"
+        http.ClientStubCtrl.on_post("/oauth/token", 200, body)
+        let t = bloodharness.oauth.exchange_code("code 1", "ver+1", "http://localhost:1455/auth/callback", "app_x", "https://auth.openai.com/oauth/token")?
+        assert t.access_token == "at-1"
+        assert t.refresh_token == "rt-1"
+        assert t.expires_at_ms == 3_600_000
+        assert t.account_id == "acct_123"
+        assert t.id_token == jwt
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1
+        assert reqs[0].method == http.Method.Post
+        assert reqs[0].url == "https://auth.openai.com/oauth/token"
+        assert reqs[0].headers.get("Content-Type") == .Some("application/x-www-form-urlencoded")
+        assert reqs[0].headers.get("Accept") == .Some("application/json")
+        let sent = match reqs[0].body { .Text { data } => data.clone(), _ => "" }
+        assert sent.contains("grant_type=authorization_code")
+        assert sent.contains("client_id=app_x")
+        assert sent.contains("code=code%201")
+        assert sent.contains("code_verifier=ver%2B1")
+        assert sent.contains("redirect_uri=http%3A%2F%2Flocalhost%3A1455%2Fauth%2Fcallback")
+    }
+}
+
+test "exchange code maps http and protocol errors" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on_post("/bad", 400, "{\"error\":\"invalid_grant\"}")
+        let http_err = false
+        try {
+            let _ = bloodharness.oauth.exchange_code("c", "v", "r", "id", "https://x/bad")?;
+        } catch {
+            bloodharness.oauth.OAuthError.Http { status, message } => {
+                assert status == 400
+                assert message.contains("invalid_grant")
+                http_err = true
+            },
+            _ => (),
+        }
+        assert http_err
+        http.ClientStubCtrl.on_post("/notjson", 200, "not json")
+        let proto_err = false
+        try {
+            let _ = bloodharness.oauth.exchange_code("c", "v", "r", "id", "https://x/notjson")?;
+        } catch {
+            bloodharness.oauth.OAuthError.Protocol { .. } => proto_err = true,
+            _ => (),
+        }
+        assert proto_err
+        http.ClientStubCtrl.on_post("/missing", 200, "{\"access_token\":\"a\"}")
+        let missing_err = false
+        try {
+            let _ = bloodharness.oauth.exchange_code("c", "v", "r", "id", "https://x/missing")?;
+        } catch {
+            bloodharness.oauth.OAuthError.Protocol { .. } => missing_err = true,
+            _ => (),
+        }
+        assert missing_err
+        let net_err = false
+        try {
+            let _ = bloodharness.oauth.exchange_code("c", "v", "r", "id", "https://x/unrouted")?;
+        } catch {
+            bloodharness.oauth.OAuthError.Network { .. } => net_err = true,
+            _ => (),
+        }
+        assert net_err
+    }
+}
+
+test "account id falls back to access token jwt" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed } {
+        let jwt = fake_jwt("acct_access")
+        let body = "{\"access_token\":\"${jwt}\",\"refresh_token\":\"rt\",\"expires_in\":10}"
+        http.ClientStubCtrl.on_post("/oauth/token", 200, body)
+        let t = bloodharness.oauth.exchange_code("c", "v", "r", "id", "https://x/oauth/token")?
+        assert t.account_id == "acct_access"
+    }
+}
+
+test "refresh token keeps old refresh and parses new tokens" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on_post("/oauth/token", 200, "{\"access_token\":\"at-2\",\"expires_in\":60}")
+        let t = bloodharness.oauth.refresh_token("rt-old", "app_x", "https://auth.openai.com/oauth/token")?
+        assert t.access_token == "at-2"
+        assert t.refresh_token == "rt-old"
+        assert t.expires_at_ms == 60_000
+        assert t.account_id == ""
+        assert t.id_token == ""
+        let reqs = http.ClientStubCtrl.requests()
+        let sent = match reqs[0].body { .Text { data } => data.clone(), _ => "" }
+        assert sent.contains("grant_type=refresh_token")
+        assert sent.contains("refresh_token=rt-old")
+        assert sent.contains("client_id=app_x")
+    }
+}
+
+test "refresh token adopts new refresh and account id" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed } {
+        let jwt = fake_jwt("acct_new")
+        let body = "{\"access_token\":\"at-3\",\"refresh_token\":\"rt-new\",\"expires_in\":120,\"id_token\":\"${jwt}\"}"
+        http.ClientStubCtrl.on_post("/oauth/token", 200, body)
+        let t = bloodharness.oauth.refresh_token("rt-old", "app_x", "https://auth.openai.com/oauth/token")?
+        assert t.refresh_token == "rt-new"
+        assert t.account_id == "acct_new"
+        assert t.expires_at_ms == 120_000
+    }
+}
+
+test "refresh token maps http errors" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on_post("/oauth/token", 401, "{\"error\":\"invalid_grant\"}")
+        let failed = false
+        try {
+            let _ = bloodharness.oauth.refresh_token("rt", "id", "https://x/oauth/token")?;
+        } catch {
+            bloodharness.oauth.OAuthError.Http { status, .. } => {
+                assert status == 401
+                failed = true
+            },
+            _ => (),
+        }
+        assert failed
+    }
+}
+
+test "extract query from pasted redirect url" {
+    assert bloodharness.oauth.extract_query("http://localhost:1455/auth/callback?code=abc&state=xyz") == "code=abc&state=xyz"
+    assert bloodharness.oauth.extract_query("  code=abc&state=xyz  ") == "code=abc&state=xyz"
+    assert bloodharness.oauth.extract_query("http://localhost:1455/auth/callback?") == ""
+}
+
+test "device login polls pending slow_down and exchanges" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Env.Test,
+        std.sys.Clock.Test,
+        std.sys.Random.Live,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Dns.Live,
+        std.sys.TlsRoots.Live,
+        std.sys.Stdio.Capture,
+        std.sys.Process.Test,
+        http.DnsLookup,
+        http.tls.Live,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+        std.tasks.PoolTasks,
+    } {
+        let listener = http.listen(0)?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let port = std.sys.Net.local_port(listener)?
+        let done = std.sync.Atomic.new<bool>(false)
+        let result_ok = std.sync.Atomic.new<u64>(0)
+        let result_expires = std.sync.Atomic.new<u64>(0)
+        let result_acct = std.sync.Atomic.new<u64>(0)
+        let result_refresh = std.sync.Atomic.new<u64>(0)
+        scope {
+            let client = fork {
+                defer std.sync.Atomic.store(done, true, std.sync.Ordering.Release)
+                let base = "http://127.0.0.1:${port}"
+                let res: Option<bloodharness.oauth.TokenSet> = try {
+                    .Some(bloodharness.oauth.login_device("app_test", base, "${base}/oauth/token")?)
+                } catch {
+                    e => {
+                        std.sys.Stdio.eprintln("login_device error: ${std.text.show(e)}")
+                        .None
+                    },
+                }
+                if res is .Some(t) {
+                    let _ = result_ok.store(1, std.sync.Ordering.Release)
+                    let _ = result_expires.store(t.expires_at_ms, std.sync.Ordering.Release)
+                    let _ = result_acct.store(t.account_id.len(), std.sync.Ordering.Release)
+                    let _ = result_refresh.store(t.refresh_token.len(), std.sync.Ordering.Release)
+                }
+                std.sys.Clock.Test.advance(std.time.millis(10))
+            }
+            let serve_failed = false
+            try {
+                provide { MockAuthApp } {
+                    http.serve_on(listener, http.ServeOptions { tick_ms: .Some(2), drain_ms: 200 }, |_ms: u64| -> http.TickAction {
+                        if std.sync.Atomic.load(done, std.sync.Ordering.Acquire) { http.TickAction.Stop } else { http.TickAction.Continue }
+                    })?
+                }
+            } catch {
+                _ => serve_failed = true,
+            }
+            let _ = std.tasks.Task.join_ok(move client)
+            assert !serve_failed
+        }
+        assert std.sync.Atomic.load(result_ok, std.sync.Ordering.Acquire) == 1
+        assert std.sync.Atomic.load(result_expires, std.sync.Ordering.Acquire) >= 3_600_000
+        assert std.sync.Atomic.load(result_acct, std.sync.Ordering.Acquire) == 8
+        assert std.sync.Atomic.load(result_refresh, std.sync.Ordering.Acquire) == 11
+        let err_text = std.sys.Stdio.Capture.stderr_text()?
+        assert err_text.contains("Go to https://auth.openai.com/codex/device and enter code ABCD-1234")
+        assert std.sys.Clock.Test.reading() >= 15_000_000_000
+    }
+}
+
+test "device login times out after fifteen minutes" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Env.Test,
+        std.sys.Clock.Test,
+        std.sys.Random.Live,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Dns.Live,
+        std.sys.TlsRoots.Live,
+        std.sys.Stdio.Capture,
+        std.sys.Process.Test,
+        http.DnsLookup,
+        http.tls.Live,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+        std.tasks.PoolTasks,
+    } {
+        let listener = http.listen(0)?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let port = std.sys.Net.local_port(listener)?
+        let done = std.sync.Atomic.new<bool>(false)
+        let timed_out = std.sync.Atomic.new<u64>(0)
+        let other = std.sync.Atomic.new<u64>(0)
+        scope {
+            let client = fork {
+                defer std.sync.Atomic.store(done, true, std.sync.Ordering.Release)
+                let base = "http://127.0.0.1:${port}"
+                try {
+                    let _ = bloodharness.oauth.login_device("app_test", base, "${base}/oauth/token")?;
+                } catch {
+                    bloodharness.oauth.OAuthError.Timeout => { let _ = timed_out.store(1, std.sync.Ordering.Release) },
+                    _ => { let _ = other.store(1, std.sync.Ordering.Release) },
+                }
+                std.sys.Clock.Test.advance(std.time.millis(10))
+            }
+            let serve_failed = false
+            try {
+                provide { PendingApp } {
+                    http.serve_on(listener, http.ServeOptions { tick_ms: .Some(2), drain_ms: 200 }, |_ms: u64| -> http.TickAction {
+                        if std.sync.Atomic.load(done, std.sync.Ordering.Acquire) { http.TickAction.Stop } else { http.TickAction.Continue }
+                    })?
+                }
+            } catch {
+                _ => serve_failed = true,
+            }
+            let _ = std.tasks.Task.join_ok(move client)
+            assert !serve_failed
+        }
+        assert std.sync.Atomic.load(timed_out, std.sync.Ordering.Acquire) == 1
+        assert std.sync.Atomic.load(other, std.sync.Ordering.Acquire) == 0
+        assert std.sys.Clock.Test.reading() >= 900_000_000_000
+    }
+}
+
+priv layer TokenApp: http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Post, "/oauth/token", 0)?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(r) {
+            return r
+        }
+        let body = body_text(req)
+        if !body.contains("grant_type=authorization_code") || !body.contains("code=") || !body.contains("code_verifier=") {
+            return http.Response.text(400, "bad exchange body: ${body}")
+        }
+        let jwt = fake_jwt("acct_browser")
+        http.Response.text(200, "{\"access_token\":\"browser-access\",\"refresh_token\":\"browser-refresh\",\"expires_in\":3600,\"id_token\":\"${jwt}\"}")
+    }
+}
+
+priv fn extract_state(stderr: str) -> str {
+    let idx: Option<u64> = try { .Some(stderr.find("state=")?) } catch {
+        std.NotFound { .. } => .None,
+    }
+    let .Some(i) = idx else {
+        return ""
+    }
+    let start = i + 6
+    let j = start
+    while j < stderr.len() {
+        let b = stderr.byte(j)
+        if b == '&' || b == '\n' || b == '\r' || b == ' ' {
+            break
+        }
+        j += 1
+    }
+    if j <= start || j - start != 32 {
+        return ""
+    }
+    stderr[start..j].clone()
+}
+
+test "login browser completes callback flow on loopback" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Env.Test,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Dns.Live,
+        std.sys.TlsRoots.Live,
+        std.sys.Stdio.Capture,
+        std.sys.Process.Test,
+        http.DnsLookup,
+        http.tls.Live,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+        std.tasks.PoolTasks,
+    } {
+        let busy = false
+        try {
+            let probe = http.listen(1455)?
+            std.sys.Net.close(move probe)?
+        } catch {
+            std.sys.IoError { .. } => busy = true,
+        }
+        if !busy {
+            let listener = http.listen(0)?
+            defer { std.sys.Net.close(move listener) ?? () }
+            let port = std.sys.Net.local_port(listener)?
+            let done = std.sync.Atomic.new<bool>(false)
+            let result_ok = std.sync.Atomic.new<u64>(0)
+            let result_acct = std.sync.Atomic.new<u64>(0)
+            let result_access = std.sync.Atomic.new<u64>(0)
+            provide { bloodharness.oauth.CallbackApp } {
+                scope {
+                    let client = fork {
+                        defer std.sync.Atomic.store(done, true, std.sync.Ordering.Release)
+                        let base = "http://127.0.0.1:${port}"
+                        let res: Option<bloodharness.oauth.TokenSet> = try {
+                            .Some(bloodharness.oauth.login_browser("app_test", base, "${base}/oauth/token", bloodharness.oauth.REDIRECT_URI, true)?)
+                        } catch {
+                            e => {
+                                std.sys.Stdio.eprintln("login_browser error: ${std.text.show(e)}")
+                                .None
+                            },
+                        }
+                        if res is .Some(t) {
+                            let _ = result_ok.store(1, std.sync.Ordering.Release)
+                            let _ = result_acct.store(t.account_id.len(), std.sync.Ordering.Release)
+                            let _ = result_access.store(t.access_token.len(), std.sync.Ordering.Release)
+                        }
+                    }
+                    let browser = fork {
+                        let state = ""
+                        let tries: u64 = 0
+                        while tries < 2000 && state.is_empty() {
+                            let err = try { std.sys.Stdio.Capture.stderr_text()? } catch {
+                                std.Malformed { .. } => "",
+                            }
+                            if err.contains("Open this URL to sign in:") {
+                                state = extract_state(err)
+                            }
+                            if state.is_empty() {
+                                std.time.sleep(std.time.millis(5))
+                            }
+                            tries += 1
+                        }
+                        if !state.is_empty() {
+                            let url = "http://127.0.0.1:1455/auth/callback?code=browser-code&state=${state}"
+                            try {
+                                let _ = http.Client.get(url)?;
+                            } catch {
+                                _ => (),
+                            }
+                        }
+                    }
+                    let serve_failed = false
+                    try {
+                        provide { TokenApp } {
+                            http.serve_on(listener, http.ServeOptions { tick_ms: .Some(2), drain_ms: 200 }, |_ms: u64| -> http.TickAction {
+                                if std.sync.Atomic.load(done, std.sync.Ordering.Acquire) { http.TickAction.Stop } else { http.TickAction.Continue }
+                            })?
+                        }
+                    } catch {
+                        _ => serve_failed = true,
+                    }
+                    let _ = std.tasks.Task.join_ok(move client)
+                    let _ = std.tasks.Task.join_ok(move browser)
+                    assert !serve_failed
+                }
+            }
+            assert std.sync.Atomic.load(result_ok, std.sync.Ordering.Acquire) == 1
+            assert std.sync.Atomic.load(result_acct, std.sync.Ordering.Acquire) == 12
+            assert std.sync.Atomic.load(result_access, std.sync.Ordering.Acquire) == 14
+        }
+    }
+}
+
+test "login browser falls back to pasted redirect url when port is busy" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Env.Test,
+        std.sys.Clock.Live,
+        std.sys.Random.Fixed,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Dns.Live,
+        std.sys.TlsRoots.Live,
+        std.sys.Stdio.Capture,
+        std.sys.Process.Test,
+        http.DnsLookup,
+        http.tls.Live,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+        std.tasks.PoolTasks,
+    } {
+        let blocker: Option<std.os.Fd> = try { .Some(http.listen(1455)?) } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        let .Some(fd) = blocker else {
+            return
+        }
+        defer { std.sys.Net.close(move fd) ?? () }
+        let pkce = bloodharness.oauth.new_pkce()?
+        std.sys.Stdio.Capture.feed_text("http://localhost:1455/auth/callback?code=pasted-code&state=${pkce.state}\n")
+        let listener = http.listen(0)?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let port = std.sys.Net.local_port(listener)?
+        let done = std.sync.Atomic.new<bool>(false)
+        let result_ok = std.sync.Atomic.new<u64>(0)
+        let result_acct = std.sync.Atomic.new<u64>(0)
+        provide { bloodharness.oauth.CallbackApp } {
+            scope {
+                let client = fork {
+                    defer std.sync.Atomic.store(done, true, std.sync.Ordering.Release)
+                    let base = "http://127.0.0.1:${port}"
+                    let res: Option<bloodharness.oauth.TokenSet> = try {
+                        .Some(bloodharness.oauth.login_browser("app_test", base, "${base}/oauth/token", bloodharness.oauth.REDIRECT_URI, false)?)
+                    } catch {
+                        e => {
+                            std.sys.Stdio.eprintln("login_browser fallback error: ${std.text.show(e)}")
+                            .None
+                        },
+                    }
+                    if res is .Some(t) {
+                        let _ = result_ok.store(1, std.sync.Ordering.Release)
+                        let _ = result_acct.store(t.account_id.len(), std.sync.Ordering.Release)
+                    }
+                }
+                let serve_failed = false
+                try {
+                    provide { TokenApp } {
+                        http.serve_on(listener, http.ServeOptions { tick_ms: .Some(2), drain_ms: 200 }, |_ms: u64| -> http.TickAction {
+                            if std.sync.Atomic.load(done, std.sync.Ordering.Acquire) { http.TickAction.Stop } else { http.TickAction.Continue }
+                        })?
+                    }
+                } catch {
+                    _ => serve_failed = true,
+                }
+                let _ = std.tasks.Task.join_ok(move client)
+                assert !serve_failed
+            }
+        }
+        assert std.sync.Atomic.load(result_ok, std.sync.Ordering.Acquire) == 1
+        assert std.sync.Atomic.load(result_acct, std.sync.Ordering.Acquire) == 12
+    }
 }
