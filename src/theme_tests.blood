@@ -11,6 +11,9 @@ test "plain theme emits no ansi" {
     let b = bloodharness.theme.banner(t, "0.2.0")
     assert b.contains("bloodharness")
     assert b.contains("Caphar")
+    assert b.contains("Blood Harness — written in blood")
+    assert b.contains(std.text.lines(bloodharness.theme.DRIP_ART)[0])
+    assert b.contains("  █   ██   ▀   █    ██   █   ▀")
     assert b.contains("█")
     assert b.contains("▄")
     assert b.contains("▀")
@@ -27,7 +30,13 @@ test "blood theme uses truecolor and 256 fallback" {
     assert p256.contains("\x1b[38;5;161m")
     let b = bloodharness.theme.banner(t, "0.2.0")
     assert b.contains("Caphar the capybara")
+    assert b.contains("Blood Harness — written in blood")
+    assert b.contains("\x1b[38;2;255;99;71m")
+    assert b.contains("\x1b[38;2;255;99;71mBlood Harness — written in blood\x1b[0m")
+    assert b.contains("\x1b[38;2;139;0;0m")
     assert b.contains("\x1b[")
+    let tagline_only = bloodharness.theme.banner(t, "0.2.0")
+    assert tagline_only.contains("▄")
     assert bloodharness.theme.prompt_marker(t).contains("❯ ")
 }
 

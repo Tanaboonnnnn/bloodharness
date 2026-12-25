@@ -15,14 +15,14 @@
 ```
    ▄█▄█▄   ██   ██       bloodharness  v0.2.0
     ▀█▀  ███████████     Caphar the capybara · arterial coding agent
-         ████  ██  █
-  ████████████████████▄  type /help for commands, /quit to exit
-███████████████████████
-▀▀████████████████████▀
-  ██████████████▄▄
-  ████████████████
+         ████  ██  █     Blood Harness — written in blood
+  ████████████████████▄  ▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄
+███████████████████████    █   ██   ▀   █    ██   █   ▀
+▀▀████████████████████▀    ▀   ██       █    ██   ▀
+  ██████████████▄▄             ▀▀       █    ▀▀
+  ████████████████                      ▀
    ██  ██  ██  ██
-   ██  ██  ██  ██
+   ██  ██  ██  ██        type /help for commands, /quit to exit
 ```
 
 **bloodharness** is a terminal coding agent — a REPL plus a headless `exec`/`-p` mode — written

@@ -28,6 +28,10 @@ pub const ASH_256: str = "\x1b[38;5;245m"
 
 pub const MASCOT_ART: str = "   ▄█▄█▄   ██   ██     \n    ▀█▀  ███████████   \n         ████  ██  █   \n  ████████████████████▄\n███████████████████████\n▀▀████████████████████▀\n  ██████████████▄▄     \n  ████████████████     \n   ██  ██  ██  ██      \n   ██  ██  ██  ██      "
 
+pub const BANNER_TAGLINE: str = "Blood Harness — written in blood"
+
+pub const DRIP_ART: str = "▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄\n  █   ██   ▀   █    ██   █   ▀\n  ▀   ██       █    ██   ▀\n      ▀▀       █    ▀▀\n               ▀"
+
 pub enum ColorToken {
     Crimson,
     Arterial,
@@ -167,28 +171,34 @@ pub fn mascot(t: Theme) -> str {
 pub fn banner(t: Theme, version: str) -> str {
     let art = std.text.lines(MASCOT_ART)
     let right = Vec.new<str>()
-    right.push("bloodharness  v${version}")
-    right.push("Caphar the capybara · arterial coding agent")
+    right.push(bold_color(t, ColorToken.Crimson, "bloodharness  v${version}"))
+    right.push(paint(t, ColorToken.Rose, "Caphar the capybara · arterial coding agent"))
+    right.push(bold_color(t, ColorToken.Ember, BANNER_TAGLINE))
+    let drips = std.text.lines(DRIP_ART)
+    let d: u64 = 0
+    while d < drips.len() {
+        let token = if d == 0 {
+            ColorToken.Dark
+        } else if d <= 2 {
+            ColorToken.Arterial
+        } else {
+            ColorToken.Crimson
+        }
+        right.push(paint(t, token, drips[d].clone()))
+        d += 1
+    }
     right.push("")
-    right.push("type /help for commands, /quit to exit")
+    right.push(dim(t, "type /help for commands, /quit to exit"))
+    let rows = if art.len() > right.len() { art.len() } else { right.len() }
     let out = Vec.new<str>()
     let i: u64 = 0
-    while i < art.len() {
-        let left = pad_right(art[i].clone(), 25)
-        let painted = paint(t, ColorToken.Crimson, left)
+    while i < rows {
+        let raw = if i < art.len() { art[i].clone() } else { "" }
+        let painted = paint(t, ColorToken.Crimson, pad_right(raw, 25))
         let mut_line = painted
         if i < right.len() {
             let r = right[i].clone()
-            if !r.is_empty() {
-                let styled = if i == 0 {
-                    bold_color(t, ColorToken.Crimson, r)
-                } else if i == 1 {
-                    paint(t, ColorToken.Rose, r)
-                } else {
-                    dim(t, r)
-                }
-                mut_line.push(styled)
-            }
+            mut_line.push(r)
         }
         out.push(mut_line)
         i += 1
