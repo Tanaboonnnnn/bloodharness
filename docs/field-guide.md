@@ -355,6 +355,44 @@ patterns where they help.
 - `Config` gained `resume_picker`; `CliArgs` gained `resume_picker` and `all_sessions`;
   `Command.SessionList` is `{ json, all }`.
 
+### Reasoning effort and permissions (v0.2.1)
+
+- **Reasoning effort** is `--reasoning <none|low|medium|high|max>`, config `reasoningEffort`
+  or `/reasoning [level]`; the value rides `ProviderOptions.reasoning_effort` →
+  `AgentOptions.reasoning_effort` into each wire builder and subagents inherit it. Unset or
+  `none` omits the field everywhere. Mapping: OpenAI `reasoning_effort` (`max` → `high`);
+  Anthropic `thinking: {type:"enabled", budget_tokens}` (low 1024, medium 4096, high 8192,
+  max 16384, bumping `max_tokens` to `budget + 1024` when needed); Codex
+  `reasoning: {effort, summary:"auto"}`. Compaction summaries force `reasoning_effort: ""`
+  so they never enable thinking.
+- **Thinking display** is `--hide-thinking`, config `showThinking` (default `true`) or
+  `/thinking [on|off]`. Hiding is presentation-only: the REPL skips printing
+  `ThinkingDelta`, but the `Thinking` block stays in the message and session history. `-p`
+  and human `exec` stay thinking-free; `exec --json` still emits `thinking_delta`.
+- **Permission modes** are `--permission <ask|auto|readonly|full>`, config `permission` or
+  `/permission [mode]`; `--yolo` = `full`, `--readonly` = `readonly`. Defaults: interactive
+  REPL `ask`, headless (`-p`, `exec`, `exec review`, `init`) `auto` via
+  `config.command_is_interactive(cmd)`. Precedence: `--permission` > `--yolo` >
+  `--readonly` > config `permission` > config `yolo`/`readonly` > default.
+- **Rules** live in config `permissions: { allow, ask, deny }`; entries are `tool` or
+  `tool:glob` (bash command glob, write/edit/read path glob raw or resolved, MCP/custom tool
+  name). Precedence is deny > ask > allow; rules apply in `ask`/`auto`/`readonly` and `full`
+  bypasses them. An explicit `allow` overrides the risky-pattern heuristic.
+- **Auto review** (`auto`): deny rules deny with a reason; ask rules escalate to the prompt
+  (headless: deny); risky bash (`rm -rf`, `sudo`, `curl`/`wget` piped to `sh`/`bash`,
+  `chmod 777`, `git push --force`/`-f`, `mkfs`, `dd of=/dev/`, `shutdown`/`reboot`) and
+  `write`/`edit` outside the cwd escalate to the prompt (headless: deny); otherwise allow
+  and emit a dim `auto-review: allow <tool> <summary>` line. `before_tool` hooks run first
+  and can still block.
+- `AgentEvent.PermissionReview { text }` carries the review line: human `exec` prints it to
+  stdout, `-p` to stderr, and `exec --json` ignores it so the JSONL schema is unchanged.
+  `repl.approve_tool(reader, t, call)` now only prompts; the agent decides Allow/Ask/Deny
+  first. `AllowAll` must update the loop-local mode as well as `state.options.permission`,
+  and parallel `read`/`ls` execution is gated on `evaluate_permission(...).action is .Allow`
+  so deny/ask rules on `read`/`ls` are honored.
+- `ProviderOptions` and `AgentOptions` gained fields (`reasoning_effort`; `permission`,
+  `permission_rules`, `interactive`); any struct literal constructing them must set them.
+
 ### Version bump
 
 - `VERSION` lives in `src/types.blood`; `package.blood` carries the package version. Tests

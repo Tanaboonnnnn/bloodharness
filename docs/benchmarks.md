@@ -1,8 +1,8 @@
 # bloodharness benchmarks
 
 Measured on `tian-proxy` (Linux x86_64, 2 cores, ~2 GB RAM, no Node, no LLM API key) on
-2026-12-25 against bloodharness **v0.2.0** (`a95cc87`, binary 5,063,088 bytes). Token
-estimates use **chars/4** (ceil over UTF-8 bytes) everywhere.
+2026-12-25 against bloodharness **v0.2.1** (`651ca85` + release commit, binary 5,089,776
+bytes). Token estimates use **chars/4** (ceil over UTF-8 bytes) everywhere.
 
 Labels: **[measured]** re-measured here on the current binary; **[recorded]** from a
 recorded run in this repo/artifacts; **[source]** read from source; **[report]** published
@@ -52,10 +52,10 @@ OpenAI `{"type":"function","function":...}` wrapper; the wire request is larger 
 
 | Metric | Value |
 |---|---|
-| Binary | 5,063,088 bytes (5.06 MB / 4,944 KiB), stripped ELF x86-64, dynamically linked libc |
-| Source | 48 `.blood` files, 21,535 lines (24 non-test files / 13,351 lines; 24 test files / 8,184 lines) |
-| Tests (debug) | `blood test` → 292 passed, 0 failed (executed 175, cached 117) |
-| Tests (release) | `blood test --release` → 292 passed, 0 failed (executed 292) |
+| Binary | 5,089,776 bytes (5.09 MB / 4,971 KiB), stripped ELF x86-64, dynamically linked libc |
+| Source | 48 `.blood` files, 23,002 lines (24 non-test files / 13,937 lines; 24 test files / 9,065 lines) |
+| Tests (debug) | `blood test` → 328 passed, 0 failed |
+| Tests (release) | `blood test --release` → 328 passed, 0 failed |
 
 ### Scripted 4-step task token accounting [measured]
 
@@ -105,7 +105,7 @@ not from the mock's scripted usage numbers:
 
 | Harness | Fixed prompt + tools | Full-task tokens | Runtime / size | Source |
 |---|---|---|---|---|
-| **bloodharness v0.2.0** | **859** stats / **898** wire (default 5 tools) [measured] | 4,441 for the 4-step mock task [measured] | 5.06 MB native binary, 6.0 MB RSS, 1.15 ms startup [measured] | this repo |
+| **bloodharness v0.2.1** | **859** stats / **898** wire (default 5 tools) [measured] | 4,441 for the 4-step mock task [measured] | 5.09 MB native binary, 6.0 MB RSS, 1.15 ms startup [measured] | this repo |
 | **pi 1.11.0** | **~1,292** (2,456 prompt + 2,712 tools chars, chars/4); **~975** without `<docs>` [source, re-run `measure.py`] | 17.35M/task in minimax report [report] | Node/TS; 4 default tools (8 built-ins); loop 159 lines [source] | `earendil-works/pi` @ `e722c253` |
 | **minimax-code 0.8.5** | not measured here | **20.68M/task** (MiniMax) vs 48.23M (Claude Code) vs 17.35M (pi); 2.3x spread, 230 tasks, M4 [report] | Node/TS; full TUI + desktop; PTC `run_code` −23%/−44% tokens; prefix freeze −95.9% uncached input [report] | arXiv 2612.13801 (v0.8.0) |
 | **opencode 2.6.7** | not measured here | not measured here | Node/Bun/TS; skills, MCP, plugins, agents, commands [source] | `anomalyco/opencode` @ `fe8458b1` |
@@ -129,7 +129,7 @@ What is and is not comparable:
 Reference columns are [source] from the research docs unless marked [report]; bloodharness
 is [measured/source].
 
-| Feature | bloodharness v0.2.0 | pi 1.11.0 | minimax-code 0.8.5 | opencode 2.6.7 |
+| Feature | bloodharness v0.2.1 | pi 1.11.0 | minimax-code 0.8.5 | opencode 2.6.7 |
 |---|---|---|---|---|
 | Providers | OpenAI-compatible, Anthropic Messages, OpenAI Responses via Codex OAuth; any compatible `--base-url` | OpenAI-compatible, Anthropic, Responses/Codex, ~40 providers (Google, Bedrock, Mistral, Azure, …) | MiniMax OAuth, Codex OAuth, Anthropic OAuth, BYOK over 4 protocols (Anthropic, OpenAI completions/responses, Gemini) | multi-provider via models.dev/AI SDK; `auth login` key/OAuth |
 | Tools | 4 default (`read`,`bash`,`edit`,`write`) + `subagent`; opt-in `grep`,`glob`,`ls`; `skill`; MCP; custom tools | 8 built-ins (`read`,`bash`,`powershell`,`edit`,`write`,`grep`,`find`,`ls`), 4 default; extensions; optional codemode/tool_search | core tools + MCP + PTC `run_code` + browser/computer-use + desktop tools | read/edit/shell/grep/glob/webfetch/websearch + MCP + Code Mode `execute` |
@@ -140,11 +140,11 @@ is [measured/source].
 | Subagents | markdown/config agents + built-in `general`/`explore`; synchronous, depth 1; `subagent` default tool | none built in (extensions can add) | built-in `explore`/`worker`/`verifier`, depth 1, background tasks, Bunny coordinator/worker | built-in `build`/`plan`/`general`/`explore`; markdown agents; background child sessions; depth 1 |
 | Sessions / undo / picker | JSONL tree; `--continue`/`--resume`/`--fork`; cwd-scoped numbered picker; `/undo` `/redo`; `session list`/`export` | JSONL v3 tree; `--continue`/`--resume` picker/`--fork`; `/tree` `/fork` `/clone`; `/export` HTML/JSONL; `/share` | sessions; `/fork` `/rewind` `/tasks`; SQLite/JSONL store | `session list/delete/export/import`; `/sessions` `/fork` `/undo` `/redo` `/timeline` `/find` `/worktrees` |
 | Compaction | `contextWindow - 16,384`, keep ~20k, 6-section summary + file lists, originals kept, `/compact`, overflow retry | `contextWindow - 16,384`, keep ~20k, structured summary + file lists, iterative update, branch summary, overflow recovery | reserve 16,384 + safety 2,048, keepRecent 20,000; 8-section checkpoint + last 2 user queries + retrieval; candidate ladder; usage anchor | compaction agent + `/compact`; session compaction hook; formula not measured in our research |
-| Permissions | interactive `y/N/a` for mutating tools; `--yolo`; `--readonly`; agent allow/deny | no built-in permission system/sandbox; extension `tool_call` hook; project trust gate | modes `default`/`acceptEdits`/`bypassPermissions`/`auto`/`off`; allow/deny/ask rules; protected roots; trash-delete; macOS-only sandbox in OSS | ordered allow/ask/deny rules per action/resource; agent permissions; `--auto`/`--yolo` |
+| Permissions | named modes `ask`/`auto`/`readonly`/`full` (`--permission`, `/permission`, `--yolo`/`--readonly`); auto review of risky bash and out-of-cwd writes; `allow`/`ask`/`deny` glob rules (deny > ask > allow); agent allow/deny | no built-in permission system/sandbox; extension `tool_call` hook; project trust gate | modes `default`/`acceptEdits`/`bypassPermissions`/`auto`/`off`; allow/deny/ask rules; protected roots; trash-delete; macOS-only sandbox in OSS | ordered allow/ask/deny rules per action/resource; agent permissions; `--auto`/`--yolo` |
 | TUI | line-mode REPL (ANSI colour, streaming markdown, context bar, usage footer); no panes/mouse | full-screen TUI (fullscreen/regular), component library, keybindings, images | full-screen TUI + desktop app; Plan Mode, dialogs, diff viewer | full-screen TUI + server/web/desktop; dialogs, diff viewer, worktrees |
 | Windows | platform layer + `install.ps1`; WSL2 tested; native Windows experimental/untested; no Windows asset | Node/TS; Windows supported (`powershell` tool) | Node/TS; cross-platform (trash-delete macOS/Windows/Linux) | Node/Bun/TS; cross-platform |
 | Binary / runtime | single native ELF binary, no runtime deps | Node/TS npm package | Node/TS npm package | Node/Bun/TS |
-| Tests | 292 offline, debug + release pass [measured] | vitest suites in repo; not run here (no Node) | tests in repo; not run here (no Node) | tests in repo; not run here (no Node) |
+| Tests | 328 offline, debug + release pass [measured] | vitest suites in repo; not run here (no Node) | tests in repo; not run here (no Node) | tests in repo; not run here (no Node) |
 
 ## 4. What we cannot claim yet
 

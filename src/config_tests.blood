@@ -91,7 +91,7 @@ test "paths honor XDG and help mentions commands" {
     assert h.contains("bloodharness")
     assert h.contains("stats")
     assert h.contains("--yolo")
-    assert bloodharness.config.version_text().contains("0.2.0")
+    assert bloodharness.config.version_text().contains("0.2.1")
 }
 
 test "parse mcp commands and no-mcp flag" {

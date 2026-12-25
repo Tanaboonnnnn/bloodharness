@@ -4,16 +4,16 @@
 
 <p align="center">
   <a href="https://blood-lang.org"><img src="https://img.shields.io/badge/language-Blood%200.0.22-b91c1c?style=for-the-badge" alt="Language: Blood 0.0.22"></a>
-  <a href="#testing--verification"><img src="https://img.shields.io/badge/tests-292%20offline-16a34a?style=for-the-badge" alt="Tests: 292 offline"></a>
+  <a href="#testing--verification"><img src="https://img.shields.io/badge/tests-328%20offline-16a34a?style=for-the-badge" alt="Tests: 328 offline"></a>
   <a href="#what-it-is"><img src="https://img.shields.io/badge/pure-Blood-991b1b?style=for-the-badge" alt="Pure Blood"></a>
   <a href="#token-efficiency--footprint"><img src="https://img.shields.io/badge/overhead-859%20tokens-b22234?style=for-the-badge" alt="Overhead: 859 tokens"></a>
-  <a href="#token-efficiency--footprint"><img src="https://img.shields.io/badge/binary-5.06%20MB-7f1d1d?style=for-the-badge" alt="Binary: 5.06 MB"></a>
+  <a href="#token-efficiency--footprint"><img src="https://img.shields.io/badge/binary-5.09%20MB-7f1d1d?style=for-the-badge" alt="Binary: 5.09 MB"></a>
   <a href="#token-efficiency--footprint"><img src="https://img.shields.io/badge/startup-4%20ms-1d4ed8?style=for-the-badge" alt="Startup: ~4 ms"></a>
   <a href="#token-efficiency--footprint"><img src="https://img.shields.io/badge/RSS-6%20MB-1d4ed8?style=for-the-badge" alt="RSS: 6 MB"></a>
 </p>
 
 ```
-   ▄█▄█▄   ██   ██       bloodharness  v0.2.0
+   ▄█▄█▄   ██   ██       bloodharness  v0.2.1
     ▀█▀  ███████████     Caphar the capybara · arterial coding agent
          ████  ██  █     Blood Harness — written in blood
   ████████████████████▄  ▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄
@@ -37,6 +37,10 @@ v0.2 adds the surfaces that make it a full harness: **skills** (`SKILL.md` disco
 `before_prompt`, `on_start`, `on_compaction`), **config-defined custom tools**, **subagents**
 (markdown agents plus built-in `general` and `explore`), a **cwd-scoped session picker** with
 undo/redo and session list/export, and a **Windows platform layer** with `install.ps1`.
+v0.2.1 adds **reasoning effort** (`--reasoning`, `/reasoning`, `reasoningEffort`) with a
+**thinking display toggle** (`--hide-thinking`, `/thinking`, `showThinking`), and **permission
+modes** (`ask`/`auto`/`readonly`/`full`) with an **auto review** pass and `allow`/`ask`/`deny`
+rules.
 
 It is built to be **small in every dimension that costs you**: ~859 tokens of harness overhead
 instead of thousands, a few-millisecond start-up, 6 MB of RSS, and a frozen prompt prefix so
@@ -47,7 +51,8 @@ your input stays in the provider's prompt cache.
 ![bloodharness REPL running against the scripted mock LLM server](docs/shots/repl.png)
 
 *The interactive REPL on Linux against the scripted mock LLM server (no real API key): the
-Caphar capybara banner, the bordered input box, the context bar, streaming reply, `read` /
+Caphar capybara banner with its “Blood Harness — written in blood” tagline and dripping
+blood, the bordered input box, the context bar, streaming reply, `read` /
 `write` / `bash` tool lines, the unified diff for the written note, the usage footer and
 `/context`.*
 
@@ -107,6 +112,13 @@ back, and persists the conversation. bloodharness does exactly that, in one stat
 - **Sessions as a JSONL tree** you can continue, resume, fork, undo and redo, with a
   cwd-scoped numbered picker, `session list`/`session export`, and automatic compaction that
   keeps the conversation inside the model's context window.
+- **Reasoning effort and thinking display.** `--reasoning <none|low|medium|high|max>` (or
+  `/reasoning`, `reasoningEffort`) maps to OpenAI `reasoning_effort`, Anthropic
+  `thinking.budget_tokens` and Codex `reasoning.effort`; `--hide-thinking` / `/thinking`
+  hides streamed thinking while keeping it in history.
+- **Permission modes with auto review.** `ask`, `auto`, `readonly`, `full` (`--permission`,
+  `/permission`, `--yolo`/`--readonly`), `permissions: { allow, ask, deny }` glob rules, and
+  an auto-review pass that escalates risky bash commands and writes outside the cwd.
 - **A blood-red terminal theme** with the Caphar capybara mascot, streaming markdown, diff
   colouring, a context bar and a usage footer — or `--theme plain` for scripts.
 - **A Windows platform layer** (`src/platform.blood`, `install.ps1`): WSL2 is the tested path;
@@ -126,10 +138,10 @@ soft target:
 | Harness overhead (MCP, 2 mock tools) | — | **1,029 tokens** (prompt 351 + tools 569 + mcp 109, 5 tools) | mock MCP server with `echo` + `add` and instructions |
 | Harness overhead (1 skill + MCP) | — | **1,267 tokens** (prompt 444 + tools 632 + skills 82 + mcp 109, 6 tools) | both configured; the only case over the 1,200 soft target |
 | Harness overhead (`--tools all`, 8 tools) | — | **1,280 tokens** (prompt 347 + tools 933) | `--tools all` then `stats --json` |
-| Binary size | — | **~5.06 MB** (5,063,088 bytes) | `ls -l ./bloodharness` |
+| Binary size | — | **~5.09 MB** (5,089,776 bytes) | `ls -l ./bloodharness` |
 | Startup (`--version`, median) | ≤ 50 ms | **~4 ms** (1.2–4.5 ms across runs, median of 5) | wall time of `./bloodharness --version` |
 | Peak RSS (headless `exec` vs. a local mock) | ≤ 25 MB | **~6 MB** (6.0–6.1 MB) | `wait4` `ru_maxrss` on the `exec` process |
-| Offline tests | — | **292** (debug and `--release`) | `blood test` |
+| Offline tests | — | **328** (debug and `--release`) | `blood test` |
 
 What makes the numbers small:
 
@@ -211,6 +223,10 @@ cannot claim yet (no real-model eval on this device).
   as `leaf` entries; `session list`/`session export`; sessions are scoped to the folder they
   were started in, with `--all` / `/sessions --all` as the escape hatch.
 - **Skills, commands, MCP, hooks, custom tools, agents** — see the dedicated sections below.
+- **Reasoning & thinking** — `--reasoning <none|low|medium|high|max>` (or `/reasoning`,
+  `reasoningEffort`) maps to OpenAI `reasoning_effort`, Anthropic `thinking.budget_tokens`
+  and Codex `reasoning.effort`; `--hide-thinking` / `/thinking` hides streamed thinking
+  while keeping it in history.
 - **Permissions** — named modes `ask` (prompt `y/N/a`), `auto` (auto-approve with a review
   pass: deny/ask rules and risky-pattern escalation, dim `auto-review:` lines), `readonly`
   (deny mutating tools) and `full` (allow everything); `--permission`, `--yolo`/`--readonly`
@@ -238,7 +254,7 @@ curl -fsSL https://raw.githubusercontent.com/Tanaboonnnnn/bloodharness/main/inst
 The script downloads the latest release asset (`bloodharness-linux-x86_64`), installs it to
 `${BLOODHARNESS_INSTALL_DIR:-$HOME/.local/bin}/bloodharness`, runs `bloodharness --version`,
 and prints a PATH hint if that directory is not on your PATH. Pin a release with
-`sh install.sh --version v0.2.0`.
+`sh install.sh --version v0.2.1`.
 
 Manual download:
 
@@ -303,10 +319,10 @@ Working from a source checkout requires Blood 0.0.22 and Clang 16+.
 ```sh
 source ./env.sh                 # toolchain paths on the reference machine
 blood check                     # type/effect check
-blood test                      # offline test suite (292 tests)
+blood test                      # offline test suite (328 tests)
 blood build bloodharness.main -o ./bloodharness
 
-./bloodharness --version        # bloodharness 0.2.0
+./bloodharness --version        # bloodharness 0.2.1
 ./bloodharness stats --json     # harness overhead
 ```
 
@@ -400,7 +416,7 @@ bloodharness [options] [command]
   agent list [--json]       list discovered agents
   mcp list [--json]         list configured MCP servers and tool counts
   mcp test <name>           connect to an MCP server and list its tools
-  --version, -v             print "bloodharness 0.2.0"
+  --version, -v             print "bloodharness 0.2.1"
   --help, -h                help text
 
 options (before or after the command):
@@ -974,7 +990,7 @@ session format and compaction rules.
 The test suite is fully offline: providers are exercised through `StubProvider`, the
 in-process loopback `http.App` test server and `http.Client.Stub`, filesystem needs through
 `MemFs`/`TempDir`, and time/randomness through Blood's test layers. No network, no real API
-keys. `blood test` runs **292 tests** (all passing in both debug and `--release` builds).
+keys. `blood test` runs **328 tests** (all passing in both debug and `--release` builds).
 
 ```sh
 source ./env.sh
