@@ -13,11 +13,16 @@ full. Tests sit next to their module in `src/<module>_tests.blood`.
 ```mermaid
 flowchart TD
     IN["stdin / CLI args"] --> CFG["config.load_config: flags + config.json + paths"]
-    CFG --> MAIN["main.run: --version, --help, stats, dispatch"]
+    CFG --> MAIN["main.run: --version, --help, stats, MCP discovery, dispatch"]
     MAIN --> MODE["cli / repl"]
-    MODE --> PROMPT["prompt.build + load_project_context → frozen system prompt"]
-    MODE --> SPECS["tools.specs(cfg.tools) → frozen tool declarations"]
-    MODE --> SESS["session: open / create / fork / continue → model_messages"]
+    MODE --> PROMPT["prompt.build_with_agents + load_project_context + skills catalog + MCP instructions → frozen system prompt"]
+    MODE --> SPECS["tools.specs(cfg.tools) → frozen tool declarations (built-in + skill + subagent + MCP + custom)"]
+    MODE --> SESS["session: open / create / fork / continue / picker → model_messages"]
+    MODE --> SKILLS["skills.discover → catalog + skill tool"]
+    MODE --> CMDS["commands.discover → custom commands + /init /review"]
+    MODE --> MCP["mcp.discover → tool entries + instructions entries"]
+    MODE --> AGENTS["agents.discover → agents section + subagent tool"]
+    MODE --> HOOKS["hooks: on_start"]
     MODE --> AGENT["agent.run_turn"]
     AGENT --> CTX["context: should_compact / cut_index / summarize"]
     AGENT --> PROV["provider.stream"]
@@ -25,21 +30,32 @@ flowchart TD
     PROV --> WIRE["wire_openai / wire_anthropic / wire_codex"]
     WIRE --> SSE["SSE events → StreamEvent"]
     SSE --> AGENT
-    AGENT --> EXEC["tools.execute (read/bash/edit/write/grep/glob/ls)"]
-    EXEC --> AGENT
-    AGENT --> SESS2["session.append_message / append_compaction → JSONL tree"]
+    AGENT --> EXEC["tools.execute (read/bash/edit/write/grep/glob/ls/skill/subagent/mcp__*/custom)"]
+    EXEC --> MCP
+    EXEC --> SKILLS
+    EXEC --> HOOKS
+    AGENT --> HOOKS
+    AGENT --> AGENTS
+    AGENT --> SESS2["session.append_message / append_compaction / append_leaf → JSONL tree"]
     MODE --> THEME["theme: blood-red palette, mascot, markdown, diffs, usage footer"]
+    CFG --> PLATFORM["platform: host OS, paths, shell, taskkill, browser, dirs"]
 ```
 
 ## Modules
 
 | File | Namespace | Responsibility |
 |---|---|---|
-| `src/types.blood` | `bloodharness.types` | `Role`, `Block`, `Message`, `Usage`, `StopReason`, `ToolCall`, `ToolResult`, `ToolSpec`, `PartialToolCall`, `ProviderKind`, `ProviderError`, `ProviderAuth`, `ProviderOptions`, `ChatRequest`, `ChatResult`, `StreamEvent`, `WireRequest` |
-| `src/stats.blood` | `bloodharness.stats` | `estimate_tokens` (chars/4), message/request estimates, `Stats` + JSON |
-| `src/prompt.blood` | `bloodharness.prompt` | preamble, tools list, per-tool rules, model, cwd, AGENTS.md discovery |
-| `src/tools.blood` | `bloodharness.tools` | tool schemas, tool-list parsing, read-only split, argument validation, execution + truncation |
-| `src/config.blood` | `bloodharness.config` | CLI parsing, `config.json`, paths, model catalog, defaults |
+| `src/types.blood` | `bloodharness.types` | `Role`, `Block`, `Message`, `Usage`, `StopReason`, `ToolCall`, `ToolResult`, `ToolSpec`, `PartialToolCall`, `ProviderKind`, `ProviderError`, `ProviderAuth`, `ProviderOptions`, `ChatRequest`, `ChatResult`, `StreamEvent`, `WireRequest`, `VERSION` |
+| `src/stats.blood` | `bloodharness.stats` | `estimate_tokens` (chars/4), message/request estimates, `Stats` + JSON with prompt/tools/MCP/skills split |
+| `src/platform.blood` | `bloodharness.platform` | compile-time `host_os`, path joins/parent/relative/abs, shell command, `taskkill`, browser open, temp/config/data dirs |
+| `src/prompt.blood` | `bloodharness.prompt` | preamble, tools list, per-tool rules, model, cwd, AGENTS.md discovery, skills catalog, MCP instructions, agents section |
+| `src/tools.blood` | `bloodharness.tools` | tool schemas, tool-list parsing, read-only split, argument validation, execution + truncation, custom tools, MCP routing, `skill`/`subagent` specs |
+| `src/skills.blood` | `bloodharness.skills` | `SKILL.md` discovery roots, frontmatter, catalog section, supporting files, body loader |
+| `src/commands.blood` | `bloodharness.commands` | markdown command discovery, `$ARGUMENTS`/`$1..$N` expansion, `` !`shell` `` injection, built-in `/init` `/review` |
+| `src/mcp.blood` | `bloodharness.mcp` | MCP config, JSON-RPC 2.0 framing, stdio transport, handshake, tool naming, discovery, execution |
+| `src/hooks.blood` | `bloodharness.hooks` | hook config, tool matching, env/stdin payloads, process capture, exit-code semantics |
+| `src/agents.blood` | `bloodharness.agents` | markdown/config agents, built-in `general`/`explore`, permissions, tool filtering |
+| `src/config.blood` | `bloodharness.config` | CLI parsing, `config.json`, paths, model catalog, defaults, feature switches |
 | `src/theme.blood` | `bloodharness.theme` | blood-red palette, Caphar mascot, banner, diff/tool/usage lines, streaming markdown |
 | `src/provider.blood` | `bloodharness.provider` | `Provider` service, `StubProvider`, `HttpProvider`, retry/backoff helpers, HTTP error classification |
 | `src/wire_openai.blood` | `bloodharness.wire_openai` | Chat Completions request builder + SSE parser |
@@ -47,12 +63,12 @@ flowchart TD
 | `src/wire_codex.blood` | `bloodharness.wire_codex` | Responses (Codex) request builder + SSE parser |
 | `src/oauth.blood` | `bloodharness.oauth` | PKCE, authorize URL, callback parsing, JWT account id, token exchange/refresh, device flow, `CallbackApp` |
 | `src/auth.blood` | `bloodharness.auth` | `auth.json` store (0600), credential resolution, login/logout, refresh under lock |
-| `src/session.blood` | `bloodharness.session` | JSONL tree store, active branch, compaction replay, fork, list/latest |
+| `src/session.blood` | `bloodharness.session` | JSONL tree store, active branch, leaf undo/redo, compaction replay, fork, list/latest, cwd scoping, previews |
 | `src/context.blood` | `bloodharness.context` | compaction trigger, cut boundaries, summary prompt + call |
-| `src/agent.blood` | `bloodharness.agent` | outer/inner loop, retries, overflow recovery, tool execution, permissions, abort, events |
-| `src/repl.blood` | `bloodharness.repl` | interactive line-mode REPL, slash commands, streaming display |
-| `src/cli.blood` | `bloodharness.cli` | `-p/--print`, `exec [--json]`, `login`, `logout`, `models` |
-| `src/main.blood` | `bloodharness` | entry point, `--version`, `--help`, `stats`, `provide` block |
+| `src/agent.blood` | `bloodharness.agent` | outer/inner loop, retries, overflow recovery, tool execution, permissions, hooks, subagents, abort, events |
+| `src/repl.blood` | `bloodharness.repl` | interactive line-mode REPL, slash commands, session picker, streaming display |
+| `src/cli.blood` | `bloodharness.cli` | `-p/--print`, `exec [--json]`, `exec review`, `init`, `login`, `logout`, `models`, `session`, `skill`, `agent`, `mcp` |
+| `src/main.blood` | `bloodharness` | entry point, `--version`, `--help`, `stats`, MCP discovery/injection, `provide` block |
 
 Every module has a sibling `src/<module>_tests.blood` with tests that run offline.
 
@@ -63,28 +79,61 @@ Every module has a sibling `src/<module>_tests.blood` with tests that run offlin
   loop. Wire adapters are pure: `build_request(req, auth) -> WireRequest` and a stateful
   `*Stream` with `feed(event_name, data) -> Vec<StreamEvent>` and `finish() -> ChatResult`.
 - **Tools** are pure schema data plus one `execute` dispatcher. Read-only tools (`read`,
-  `grep`, `glob`, `ls`) are eligible for parallel execution; `read` and `ls` run in parallel
-  via `std.tasks.par_map` in the agent loop, while `grep`/`glob` and mutating tools (`bash`,
-  `edit`, `write`) run sequentially and pass through the approval callback. Results are
-  always assembled in the original call order.
+  `grep`, `glob`, `ls`, `skill`) are eligible for parallel execution; `read` and `ls` run in
+  parallel via `std.tasks.par_map` in the agent loop, while `grep`/`glob` and mutating tools
+  (`bash`, `edit`, `write`, MCP tools, custom tools, `subagent`) run sequentially and pass
+  through the approval callback. Results are always assembled in the original call order.
+  Tool validation enforces the enabled tool set (`tool not enabled: <name>`).
+- **Skills** are discovered from global, `~/.agents`, cwd `.agents` and ancestor
+  `.bloodharness/skills` roots (low → high precedence). The catalog is metadata-only; the
+  `skill` tool loads the full body on demand. `skill` is auto-enabled only when at least one
+  skill is advertised.
+- **Commands** are markdown templates discovered from global and project commands
+  directories; expansion is pure string work plus optional `` !`shell` `` blocks run through
+  `bash -c`. Built-in `/init` and `/review` are embedded templates that custom commands can
+  override.
+- **MCP** is a stdio JSON-RPC 2.0 client with an exchange-closure transport seam
+  (`(line, read, timeout_ns) -> Result<Option<str>, McpError>`), so the same `run_session`
+  logic runs against a fake queue in tests and a real `IoChild` in `connect_and_run`. Tool
+  specs and server instructions travel through `cfg.tools` as encoded entries
+  (`mcp__<server>__<tool>\u{1F}<json>`, `mcp-instructions\u{1F}<json>`), which `tools.specs`
+  and `prompt.mcp_instructions_section` parse. Each tool call spawns a fresh server
+  (initialize → initialized → tools/list → tools/call → close).
+- **Hooks** are config-driven shell commands with `_with` variants that take an injected
+  `exec` closure for deterministic offline tests; real wrappers spawn `bash -c`. The agent
+  runs `before_tool` in a pre-pass, `after_tool` after execution/parallel results,
+  `before_prompt` at turn start and `on_compaction` after a successful compaction; `repl` and
+  `cli` run `on_start`.
+- **Agents** are markdown/config definitions merged over built-ins (`general`, `explore`).
+  `subagent` interception in `agent.run_turn` validates args, enforces depth 1, filters
+  tools, and runs a synchronous child loop with a fresh in-memory session.
 - **Session** is a plain struct + free functions; `Fs` is only needed at the save/load
-  boundary. The agent owns the in-memory transcript and appends entries as it goes.
+  boundary. The agent owns the in-memory transcript and appends entries as it goes. Undo/redo
+  are append-only `leaf` entries replayed by `open`.
 - **Context** is pure math + one `Provider` call for the summary; the agent decides when to
   compact and persists the compaction entry.
+- **Platform** is pure helpers taking `std.os.Os` (from compile-time `std.os.target()`), so
+  POSIX and Windows behaviour are both unit-testable on Linux.
 - **Theme** is pure ANSI string building; the REPL/CLI decide when to enable it (`is_tty`).
 
 ## Request lifecycle
 
 1. `config.load_config(args)` parses flags, merges `config.json`, resolves cwd and paths.
-2. `main.run` handles `--version`, `--help`, `stats`, invalid args; otherwise `cli.run(cfg)`.
-3. `cli`/`repl` resolves the session (`--continue`, `--resume`, `--session`, `--fork`, or new),
+2. `main.run` handles `--version`, `--help`, `stats`, invalid args; for `Repl`, `Print`,
+   `Exec`, `Stats`, `ExecReview` and `Init` it discovers MCP servers (unless `--no-mcp` or
+   `mcp.enabled: false`), prints server/config errors to stderr, and injects MCP tool and
+   instruction entries into `cfg.tools`.
+3. `cli`/`repl` resolves the session (`--continue`, `--resume [id]`, `--session`, `--fork`,
+   the cwd-scoped picker, or new), runs `on_start` hooks, discovers skills/commands/agents,
    builds the frozen system prompt + tool specs once, and creates `AgentState` with
    `session.model_messages(session)`.
-4. `agent.run_turn` appends the user message, checks compaction, streams the request with
-   retries, appends the assistant message, executes tool calls (each gets a result), appends
-   the tool message, and loops until the model stops calling tools or a limit/abort is hit.
-5. Every message and compaction is appended to the session JSONL; originals survive
-   compaction.
+4. `agent.run_turn` runs `before_prompt` hooks, appends the user message, checks compaction,
+   streams the request with retries, appends the assistant message, executes tool calls
+   (each gets a result; `before_tool`/`after_tool` hooks wrap them; `subagent` calls run a
+   child loop), appends the tool message, and loops until the model stops calling tools or a
+   limit/abort is hit.
+5. Every message, compaction and leaf entry is appended to the session JSONL; originals
+   survive compaction.
 
 Provider details:
 
@@ -102,14 +151,24 @@ Provider details:
 ## Token budget
 
 - One formula everywhere: `estimate_tokens(text) = (len + 3) / 4` (UTF-8 bytes, ceil).
-- `stats --json` measures the base system prompt (no project context) + enabled tool
-  declarations: `overhead_tokens = prompt_tokens + tools_tokens`.
-- Default: 644 tokens (prompt 196 + tools 448, 4 tools). All 7 tools: 1,066 tokens.
+- `stats --json` measures the base system prompt (no project context) + enabled built-in
+  tool declarations + MCP tool declarations + the skills catalog:
+  `overhead_tokens = prompt_tokens + tools_tokens + mcp_tools_tokens + skills_tokens`.
+  `tools_*`/`tool_count` cover built-in tools (including `skill`, `subagent` and custom
+  tools); `mcp_tools_*` cover MCP tools; `skills_*` cover the catalog only.
+- Default: **859 tokens** (prompt 290 + tools 569, 5 tools including `subagent`).
+  - One skill (`release`, 60-char description): **1,095 tokens** (prompt 381 + tools 632 +
+    skills 82, 6 tools).
+  - MCP mock server (2 tools + instructions): **1,029 tokens** (prompt 351 + tools 569 +
+    mcp 109, 5 tools).
+  - One skill + MCP: **1,267 tokens** (prompt 444 + tools 632 + skills 82 + mcp 109, 6
+    tools) — the only configuration over the 1,200 soft target.
+  - `--tools all`: **1,280 tokens** (prompt 347 + tools 933, 8 tools).
 - Prefix freeze: the system prompt and tool declarations are built once per session and stored
-  in `AgentOptions`; they stay byte-identical for every request until an explicit `/model` or
-  `/provider` change rebuilds them and records a `model_change` entry. A stable prefix keeps
-  the provider's prompt cache warm (`prompt_tokens_details.cached_tokens` on OpenAI,
-  `cache_read_input_tokens` on Anthropic).
+  in `AgentOptions`; they stay byte-identical for every request until an explicit `/model`,
+  `/provider` or `/mcp reload` change rebuilds them (and records a `model_change` entry when
+  the model/provider changes). A stable prefix keeps the provider's prompt cache warm
+  (`prompt_tokens_details.cached_tokens` on OpenAI, `cache_read_input_tokens` on Anthropic).
 - Tool output is truncated at the source: `read` caps at 2000 lines / 50 KB with a
   continuation notice, `bash` keeps the last 50 KB in context and spills the full log to a
   temp file, `grep` returns at most 100 matches with 500-char lines.
@@ -131,11 +190,21 @@ Entries form a tree via `id` / `parentId`:
 {"type":"compaction","id":"...","parentId":"...","timestamp":"...","summary":"## Goal...","firstKeptEntryId":"...","tokensBefore":12345}
 {"type":"label","id":"...","parentId":"...","timestamp":"...","targetId":"...","label":"..."}
 {"type":"session_info","id":"...","parentId":"...","timestamp":"...","name":"..."}
+{"type":"leaf","id":"...","parentId":"...","timestamp":"...","targetId":"...","previousLeaf":"..."}
 ```
 
-The active branch is leaf → root (reversed to root → leaf). `model_messages` applies the
-latest compaction: `[compaction_message(summary)]` + messages from `firstKeptEntryId` to the
-compaction entry + messages after it. Originals remain in the file.
+The active branch is leaf → root (reversed to root → leaf). `open` replays entries in file
+order: a `leaf` entry sets the active leaf to `targetId` (or `None` when omitted), other
+entries advance it to their own id. `/undo` appends a `leaf` entry pointing at the parent of
+the last user message; `/redo` appends a `leaf` entry pointing at the undone entry's
+`previousLeaf`. `model_messages` applies the latest compaction:
+`[compaction_message(summary)]` + messages from `firstKeptEntryId` to the compaction entry +
+messages after it. Originals remain in the file.
+
+Session summaries carry `updated` (last entry timestamp), `messages`, `preview` (first user
+message, flattened and truncated to 60 chars), `provider`, `model` and `path`. `list_sessions`
+sorts newest-first; `sessions_for_cwd` filters by the header `cwd` for `/sessions`,
+`session list` and the picker.
 
 ## Compaction
 
@@ -153,6 +222,9 @@ compaction entry + messages after it. Originals remain in the file.
   is never persisted.
 - **Overflow:** one forced compaction + retry per user turn; `/compact [instructions]` runs
   the same path manually.
+- **Hook:** `on_compaction` runs after a successful compaction with
+  `{"event","tokens_before","tokens_after","summary"}` on stdin; exit 2 emits an error event
+  but does not undo the compaction.
 
 ## Theme
 
@@ -160,7 +232,7 @@ Blood-red palette: crimson `#DC143C` (`\x1b[38;2;220;20;60m`), arterial `#B22234
 `#8B0000`, ember `#FF6347`, rose `#FFA0AA`, bone `#F5EBE6`, ash `#8C8282`, with 256-colour
 fallbacks (`161`, `124`, `88`, `203`, `217`, `255`, `245`). The banner shows the Caphar
 capybara mascot in crimson with the wordmark and tagline. `--theme plain` emits no ANSI;
-non-TTY stdout disables colour automatically.
+non-TTY stdout disables colour automatically; `/theme` switches at runtime.
 
 ## Build and verify
 

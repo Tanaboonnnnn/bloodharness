@@ -4,16 +4,16 @@
 
 <p align="center">
   <a href="https://blood-lang.org"><img src="https://img.shields.io/badge/language-Blood%200.0.22-b91c1c?style=for-the-badge" alt="Language: Blood 0.0.22"></a>
-  <a href="#testing--verification"><img src="https://img.shields.io/badge/tests-182%20offline-16a34a?style=for-the-badge" alt="Tests: 182 offline"></a>
+  <a href="#testing--verification"><img src="https://img.shields.io/badge/tests-292%20offline-16a34a?style=for-the-badge" alt="Tests: 292 offline"></a>
   <a href="#what-it-is"><img src="https://img.shields.io/badge/pure-Blood-991b1b?style=for-the-badge" alt="Pure Blood"></a>
-  <a href="#token-efficiency--footprint"><img src="https://img.shields.io/badge/overhead-644%20tokens-b22234?style=for-the-badge" alt="Overhead: 644 tokens"></a>
-  <a href="#token-efficiency--footprint"><img src="https://img.shields.io/badge/binary-4.4%20MB-7f1d1d?style=for-the-badge" alt="Binary: 4.4 MB"></a>
-  <a href="#token-efficiency--footprint"><img src="https://img.shields.io/badge/startup-3%20ms-1d4ed8?style=for-the-badge" alt="Startup: ~3 ms"></a>
-  <a href="#token-efficiency--footprint"><img src="https://img.shields.io/badge/RSS-5.5%20MB-1d4ed8?style=for-the-badge" alt="RSS: 5.5 MB"></a>
+  <a href="#token-efficiency--footprint"><img src="https://img.shields.io/badge/overhead-859%20tokens-b22234?style=for-the-badge" alt="Overhead: 859 tokens"></a>
+  <a href="#token-efficiency--footprint"><img src="https://img.shields.io/badge/binary-5.06%20MB-7f1d1d?style=for-the-badge" alt="Binary: 5.06 MB"></a>
+  <a href="#token-efficiency--footprint"><img src="https://img.shields.io/badge/startup-4%20ms-1d4ed8?style=for-the-badge" alt="Startup: ~4 ms"></a>
+  <a href="#token-efficiency--footprint"><img src="https://img.shields.io/badge/RSS-6%20MB-1d4ed8?style=for-the-badge" alt="RSS: 6 MB"></a>
 </p>
 
 ```
-   ▄█▄█▄   ██   ██       bloodharness  v0.1.0
+   ▄█▄█▄   ██   ██       bloodharness  v0.2.0
     ▀█▀  ███████████     Caphar the capybara · arterial coding agent
          ████  ██  █
   ████████████████████▄  type /help for commands, /quit to exit
@@ -31,8 +31,15 @@ and Anthropic-style APIs, supports a real OpenAI Codex (ChatGPT subscription) OA
 ships as one native binary with no runtime dependencies. Every line in this repository is
 Blood: there is no C, Rust, JavaScript or Python in the source tree.
 
-It is built to be **small in every dimension that costs you**: ~644 tokens of harness overhead
-instead of thousands, a few-millisecond start-up, 5.5 MB of RSS, and a frozen prompt prefix so
+v0.2 adds the surfaces that make it a full harness: **skills** (`SKILL.md` discovery and a
+`skill` tool), **markdown custom commands** (`/deploy`, built-in `/init` and `/review`), an
+**MCP stdio client** (`mcp__server__tool`), **shell hooks** (`before_tool`, `after_tool`,
+`before_prompt`, `on_start`, `on_compaction`), **config-defined custom tools**, **subagents**
+(markdown agents plus built-in `general` and `explore`), a **cwd-scoped session picker** with
+undo/redo and session list/export, and a **Windows platform layer** with `install.ps1`.
+
+It is built to be **small in every dimension that costs you**: ~859 tokens of harness overhead
+instead of thousands, a few-millisecond start-up, 6 MB of RSS, and a frozen prompt prefix so
 your input stays in the provider's prompt cache.
 
 ## Screenshot
@@ -40,13 +47,20 @@ your input stays in the provider's prompt cache.
 ![bloodharness REPL running against the scripted mock LLM server](docs/shots/repl.png)
 
 *The interactive REPL on Linux against the scripted mock LLM server (no real API key): the
-Caphar capybara banner, the bordered input box, streaming reply, `read` / `write` / `bash`
-tool lines, the unified diff for the written note, the usage footer and `/context`.*
+Caphar capybara banner, the bordered input box, the context bar, streaming reply, `read` /
+`write` / `bash` tool lines, the unified diff for the written note, the usage footer and
+`/context`.*
 
 ![bloodharness headless exec running against the scripted mock LLM server](docs/shots/exec.png)
 
 *Headless `exec "read README.md"` against the same mock: the four-step tool loop and final
 answer, plain output as scripts see it.*
+
+![bloodharness REPL showing /skills, /agents, /mcp and /sessions](docs/shots/skills.png)
+
+*The v0.2 surfaces in the REPL: `/skills`, `/agents`, `/mcp` and the cwd-scoped `/sessions`
+list, with a skill, a custom command, a markdown agent, a config agent and a mock MCP server
+configured.*
 
 ## Table of contents
 
@@ -59,6 +73,12 @@ answer, plain output as scripts see it.*
 - [Providers & authentication](#providers--authentication)
 - [CLI usage](#cli-usage)
 - [Configuration & file paths](#configuration--file-paths)
+- [Skills](#skills)
+- [Custom commands](#custom-commands)
+- [MCP](#mcp)
+- [Hooks](#hooks)
+- [Custom tools](#custom-tools)
+- [Agents & subagents](#agents--subagents)
 - [Architecture](#architecture)
 - [Testing & verification](#testing--verification)
 - [Limitations & roadmap](#limitations--roadmap)
@@ -73,36 +93,51 @@ back, and persists the conversation. bloodharness does exactly that, in one stat
 - **Three wire protocols, one agent loop.** OpenAI Chat Completions, Anthropic Messages, and
   the OpenAI Responses API for Codex OAuth — each with its own streaming SSE parser and tool
   call format, all feeding the same loop.
-- **Four default tools** — `read`, `bash`, `edit`, `write` — with `grep`, `glob`, `ls` opt-in.
+- **Five default tools** — `read`, `bash`, `edit`, `write`, `subagent` — with `grep`, `glob`,
+  `ls` opt-in, `skill` auto-enabled when skills are advertised, plus MCP tools and
+  config-defined custom tools.
+- **Extensible without code.** Skills (`SKILL.md`), markdown custom commands, MCP stdio
+  servers, shell hooks, custom tools and markdown agents are all discovered from config and
+  project directories; none of them cost prompt tokens until configured.
 - **A real OAuth flow** for ChatGPT/Codex subscriptions: PKCE S256, a localhost callback on
   port 1455 with a pasted-URL fallback, device-code login, token refresh, and a 0600
   `auth.json` store.
-- **Sessions as a JSONL tree** you can continue, resume and fork, with automatic compaction
-  that keeps the conversation inside the model's context window.
+- **Sessions as a JSONL tree** you can continue, resume, fork, undo and redo, with a
+  cwd-scoped numbered picker, `session list`/`session export`, and automatic compaction that
+  keeps the conversation inside the model's context window.
 - **A blood-red terminal theme** with the Caphar capybara mascot, streaming markdown, diff
-  colouring and a usage footer — or `--theme plain` for scripts.
+  colouring, a context bar and a usage footer — or `--theme plain` for scripts.
+- **A Windows platform layer** (`src/platform.blood`, `install.ps1`): WSL2 is the tested path;
+  native Windows builds are experimental.
 
 ## Token efficiency & footprint
 
 Harness overhead is what every request pays before your code or question is even read.
-bloodharness keeps it at **644 tokens** with the default four tools (196 system prompt + 448
+bloodharness keeps it at **859 tokens** with the default five tools (290 system prompt + 569
 tool declarations, measured with the same `chars/4` formula everywhere), against a 1,200-token
-goal:
+soft target:
 
 | Metric | Target | Measured | How it is measured |
 |---|---|---|---|
-| Harness overhead (default 4 tools) | ≤ 1,200 tokens | **644 tokens** (prompt 196 + tools 448) | `./bloodharness stats --json` |
-| Harness overhead (all 7 tools) | — | **1,066 tokens** | `--tools all` then `stats --json` |
-| Binary size | — | **~4.4 MB** (4,549,744 bytes) | `ls -l ./bloodharness` |
-| Startup (`--version`, median) | ≤ 50 ms | **~1.3–4.5 ms** (median of 5 runs) | wall time of `./bloodharness --version` |
-| Peak RSS (headless `exec` vs. a local mock) | ≤ 25 MB | **~5.5 MB** | `wait4` `ru_maxrss` on the `exec` process |
+| Harness overhead (default 5 tools incl. `subagent`) | ≤ 1,200 tokens | **859 tokens** (prompt 290 + tools 569) | `./bloodharness stats --json` at the repo root |
+| Harness overhead (1 skill) | — | **1,095 tokens** (prompt 381 + tools 632 + skills 82, 6 tools) | one `release` skill with a 60-char description |
+| Harness overhead (MCP, 2 mock tools) | — | **1,029 tokens** (prompt 351 + tools 569 + mcp 109, 5 tools) | mock MCP server with `echo` + `add` and instructions |
+| Harness overhead (1 skill + MCP) | — | **1,267 tokens** (prompt 444 + tools 632 + skills 82 + mcp 109, 6 tools) | both configured; the only case over the 1,200 soft target |
+| Harness overhead (`--tools all`, 8 tools) | — | **1,280 tokens** (prompt 347 + tools 933) | `--tools all` then `stats --json` |
+| Binary size | — | **~5.06 MB** (5,063,088 bytes) | `ls -l ./bloodharness` |
+| Startup (`--version`, median) | ≤ 50 ms | **~4 ms** (1.2–4.5 ms across runs, median of 5) | wall time of `./bloodharness --version` |
+| Peak RSS (headless `exec` vs. a local mock) | ≤ 25 MB | **~6 MB** (6.0–6.1 MB) | `wait4` `ru_maxrss` on the `exec` process |
+| Offline tests | — | **292** (debug and `--release`) | `blood test` |
 
 What makes the numbers small:
 
 - **A tiny prompt.** No `<docs>` catalogue, no multi-page instructions. A preamble, the tool
   list, one line of rules per tool, the model and the cwd. Project instructions (`AGENTS.md`)
   are the only addition, and only when present.
-- **Compact tool schemas.** Four tools by default; `grep`, `glob`, `ls` cost tokens only when
+- **Features cost zero tokens until configured.** No skills means no catalog and no `skill`
+  tool; no MCP servers means no `<mcp_instructions>` and no MCP tool schemas; hooks never
+  enter the prompt; custom tools and agents only count when you define them.
+- **Compact tool schemas.** Five tools by default; `grep`, `glob`, `ls` cost tokens only when
   you ask for them with `--tools`.
 - **Prefix freeze.** The system prompt and tool declarations are built once per session and
   stay byte-identical for every request until you change model or provider — so the
@@ -138,31 +173,46 @@ What makes the numbers small:
   - `edit` — exact-match replacements from `edits[{oldText,newText}]`; every `oldText` must
     match exactly once and edits must not overlap; BOM/CRLF preserved; unified diff returned.
   - `write` — creates parent directories, writes atomically, returns a unified diff.
+  - `subagent` — launches a markdown/config agent (built-in `general` or `explore`) in a
+    fresh in-memory session; depth limit 1; see [Agents & subagents](#agents--subagents).
+  - `skill` — auto-enabled when at least one skill is advertised; loads a skill's full body
+    and supporting files; see [Skills](#skills).
   - Opt-in (`--tools grep,glob,ls` or `--tools all`): `grep` (literal/regex, ignoreCase, glob
     filter, 100 matches, 500-char lines, limit up to 1000), `glob` (gitignore-aware walk,
     sorted, 1,000 results), `ls` (sorted, 500 entries).
+  - MCP tools named `mcp__<server>__<tool>` from configured stdio servers; see [MCP](#mcp).
+  - Custom tools from `config.json` `tools` object; see [Custom tools](#custom-tools).
 - **Agent loop** — outer follow-up and inner tool-call loop; read-only tools (`read`, `ls`)
   run in parallel, mutating and search tools sequentially; every tool call always gets a
-  result (unknown tool, invalid arguments, denial, abort included); up to 3 retries with
-  exponential backoff (2 s, 4 s, 8 s) for transient provider errors; one compact-and-retry
-  when the context overflows; `--max-turns` (default 50) per prompt; Ctrl-C aborts a turn
-  without exiting the REPL.
+  result (unknown tool, invalid arguments, denial, abort, hook block included); up to 3
+  retries with exponential backoff (2 s, 4 s, 8 s) for transient provider errors; one
+  compact-and-retry when the context overflows; `--max-turns` (default 50) per prompt; Ctrl-C
+  aborts a turn without exiting the REPL; tool validation enforces the enabled tool set
+  (`tool not enabled: <name>`).
 - **Compaction** — triggers at `contextWindow − 16,384` tokens, cuts back ~20,000 tokens at
   user/assistant boundaries (never in the middle of a tool result), and asks the model for a
   structured summary: Goal, Constraints & Preferences, Progress (Done / In Progress /
   Blocked), Key Decisions, Next Steps, Critical Context, plus read and modified files.
-  `/compact [instructions]` runs it by hand.
+  `/compact [instructions]` runs it by hand; `on_compaction` hooks fire after a successful
+  compaction.
 - **Sessions** — append-only JSONL tree under `~/.local/share/bloodharness/sessions/` with
-  `message`, `model_change`, `compaction`, `label` and `session_info` entries. `--continue`,
-  `--resume <id>`, `--session <id>`, `--fork <id>`.
-- **Permissions** — the interactive REPL asks `y/N/a` before `bash`, `edit` and `write`;
-  `--yolo` allows everything; `--readonly` denies every mutating tool; headless runs
-  auto-approve unless `--readonly` is set.
+  `message`, `model_change`, `compaction`, `label`, `session_info` and `leaf` entries.
+  `--continue`, `--resume [id]`, `--session <id>`, `--fork <id>`; `/undo` and `/redo` persist
+  as `leaf` entries; `session list`/`session export`; sessions are scoped to the folder they
+  were started in, with `--all` / `/sessions --all` as the escape hatch.
+- **Skills, commands, MCP, hooks, custom tools, agents** — see the dedicated sections below.
+- **Permissions** — the interactive REPL asks `y/N/a` before `bash`, `edit`, `write`, MCP
+  tools, custom tools and `subagent`; `--yolo` allows everything; `--readonly` denies every
+  mutating tool; headless runs auto-approve unless `--readonly` is set.
 - **Theme** — crimson/arterial truecolor palette with a 256-colour fallback, the Caphar
-  capybara banner, streaming markdown via `pkg/md`, coloured tool lines, unified diffs and a
-  usage footer (`in · out · cache · ctx · tools`). `--theme plain` disables ANSI.
+  capybara banner, streaming markdown via `pkg/md`, coloured tool lines, unified diffs, a
+  context bar and a usage footer (`in · out · cache · ctx · tools`). `--theme plain` disables
+  ANSI; `/theme` switches at runtime.
 - **Headless modes** — `-p/--print` for the final answer only, `exec` for human-readable
-  streaming, `exec --json` for one JSON event per line.
+  streaming, `exec --json` for one JSON event per line, `exec review` for a working-tree
+  diff review, `init` for generating `AGENTS.md`.
+- **Windows platform layer** — `src/platform.blood` adapts shell, process kill, browser open,
+  temp/config/data dirs and path joins; `install.ps1` installs or builds from source.
 
 ## Install
 
@@ -176,7 +226,7 @@ curl -fsSL https://raw.githubusercontent.com/Tanaboonnnnn/bloodharness/main/inst
 The script downloads the latest release asset (`bloodharness-linux-x86_64`), installs it to
 `${BLOODHARNESS_INSTALL_DIR:-$HOME/.local/bin}/bloodharness`, runs `bloodharness --version`,
 and prints a PATH hint if that directory is not on your PATH. Pin a release with
-`sh install.sh --version v0.1.0`.
+`sh install.sh --version v0.2.0`.
 
 Manual download:
 
@@ -215,7 +265,8 @@ published, otherwise builds from source with
 a PATH hint. Pass `-FromSource` to skip the download, `-Version vX.Y.Z` to pin a release, or
 `-InstallDir DIR` to change the target directory.
 
-On Windows the platform layer keeps the same CLI and tool names but adapts the OS calls:
+On Windows the platform layer (`src/platform.blood`) keeps the same CLI and tool names but
+adapts the OS calls:
 
 - the `bash` tool runs `cmd /C <command>` through `%COMSPEC%` (the tool schema says `cmd /C`
   on Windows; POSIX keeps `bash -c`);
@@ -227,9 +278,11 @@ On Windows the platform layer keeps the same CLI and tool names but adapts the O
 - path joins and relative paths use native `\` separators.
 
 Limitations: native Windows is not tested on real Windows hardware in this repository's
-verification (the platform helpers are unit-tested for both platforms on Linux); Blood's
-`std.sys.Signals` is Linux/macOS only, so the REPL/agent Ctrl-C watcher is inactive on Windows
-and Ctrl-C keeps its default behaviour. WSL2 is the tested path today.
+verification (the platform helpers are unit-tested for both platforms on Linux, and the
+Windows target compiles up to the link step, which needs MSVC/Windows SDK import libraries);
+Blood's `std.sys.Signals` is Linux/macOS only, so the REPL/agent Ctrl-C watcher is inactive
+on Windows and Ctrl-C keeps its default behaviour. No Windows release asset is published yet,
+so `install.ps1` builds from source. WSL2 is the tested path today.
 
 ## Quick start
 
@@ -238,10 +291,10 @@ Working from a source checkout requires Blood 0.0.22 and Clang 16+.
 ```sh
 source ./env.sh                 # toolchain paths on the reference machine
 blood check                     # type/effect check
-blood test                      # offline test suite
+blood test                      # offline test suite (292 tests)
 blood build bloodharness.main -o ./bloodharness
 
-./bloodharness --version        # bloodharness 0.1.0
+./bloodharness --version        # bloodharness 0.2.0
 ./bloodharness stats --json     # harness overhead
 ```
 
@@ -320,14 +373,22 @@ A `--base-url` ending in `/chat/completions`, `/v1/messages` or `/responses` is 
 
 ```text
 bloodharness [options] [command]
-  (none)                    interactive line-mode REPL
+  (none)                    start the interactive REPL
   -p, --print "prompt"      print the final response and exit
-  exec "prompt" [--json]    one prompt headless; --json emits JSONL events on stdout
-  login openai [--device]   OpenAI OAuth login (browser PKCE or device code)
-  logout [provider]         remove stored credentials (all when no provider)
-  models [--json]           list known models for the configured provider
-  stats [--json]            harness overhead measurement
-  --version, -v             print "bloodharness 0.1.0"
+  exec "prompt" [--json]    run one prompt headless (JSONL events with --json)
+  exec review [--json]      review the working tree git diff headless
+  init                      generate AGENTS.md from the repo (built-in /init)
+  login openai [--device]   sign in with OpenAI OAuth (ChatGPT/Codex)
+  logout [provider]         remove stored credentials
+  models [--json]           list known models
+  stats [--json]            report harness overhead tokens
+  session list [--json] [--all]  list saved sessions for this folder (--all: every folder)
+  session export <id> [path]  export a session JSONL to stdout or a file
+  skill list [--json]       list discovered skills
+  agent list [--json]       list discovered agents
+  mcp list [--json]         list configured MCP servers and tool counts
+  mcp test <name>           connect to an MCP server and list its tools
+  --version, -v             print "bloodharness 0.2.0"
   --help, -h                help text
 
 options (before or after the command):
@@ -335,9 +396,12 @@ options (before or after the command):
   --cwd <dir>                                    --max-turns <n>   (default 50)
   --yolo                                         --readonly
   --tools <grep,glob,ls|all|default>             --no-context-files
+  --no-mcp                                       --no-skills
+  --no-commands                                  --no-hooks
   --base-url <url>                               --theme <blood|plain>
-  --continue, -c                                 --resume <id>
+  --continue, -c                                 --resume [id]
   --session <id>                                 --fork <id>
+  --all                                          (with session list)
 ```
 
 Exit codes: `0` on success; `1` for invalid arguments, provider/auth errors, an aborted turn
@@ -366,6 +430,11 @@ or a failed command (the message goes to stderr as `error: <message>`).
 
 `stop` is one of `pending`, `stop`, `length`, `tool_use`, `error`, `aborted`.
 
+`exec review` builds a review prompt from the working-tree diff (staged + unstaged, capped at
+100,000 chars) and runs the same headless loop; it exits 1 with `not a git repository: <cwd>`
+or `no diff to review` when there is nothing to review. `init` resolves the built-in (or a
+custom-overridden) `/init` command and runs it headlessly.
+
 ### Interactive REPL
 
 The banner shows the model, provider, cwd and session id. Type a prompt and press Enter; the
@@ -374,20 +443,52 @@ closes each turn. Ctrl-C clears the line or aborts the running turn; Ctrl-D exit
 
 | Slash command | What it does |
 |---|---|
-| `/help` | list the slash commands |
+| `/help` | list the slash commands and custom commands |
 | `/model [id]` | show or change the model (rebuilds the prompt, records a `model_change`) |
+| `/models [n]` | list models for the provider, or select one by number |
 | `/provider [name]` | show or change the provider |
 | `/new` | start a new session |
-| `/resume <id>` | open an existing session |
+| `/sessions [n\|--all]` | list sessions for this folder (newest first: number, id, updated, messages, cwd, preview) or resume one by number; `--all` lists every folder |
+| `/resume <id\|n>` | resume a session by id or list number (cross-folder ids print a note) |
 | `/fork [entry-id]` | fork the current session (optionally at an entry) |
+| `/undo` | undo the last turn (persists a `leaf` entry) |
+| `/redo` | re-apply the undone turn |
 | `/compact [instructions]` | summarize the conversation now |
 | `/context` | show context usage for the current session |
-| `/export [path]` | write the current transcript to a file |
+| `/stats` | session id, model/provider, turns, tokens, context and overhead split (`prompt · tools · skills · mcp`) |
+| `/theme [blood\|plain]` | show or switch the theme at runtime |
+| `/btw <question>` | one-off side question with no tools, not added to the session |
+| `/tasks` | list subagent tasks in this session with their result summaries |
+| `/diff` | show the working-tree git diff (`git diff HEAD`, truncated at 20,000 chars) |
+| `/skills [id]` | list skills, or load a skill into the next prompt |
+| `/mcp [reload]` | list MCP servers, or re-discover them and rebuild tools/prompt |
+| `/agents [name]` | list agents, or show one agent's details |
+| `/init` | built-in command: analyze the repo and write `AGENTS.md` |
+| `/review` | built-in command: review the current git diff |
+| `/export [path]` | write the current transcript (session JSONL) to a file |
 | `/quit` (alias `/exit`) | leave the REPL |
+| `/<custom>` | any markdown command from the commands directories (see [Custom commands](#custom-commands)) |
 
 Approval prompt for mutating tools: `allow <tool>? [y/N/a]` — `y` allows once, `a` allows
 everything for the session, anything else denies (the model receives a denial result and can
 continue).
+
+### Session picker
+
+Sessions are scoped to the folder they were started in (the header `cwd`). `--resume` with no
+id, or `--continue` when the current folder has no session yet, opens a numbered picker in
+the interactive REPL:
+
+```text
+  1. demo-repl  2026-12-25T14:18:01Z  8 messages  /work  go
+  2. 20261225-141757-450f57  2026-12-25T14:17:57Z  6 messages  /work  go
+> 1
+```
+
+`/sessions` and `session list` show the same list; `/sessions --all` and
+`session list --all` include every folder. `/resume <id>` and `--resume <id>` open any
+session by id. In non-interactive modes (`-p`, `exec`) the picker prints the list to stderr
+and exits 1 with `session picker requires an interactive terminal; pass --resume <id>`.
 
 ## Configuration & file paths
 
@@ -395,14 +496,67 @@ continue).
 |---|---|
 | `~/.config/bloodharness/config.json` (`$XDG_CONFIG_HOME`) | optional default settings; CLI flags override |
 | `~/.config/bloodharness/auth.json` (`$XDG_CONFIG_HOME`, mode 0600) | credentials keyed by provider id |
+| `~/.config/bloodharness/skills/` | global skills (`<id>.md` or `<id>/SKILL.md`) |
+| `~/.config/bloodharness/commands/` | global markdown custom commands |
+| `~/.config/bloodharness/agents/` | global markdown agents |
 | `~/.local/share/bloodharness/sessions/<id>.jsonl` (`$XDG_DATA_HOME`) | session trees |
 
 On Windows, when `XDG_CONFIG_HOME`/`XDG_DATA_HOME` are unset, config and `auth.json` live
 under `%APPDATA%\bloodharness` and sessions under `%LOCALAPPDATA%\bloodharness`.
 
 `config.json` accepts camelCase fields matching the flags: `provider`, `model`, `maxTurns`,
-`tools` (array of names), `baseUrl`, `theme`, `contextWindow`, `maxTokens`, `temperature`,
-`yolo`, `readonly`, `noContextFiles`. A missing or malformed file falls back to defaults.
+`tools`, `baseUrl`, `theme`, `contextWindow`, `maxTokens`, `temperature`, `yolo`, `readonly`,
+`noContextFiles`, `noSkills`, `noCommands`, `noHooks`, plus the `mcp`, `hooks` and `agents`
+objects described below. Provider selection is top-level (`provider`, `model`, `baseUrl`);
+credentials live in `auth.json` or the environment. A missing or malformed file falls back to
+defaults.
+
+`tools` is dual-purpose: an **array** of names is the built-in tool list (the v0.1 shape),
+while an **object** defines custom tools (see [Custom tools](#custom-tools)).
+
+```json
+{
+  "provider": "openai",
+  "model": "gpt-5.2",
+  "theme": "blood",
+  "tools": ["read", "bash", "edit", "write", "grep"],
+  "mcp": {
+    "enabled": true,
+    "timeout": { "startup_ms": 30000, "catalog_ms": 30000, "exec_ms": 600000 },
+    "servers": {
+      "mock": {
+        "command": ["python3", "/path/to/mock_mcp_server.py"],
+        "env": { "MOCK_MCP_TOKEN": "{env:TEST_TOKEN}" },
+        "cwd": "/tmp",
+        "disabled": false,
+        "timeout_ms": 30000
+      }
+    }
+  },
+  "hooks": {
+    "before_tool": [
+      { "match": "bash|write|edit|mcp__*", "command": "echo 'blocked' >&2; exit 2", "timeout_ms": 5000 }
+    ],
+    "after_tool": [{ "match": "bash", "command": "echo 'ran: '$(cat)" }],
+    "before_prompt": [{ "command": "echo prompt-check >&2; exit 0" }],
+    "on_start": [{ "command": "echo started > on_start.txt" }],
+    "on_compaction": [{ "command": "echo compacted" }]
+  },
+  "agents": {
+    "reviewer": {
+      "description": "Reviews code",
+      "mode": "subagent",
+      "model": "anthropic/claude-sonnet-4-5",
+      "permissions": { "allow": ["read", "grep"], "deny": ["bash"] },
+      "steps": 8,
+      "prompt": "You review code carefully."
+    }
+  }
+}
+```
+
+Note: the `mcp` sub-object uses snake_case keys (`timeout_ms`, `startup_ms`, `catalog_ms`,
+`exec_ms`), while top-level `config.json` fields are camelCase.
 
 `auth.json` shape:
 
@@ -428,17 +582,269 @@ Project context: `AGENTS.override.md`, `AGENTS.md` or `CLAUDE.md` found in the a
 directory and the cwd ancestors (root → cwd) are wrapped in `<project_instructions>` and
 appended to the system prompt. Pass `--no-context-files` to skip discovery.
 
+Feature switches: `--no-mcp`, `--no-skills`, `--no-commands`, `--no-hooks` (or
+`mcp.enabled: false`, `noSkills`, `noCommands`, `noHooks` in `config.json`) disable the
+corresponding discovery and tools for a run. Malformed `mcp`/`hooks`/`tools`/`agents` config
+entries are reported on stderr (`mcp config:`, `hooks config:`, `tools config:`,
+`agents config:`) and skipped.
+
+## Skills
+
+A skill is a markdown file with YAML frontmatter that the model can load on demand. Skills
+are discovered from these roots, low → high precedence (later roots override earlier ones by
+id):
+
+1. `~/.config/bloodharness/skills` (`$XDG_CONFIG_HOME`)
+2. `~/.agents/skills`
+3. `<cwd>/.agents/skills`
+4. `.bloodharness/skills` in the cwd and its ancestors, farthest ancestor first (up to 6
+   levels; hidden directories and `node_modules` are skipped)
+
+Both forms are supported: flat `<root>/<id>.md` and nested `<root>/<id>/SKILL.md`. Grouped
+directories (`teams/release/SKILL.md`) are scanned recursively and the id is the leaf
+directory name (`release`); a directory containing `SKILL.md` is one skill and is not
+recursed into.
+
+```markdown
+---
+name: Release
+description: Cut a release with checks and notes
+---
+# Release
+
+1. Run the full test suite.
+2. Tag the release and publish notes.
+```
+
+Frontmatter keys: `name`, `description`, and `disable-model-invocation: true` (hides the skill
+from the model catalog while keeping it available to `/skills`). Quoted values and folded
+(`>`) / literal (`|`) block scalars are supported.
+
+- **Catalog:** when at least one skill is advertised (non-empty description, not hidden), the
+  system prompt gets an `<available_skills>` section (descriptions capped at 200 chars) and
+  the `skill` tool is enabled automatically. With no advertised skills, neither is emitted
+  (0 tokens).
+- **`skill` tool:** `{"id": "<skill-id>"}` loads the full body (never truncated) wrapped in
+  `<skill_content name="...">`, plus the skill's base directory and up to 10 supporting files
+  under the skill directory. It is read-only and needs no approval.
+- **`/skills`** lists discovered skills (id, name, description, `[hidden]` /
+  `[no description]` flags); **`/skills <id>`** loads the skill and prepends it to the next
+  non-slash prompt.
+- **CLI:** `bloodharness skill list [--json]` prints discovered skills; `--no-skills` errors
+  `skills are disabled`.
+
+## Custom commands
+
+Markdown files in `~/.config/bloodharness/commands/<name>.md` and
+`<cwd>/.bloodharness/commands/<name>.md` become slash commands. Nested paths become
+namespaced names (`team/review` → `/team/review`); project commands override global ones;
+hidden entries and `node_modules` are skipped.
+
+```markdown
+---
+description: Deploy the app
+model: gpt-5.2
+---
+Deploy the app to $ARGUMENTS now.
+```
+
+- Frontmatter: `description` (shown in `/help`), `model` (optional model override for the
+  turn; updates the model and appends a `model_change` entry).
+- The trimmed body is the prompt template. `$ARGUMENTS` expands to all arguments; `$1`..`$N`
+  expand positionally with quoted-group splitting (the highest referenced index consumes the
+  remaining tokens; missing positionals are empty). When no placeholder is present, non-empty
+  arguments are appended after a blank line.
+- `` !`shell` `` blocks run via `bash -c` in the project cwd after argument expansion and
+  their stdout is inserted (trailing newlines trimmed; a non-zero exit with empty stdout
+  inserts `[shell exited with code N]`; spawn failure inserts `[shell error: ...]`).
+- Built-in commands `/init` (analyze the repo and write `AGENTS.md`) and `/review` (review
+  the current git diff) are always available; custom commands with the same name override
+  them. `--no-commands` (or `noCommands: true`) disables custom commands and the built-ins.
+- Custom commands dispatch before built-ins, so a custom command can override `/help`,
+  `/quit`, etc.
+
+## MCP
+
+bloodharness is an MCP **client** over stdio: newline-delimited JSON-RPC 2.0, protocol
+version `2025-06-18`. For each configured server it performs `initialize` →
+`notifications/initialized` → `tools/list` (paginated, up to 100 pages) and exposes the
+server's tools as `mcp__<server>__<tool>` (non-alphanumeric characters become `_`; collisions
+get `_2`, `_3` suffixes). Tool schemas are passed through as-is; missing or non-object schemas
+default to `{"type":"object","properties":{}}`.
+
+```json
+{
+  "mcp": {
+    "enabled": true,
+    "timeout": { "startup_ms": 30000, "catalog_ms": 30000, "exec_ms": 600000 },
+    "servers": {
+      "mock": {
+        "command": ["python3", "/path/to/mock_mcp_server.py"],
+        "env": { "MOCK_MCP_TOKEN": "{env:TEST_TOKEN}" },
+        "cwd": "/tmp",
+        "disabled": false,
+        "timeout_ms": 30000
+      }
+    }
+  }
+}
+```
+
+- `command` is an argv array (a bare string is accepted as a one-element argv). `env` (alias
+  `environment`) inherits the parent environment and applies overrides; `{env:NAME}` is
+  substituted only when it is the whole value, and a missing variable fails that server with
+  a config error. `cwd` sets the child's working directory. `disabled: true` skips the server.
+- `timeout_ms` (or numeric `timeout`) overrides `startup_ms` and `catalog_ms` for that
+  server; `exec_ms` is global (default 10 minutes). Each read/write exchange gets the full
+  timeout, bounded by a child backstop of startup + catalog + exec + 5 s.
+- **Fresh server per tool call.** Each `mcp__...` call spawns the server, runs
+  initialize → initialized → tools/list → tools/call, and closes it (close stdin → 2 s grace
+  → SIGTERM → 2 s → kill the process group). This keeps at most one child alive at a time on
+  small machines, but means stateful MCP servers do not retain session state across calls and
+  each call pays server startup.
+- **Permissions:** MCP tools require approval like `bash`/`edit`/`write` (`--yolo` allows,
+  `--readonly` denies with `read-only mode: <name> is disabled`). `--no-mcp` or
+  `mcp.enabled: false` disables discovery, tools and the prompt section, and refuses
+  execution (`MCP is disabled`).
+- **Prompt:** when MCP tools or instructions exist, the system prompt gets an
+  `<mcp_instructions>` section with a pointer line and `<server name="...">instructions</server>`
+  for servers that return instructions. With no MCP entries the section is omitted (0 tokens).
+- **CLI:** `mcp list [--json]` prints `name  status  N tools  (error)` (JSON array of
+  `{name,status,disabled,tool_count,tools,error,command}`); `mcp list` exits 0 even when a
+  server reports an error (status/error are in the output). `mcp test <name>` connects to one
+  server and prints protocol, instructions and tools (exit 0/1). `mcp` with no subcommand is
+  `mcp list`.
+- **REPL:** `/mcp` lists configured servers with status/tool counts; `/mcp reload` re-runs
+  discovery and rebuilds the enabled tools, tool specs and system prompt.
+
+## Hooks
+
+Shell hooks run at five points in the agent lifecycle. Configure them under `hooks` in
+`config.json`; each entry is `{ "match": "<pattern>", "command": "<shell>", "timeout_ms": 5000,
+"disabled": false }` or a bare command string (shorthand for `match: "*"`).
+
+| Event | When | Payload on stdin |
+|---|---|---|
+| `before_tool` | before every tool call (before approval/execution) | `{"event","tool","arguments"}` |
+| `after_tool` | after every tool call (including parallel `read`/`ls` and `subagent`) | `{"event","tool","arguments"}` |
+| `before_prompt` | at the start of each turn, before the user message is appended | `{"event","prompt"}` |
+| `on_start` | at REPL/`-p`/`exec` startup | `{"event","cwd"}` |
+| `on_compaction` | after a successful compaction | `{"event","tokens_before","tokens_after","summary"}` |
+
+- Commands run via `bash -c` in the project cwd with the inherited environment plus
+  `BLOODHOOK_EVENT`, `BLOODHOOK_TOOL` and `BLOODHOOK_ARGS` (tool hooks).
+- `match` supports regex, glob and mixed patterns such as `bash|write|edit|mcp__*`; empty or
+  `*` matches all tools.
+- **Exit codes:** `0` passes; `after_tool` stdout is appended to the tool result as
+  `\n<annotation>` (stdout from `before_prompt`/`on_start`/`on_compaction` is ignored). Exit
+  `2` blocks with the trimmed stderr as the error message. Any other exit code, a spawn
+  failure or a timeout (default 5 s, `timeout_ms` override) fails open (passes).
+- `before_tool` blocks before approval/execution (the model gets the stderr message as an
+  error result). `after_tool` exit 2 turns the result into an error while preserving
+  diff/read_files/modified_files. `before_prompt` exit 2 emits an error and ends the turn
+  without appending the user message. `on_start` exit 2 aborts startup with exit 1.
+  `on_compaction` exit 2 emits an error but does not undo the compaction.
+- `--no-hooks` (or `noHooks: true`) disables hooks for the run. Hooks never cost prompt
+  tokens.
+
+## Custom tools
+
+Define tools in the `tools` object of `config.json` (an array keeps the v0.1 built-in tool
+list shape):
+
+```json
+{
+  "tools": {
+    "deploy": {
+      "description": "Deploy the app",
+      "parameters": {
+        "type": "object",
+        "properties": { "env": { "type": "string" } },
+        "required": ["env"]
+      },
+      "command": ["bash", "-c", "printf 'deployed:%s' \"$(cat)\""],
+      "timeout_ms": 120000
+    }
+  }
+}
+```
+
+- `description` and `parameters` (JSON schema; defaults to
+  `{"type":"object","properties":{}}`) become the tool spec. `command` is an argv array (a
+  string is accepted as one element); `timeout_ms` defaults to 120 s.
+- Names must not collide with built-ins (`read`, `bash`, `edit`, `write`, `grep`, `glob`,
+  `ls`, `skill`, `subagent`), start with `mcp__`, contain invalid characters, or duplicate
+  another custom tool; errors are reported on stderr (`tools config: ...`).
+- Execution writes the arguments JSON to stdin and sets `BLOODTOOL_NAME` and
+  `BLOODTOOL_ARGS`. Stdout is the tool result (trailing newlines trimmed; empty becomes
+  `(no output)`); a non-zero exit is an error with stderr/stdout and
+  `Command exited with code N`; a timeout is an error.
+- Basic schema validation checks `required` and top-level property types (`string`,
+  `integer`, `number`, `boolean`, `array`, `object`).
+- Permissions match `bash`: approval is required unless `--yolo`; `--readonly` denies
+  (`read-only mode: <name> is disabled`). Custom tool schemas are counted in `tools_*` in
+  `stats --json`.
+
+## Agents & subagents
+
+Agents are markdown files (or `agents` entries in `config.json`) that the `subagent` tool can
+launch. Discovery: `~/.config/bloodharness/agents/<name>.md` and
+`<cwd>/.bloodharness/agents/<name>.md`; project overrides global, markdown overrides config
+and built-ins. Two built-ins always exist: `general` (all parent tools, no nested subagents)
+and `explore` (read-only: `read`, `grep`, `glob`, `ls`).
+
+```markdown
+---
+description: Reviews diffs carefully
+mode: subagent
+model: anthropic/claude-sonnet-4-5
+steps: 8
+permissions:
+  allow: read, grep
+  deny: bash, mcp__*
+---
+You review code carefully and report concrete findings.
+```
+
+- Frontmatter: `description`, `mode: subagent|primary` (default `subagent`; primary-mode
+  agents cannot be launched as subagents), `model` (`provider/model` or a model id), `steps`
+  (max turns for the child), `permissions`, optional `name`; the body is the system prompt.
+- `permissions` accepts inline lists (`allow: read, grep`), JSON-style lists (`[a, b]`),
+  block `- item` lists, nested `allow:`/`deny:`, and `!name`/`-name` deny entries. Deny wins;
+  an empty allow list means all parent tools; allowed built-in tools are added even if the
+  parent did not enable them (so `explore` always gets `read`/`grep`/`glob`/`ls`). `subagent`
+  is always removed from child tools.
+- The `subagent` tool takes `{ "agent": "<name>", "description": "<short task>", "prompt":
+  "<task>" }`. It runs synchronously in a fresh in-memory session with the parent's provider
+  (or the agent's model/provider override), the agent's system prompt, filtered tools, and
+  inherited hooks/custom tools/agents. The result is the child's final text plus
+  `[subagent <name>: N turns, X in / Y out / Z total tokens]`; child errors/aborts set
+  `is_error`.
+- **Depth limit 1:** a subagent cannot launch another subagent (`subagent depth limit
+  reached (1)`). Tool validation also enforces the enabled tool set (`tool not enabled:
+  <name>`), so a restricted child cannot call a tool it was not given.
+- `subagent` is enabled by default (the fifth default tool). The prompt gets an `<agents>`
+  section only when `subagent` is enabled (~9 tokens per agent description, capped at 200
+  chars).
+- **REPL:** `/agents` lists agents; `/agents <name>` shows mode, description, model, steps,
+  allow/deny and system prompt. **CLI:** `agent list [--json]`.
+
 ## Architecture
 
 ```mermaid
 flowchart TD
     CLI["CLI args / stdin"] --> CFG["config: flags + config.json + paths"]
     CFG --> MAIN["main: version / help / stats / dispatch"]
-    MAIN --> MODE["cli / repl: print · exec · login · logout · models · REPL"]
-    MODE --> PROMPT["prompt: frozen system prompt + AGENTS.md"]
-    MODE --> TOOLS["tools: schemas + execute"]
-    MODE --> SESS["session: JSONL tree, active branch, fork"]
-    MODE --> AGENT["agent.run_turn: loop, retries, compaction, permissions"]
+    MAIN --> MODE["cli / repl: print · exec · review · init · login · logout · models · session · skill · agent · mcp · REPL"]
+    MODE --> PROMPT["prompt: frozen system prompt + AGENTS.md + skills catalog + MCP instructions + agents"]
+    MODE --> TOOLS["tools: built-in + skill + subagent + MCP + custom tools"]
+    MODE --> SESS["session: JSONL tree, active branch, leaf undo/redo, fork, picker"]
+    MODE --> AGENT["agent.run_turn: loop, retries, compaction, permissions, hooks, subagents"]
+    MODE --> SKILLS["skills: SKILL.md discovery, catalog, loader"]
+    MODE --> CMDS["commands: markdown commands, expansion, /init /review"]
+    MODE --> MCP["mcp: stdio JSON-RPC client, tool discovery, execute"]
+    MODE --> HOOKS["hooks: before/after tool, prompt, start, compaction"]
+    MODE --> AGENTS["agents: markdown/config agents, permissions, filtering"]
     AGENT --> CTX["context: token estimate, cut, summary"]
     AGENT --> PROV["provider: HttpProvider.stream"]
     PROV --> AUTH["auth: auth.json → env → OAuth refresh"]
@@ -451,6 +857,12 @@ flowchart TD
     STREAM --> AGENT
     AGENT --> TOOLS
     AGENT --> SESS
+    AGENT --> HOOKS
+    AGENT --> AGENTS
+    TOOLS --> MCP
+    TOOLS --> SKILLS
+    TOOLS --> HOOKS
+    CFG --> PLATFORM["platform: host OS, paths, shell, taskkill, browser, dirs"]
     MODE --> THEME["theme: blood-red palette, mascot, diffs, markdown"]
 ```
 
@@ -461,31 +873,37 @@ session format and compaction rules.
 
 | Module | Role |
 |---|---|
-| `main` (`namespace bloodharness`) | entry point, `--version`, `--help`, `stats --json`, `provide` block |
-| `config` | CLI parsing, `config.json`, paths, model catalog, defaults |
-| `types` | transcript blocks, usage, stop reasons, provider errors, wire requests |
-| `prompt` | system prompt sections, AGENTS.md discovery |
-| `tools` | tool schemas, validation, execution, truncation, permissions |
+| `main` (`namespace bloodharness`) | entry point, `--version`, `--help`, `stats --json`, MCP discovery/injection, `provide` block |
+| `config` | CLI parsing, `config.json`, paths, model catalog, defaults, feature switches |
+| `types` | transcript blocks, usage, stop reasons, provider errors, wire requests, `VERSION` |
+| `platform` | host OS detection, path joins, shell command, taskkill, browser open, temp/config/data dirs |
+| `prompt` | system prompt sections, AGENTS.md discovery, skills catalog, MCP instructions, agents section |
+| `tools` | tool schemas, validation, execution, truncation, permissions, custom tools, MCP routing |
+| `skills` | `SKILL.md` discovery, frontmatter, catalog, supporting files, body loader |
+| `commands` | markdown custom commands, template expansion, shell injection, built-in `/init` `/review` |
+| `mcp` | MCP config, JSON-RPC framing, stdio transport, tool naming, discovery, execution |
+| `hooks` | hook config, tool matching, payloads, process capture, exit-code semantics |
+| `agents` | markdown/config agents, built-ins, permissions, tool filtering |
 | `provider` | `Provider` service, `StubProvider`, `HttpProvider` (HTTP + SSE + auth) |
 | `wire_openai` | Chat Completions request builder + SSE parser |
 | `wire_anthropic` | Messages request builder + SSE parser |
 | `wire_codex` | Responses (Codex) request builder + SSE parser |
 | `oauth` | PKCE, authorize URL, callback parsing, JWT account id, token exchange/refresh, device flow, callback app |
 | `auth` | `auth.json` store (0600), credential resolution, login/logout, refresh under lock |
-| `session` | JSONL tree store, active branch, compaction replay, fork, list/latest |
+| `session` | JSONL tree store, active branch, leaf undo/redo, compaction replay, fork, list/latest, cwd scoping |
 | `context` | token estimation, compaction trigger, cut boundaries, summary prompt + call |
-| `agent` | outer/inner loop, retries, overflow recovery, tool execution, permissions, abort, events |
+| `agent` | outer/inner loop, retries, overflow recovery, tool execution, permissions, hooks, subagents, abort, events |
 | `theme` | blood-red palette, Caphar mascot, diff lines, streaming markdown, usage footer |
-| `repl` | interactive line-mode REPL, slash commands, streaming display |
-| `cli` | `-p/--print`, `exec [--json]`, `login`, `logout`, `models` |
-| `stats` | `chars/4` token estimate and `stats --json` |
+| `repl` | interactive line-mode REPL, slash commands, session picker, streaming display |
+| `cli` | `-p/--print`, `exec [--json]`, `exec review`, `init`, `login`, `logout`, `models`, `session`, `skill`, `agent`, `mcp` |
+| `stats` | `chars/4` token estimate and `stats --json` (prompt, tools, MCP, skills split) |
 
 ## Testing & verification
 
 The test suite is fully offline: providers are exercised through `StubProvider`, the
 in-process loopback `http.App` test server and `http.Client.Stub`, filesystem needs through
 `MemFs`/`TempDir`, and time/randomness through Blood's test layers. No network, no real API
-keys. `blood test` runs **182 tests** (all passing in both debug and `--release` builds).
+keys. `blood test` runs **292 tests** (all passing in both debug and `--release` builds).
 
 ```sh
 source ./env.sh
@@ -503,11 +921,14 @@ Seam checks worth knowing:
   tests match.
 - `HttpProvider`, `oauth` browser login and the CLI integration tests spin up ephemeral
   in-process servers on loopback ports and stop them before returning.
+- MCP tests use an injected exchange closure (no child process); hooks/custom tools have
+  offline `_with` tests plus real-bash tests under `SystemProcess` + `TempDir`.
 - `./bloodharness stats --json` is the canonical overhead check
-  (`overhead_tokens <= 1200`).
+  (`overhead_tokens <= 1200` for the default configuration).
 
 End-to-end demo: [docs/demo.md](docs/demo.md) records the headless flow for all three
-providers, `exec --json`, `-p`, the interactive REPL and the footprint measurements against a
+providers, `exec --json`, `-p`, the interactive REPL, the v0.2 feature walkthrough (skills,
+MCP, hooks, custom tools, subagents, session picker) and the footprint measurements against a
 local scripted mock server. Blood language gotchas we hit building this are collected in
 [docs/field-guide.md](docs/field-guide.md).
 
@@ -515,9 +936,12 @@ local scripted mock server. Blood language gotchas we hit building this are coll
 
 - **Line-mode REPL, not a full-screen TUI.** The prompt, streaming output and slash commands
   run in a plain terminal with ANSI colour; there are no panes or mouse support.
-- **No MCP client yet.** Tools are the built-in file/shell set; an MCP bridge over stdio is
-  the natural next step.
-- **No subagents or plan mode.** One agent loop, one session, one model at a time.
+- **MCP servers are spawned per tool call.** Stateful MCP servers do not retain session state
+  across calls, and each call pays server startup; at most one child is alive at a time.
+- **Overhead with a skill and MCP both configured is 1,267 tokens**, above the 1,200 soft
+  target; the default (859), skill-only (1,095) and MCP-only (1,029) configurations are under.
+- **Subagents are synchronous and depth-1.** A child runs to completion before the parent
+  continues; nested subagents are refused.
 - **Compaction is LLM-summarized.** The summary is only persisted when the model returns a
   complete, non-empty summary; a failed summary leaves the original context intact.
 - **In parallel tool execution, `read` and `ls` are the parallel ones.** `grep`, `glob` and
@@ -527,6 +951,9 @@ local scripted mock server. Blood language gotchas we hit building this are coll
 - **Codex OAuth uses the public CLI client id** and the fixed `auth.openai.com` /
   `chatgpt.com` endpoints; for a local mock, seed `auth.json` with a fresh credential and
   override the base URL with `--base-url`.
+- **Native Windows is experimental and untested on real Windows hardware.** WSL2 is the
+  tested path; no Windows release asset is published yet, so `install.ps1` builds from
+  source.
 
 ## Credits
 

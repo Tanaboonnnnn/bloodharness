@@ -61,20 +61,20 @@ Recorded 2026-12-25 with `run_demo.sh ./bloodharness` against the scripted mock 
 
 ```text
 # bloodharness demo transcript
-# date: 2026-12-25T14:07:37Z
+# date: 2026-12-25T14:18:30Z
 # binary: /home/tian-proxy/blood-harness/bloodharness
-# mock: http://127.0.0.1:8765 (scripted: read README.md -> write .blood/mock-demo.md -> bash wc -l -> final text)
+# mock: http://127.0.0.1:43541 (scripted: read README.md -> write .blood/mock-demo.md -> bash wc -l -> final text)
 
 == 1. version and harness overhead ==
 $ /home/tian-proxy/blood-harness/bloodharness --version
-bloodharness 0.1.0
+bloodharness 0.2.0
 [exit 0]
 $ /home/tian-proxy/blood-harness/bloodharness stats --json
 {"overhead_tokens":859,"prompt_bytes":1159,"prompt_tokens":290,"tools_bytes":2273,"tools_tokens":569,"tool_count":5,"mcp_tools_bytes":0,"mcp_tools_tokens":0,"mcp_tool_count":0,"skills_bytes":0,"skills_tokens":0,"skill_count":0,"estimate":"chars/4"}
 [exit 0]
 
 == 2. OpenAI-compatible provider (POST /v1/chat/completions) ==
-$ /home/tian-proxy/blood-harness/bloodharness --provider openai --model mock-model --base-url http://127.0.0.1:8765/v1 --yolo --no-context-files exec read README.md
+$ /home/tian-proxy/blood-harness/bloodharness --provider openai --model mock-model --base-url http://127.0.0.1:43541/v1 --yolo --no-context-files exec read README.md
 I will start by reading README.md to see what this project does.
   ● read README.md
   ✓ read 1	# bloodharness demo
@@ -94,7 +94,7 @@ Now I will verify the note with a shell command.
   ✓ bash 5 .blood/mock-demo.md
 Done. I read README.md, wrote a short note to .blood/mock-demo.md, and verified it with bash.
 [exit 0]
-$ /home/tian-proxy/blood-harness/bloodharness --provider openai --model mock-model --base-url http://127.0.0.1:8765/v1 --yolo --no-context-files exec read README.md --json
+$ /home/tian-proxy/blood-harness/bloodharness --provider openai --model mock-model --base-url http://127.0.0.1:43541/v1 --yolo --no-context-files exec read README.md --json
 {"type":"turn_start","turn":1}
 {"type":"text_delta","text":"I will start b"}
 {"type":"text_delta","text":"y reading READ"}
@@ -136,7 +136,7 @@ $ /home/tian-proxy/blood-harness/bloodharness --provider openai --model mock-mod
 [exit 0]
 
 == 3. Anthropic Messages provider (POST /v1/messages) ==
-$ /home/tian-proxy/blood-harness/bloodharness --provider anthropic --model mock-claude --base-url http://127.0.0.1:8765 --yolo --no-context-files exec read README.md
+$ /home/tian-proxy/blood-harness/bloodharness --provider anthropic --model mock-claude --base-url http://127.0.0.1:43541 --yolo --no-context-files exec read README.md
 I will start by reading README.md to see what this project does.
   ● read README.md
   ✓ read 1	# bloodharness demo
@@ -150,7 +150,7 @@ Done. I read README.md, wrote a short note to .blood/mock-demo.md, and verified 
 [exit 0]
 
 == 4. OpenAI Codex provider via OAuth credential (POST /responses) ==
-$ /home/tian-proxy/blood-harness/bloodharness --provider openai-codex --model gpt-5.3-codex --base-url http://127.0.0.1:8765 --yolo --no-context-files exec read README.md
+$ /home/tian-proxy/blood-harness/bloodharness --provider openai-codex --model gpt-5.3-codex --base-url http://127.0.0.1:43541 --yolo --no-context-files exec read README.md
 I will start by reading README.md to see what this project does.
   ● read README.md
   ✓ read 1	# bloodharness demo
@@ -164,7 +164,7 @@ Done. I read README.md, wrote a short note to .blood/mock-demo.md, and verified 
 [exit 0]
 
 == 5. -p/--print: final text only ==
-$ /home/tian-proxy/blood-harness/bloodharness --provider openai --model mock-model --base-url http://127.0.0.1:8765/v1 --yolo --no-context-files -p hello
+$ /home/tian-proxy/blood-harness/bloodharness --provider openai --model mock-model --base-url http://127.0.0.1:43541/v1 --yolo --no-context-files -p hello
   ● read README.md
   ✓ read 1	# bloodharness demo
   ● write .blood/mock-demo.md
@@ -175,8 +175,8 @@ Done. I read README.md, wrote a short note to .blood/mock-demo.md, and verified 
 [exit 0]
 
 == 6. interactive REPL over stdin (turn, /context, /compact, /quit) ==
-$ /home/tian-proxy/blood-harness/bloodharness --provider openai --model mock-model --base-url http://127.0.0.1:8765/v1 --yolo --no-context-files --theme plain --session demo-interactive < repl-input.txt
-   ▄█▄█▄   ██   ██       bloodharness  v0.1.0
+$ /home/tian-proxy/blood-harness/bloodharness --provider openai --model mock-model --base-url http://127.0.0.1:43541/v1 --yolo --no-context-files --theme plain --session demo-interactive < repl-input.txt
+   ▄█▄█▄   ██   ██       bloodharness  v0.2.0
     ▀█▀  ███████████     Caphar the capybara · arterial coding agent
          ████  ██  █     
   ████████████████████▄  type /help for commands, /quit to exit
@@ -188,7 +188,7 @@ $ /home/tian-proxy/blood-harness/bloodharness --provider openai --model mock-mod
    ██  ██  ██  ██        
 
   model:   mock-model (openai)
-  cwd:     /tmp/bloodharness-demo-fl2vH8
+  cwd:     /tmp/bloodharness-demo-TwUrjc
   session: demo-interactive
 > I will start by reading README.md to see what this project does.
   ● read README.md
@@ -207,7 +207,7 @@ in 196 · out 38 · cache 1100 · ctx █░░░░░░░░░░░░░
 
 == 7. measurements ==
 $ python3 measure_startup.py /home/tian-proxy/blood-harness/bloodharness
-startup_ms median=1.26 min=1.22 max=1.35 runs=5 binary_bytes=5063088 binary_kb=4944 version='bloodharness 0.1.0'
+startup_ms median=1.17 min=1.15 max=1.22 runs=5 binary_bytes=5063088 binary_kb=4944 version='bloodharness 0.2.0'
 goal<=50ms OK
 [exit 0]
 $ bash measure_rss.sh /home/tian-proxy/blood-harness/bloodharness
@@ -233,7 +233,7 @@ exit=0 peak_rss_mb=6.0
 [exit 0]
 
 == 8. mock server log ==
-24 requests logged in /tmp/bloodharness-demo-fl2vH8/requests.jsonl
+24 requests logged in /tmp/bloodharness-demo-TwUrjc/requests.jsonl
 #1 POST /v1/chat/completions provider=openai step=0 tool=read text='I will start by reading README.md to see what th'
 #2 POST /v1/chat/completions provider=openai step=1 tool=write text='The README describes a pure-Blood coding-agent h'
 #3 POST /v1/chat/completions provider=openai step=2 tool=bash text='Now I will verify the note with a shell command.'
@@ -263,6 +263,217 @@ exit=0 peak_rss_mb=6.0
 ```
 
 <!-- DEMO-TRANSCRIPT-END -->
+
+## v0.2 feature walkthrough
+
+The transcript above exercises the v0.1 core (three providers, `exec --json`, `-p`, REPL,
+measurements). The v0.2 surfaces are exercised against the same scripted mock LLM plus a
+small mock MCP stdio server (kept outside this repository, like `mock_llm.py`). The sandbox
+config used below:
+
+```json
+{
+  "mcp": {
+    "servers": {
+      "mock": {
+        "command": ["python3", "/path/to/mock_mcp_server.py"],
+        "env": { "MOCK_MCP_TOKEN": "{env:TEST_TOKEN}" }
+      }
+    }
+  },
+  "hooks": {
+    "before_tool": [{ "match": "bash", "command": "echo 'bash blocked by hook' >&2; exit 2" }],
+    "after_tool": [{ "match": "deploy", "command": "echo 'hook annotated'" }],
+    "on_start": [{ "command": "echo started > on_start.txt" }]
+  },
+  "tools": {
+    "deploy": {
+      "description": "Deploy the app",
+      "parameters": {
+        "type": "object",
+        "properties": { "env": { "type": "string" } },
+        "required": ["env"]
+      },
+      "command": ["bash", "-c", "printf 'deployed:%s' \"$(cat)\""]
+    }
+  },
+  "agents": {
+    "reviewer": {
+      "description": "Reviews code",
+      "mode": "subagent",
+      "model": "gpt-4o",
+      "permissions": { "allow": ["read", "grep"], "deny": ["bash"] },
+      "steps": 8,
+      "prompt": "You review code carefully."
+    }
+  }
+}
+```
+
+Plus a skill at `$XDG_CONFIG_HOME/bloodharness/skills/release/SKILL.md`, a custom command at
+`$XDG_CONFIG_HOME/bloodharness/commands/deploy.md` (`Deploy the app to $ARGUMENTS now.`), and
+a markdown agent `explorer.md`. `TEST_TOKEN=secret-token` satisfies the MCP `{env:...}`
+substitution.
+
+### Skills, custom commands and agents
+
+```text
+$ ./bloodharness skill list
+  release  Release  Cut a release with checks and notes
+$ ./bloodharness agent list
+  explore  subagent  Read-only exploration subagent for searching and reading code.  [built-in]
+  explorer  subagent  Explores the repo
+  general  subagent  General-purpose subagent with all tools for multi-step tasks.  [built-in]
+  reviewer  subagent  Reviews code  model=gpt-4o
+$ printf '/skills\n/skills release\n/help\n/agents\n/agents reviewer\n/mcp\n/quit\n' | \
+    ./bloodharness --provider openai --model mock-model --base-url http://127.0.0.1:8765/v1 \
+    --yolo --no-context-files --theme plain --session demo-repl
+...
+> skills (1):
+  release  Release  Cut a release with checks and notes
+> loaded skill release (will be included in the next prompt)
+> commands:
+  ...
+  /skills [id]             list skills or load a skill into the next prompt
+  /mcp [reload]            list MCP servers or reload them
+  /agents [name]           list agents or show one agent's details
+  /init                    analyze the repo and write AGENTS.md
+  /review                  review the current git diff
+  /quit, /exit             exit
+
+custom commands:
+  /deploy  Deploy the app
+> agents (4):
+  explore  subagent  Read-only exploration subagent for searching and reading code.  [built-in]
+  explorer  subagent  Explores the repo
+  general  subagent  General-purpose subagent with all tools for multi-step tasks.  [built-in]
+  reviewer  subagent  Reviews code  model=gpt-4o
+> agent: reviewer
+mode: subagent
+description: Reviews code
+model: gpt-4o
+steps: 8
+allow: read, grep
+deny: bash
+system prompt:
+You review code carefully.
+> mcp servers (1):
+  mock  ok  2 tools
+```
+
+### MCP
+
+```text
+$ ./bloodharness mcp list
+mock  ok  2 tools
+$ ./bloodharness mcp test mock
+server: mock
+protocol: 2025-06-18
+instructions: Mock MCP server: use echo to repeat text and add to sum two integers.
+tools (2):
+  - mcp__mock__echo  Echo text back with an echo: prefix.
+  - mcp__mock__add  Add two integers.
+```
+
+With the mock LLM scripted to call `deploy` then `mcp__mock__echo`, `exec --json` shows the
+custom tool and the MCP tool in the same loop:
+
+```json
+{"type":"tool_call","id":"call_mock_1","name":"deploy","arguments":"{\"env\":\"prod\"}"}
+{"type":"tool_result","id":"call_mock_1","name":"deploy","content":"deployed:{\"env\":\"prod\"}\nhook annotated","is_error":false,"diff":""}
+{"type":"tool_call","id":"call_mock_2","name":"mcp__mock__echo","arguments":"{\"text\":\"hello mcp\"}"}
+{"type":"tool_result","id":"call_mock_2","name":"mcp__mock__echo","content":"echo: hello mcp","is_error":false,"diff":""}
+```
+
+### Hooks and custom tools
+
+The same run shows `on_start` writing `on_start.txt` (`started`), the `after_tool` hook
+appending `hook annotated` to the `deploy` result, and the `before_tool` hook blocking `bash`:
+
+```json
+{"type":"tool_call","id":"call_mock_7","name":"bash","arguments":"{\"command\":\"echo hi\"}"}
+{"type":"tool_result","id":"call_mock_7","name":"bash","content":"bash blocked by hook","is_error":true,"diff":""}
+```
+
+### Subagents
+
+With the mock scripted so the parent delegates to the built-in `explore` agent, the child
+runs its own turns (its `subagent` call is refused by the depth limit and `bash` is not in
+its tool set), then the parent continues:
+
+```json
+{"type":"tool_call","id":"call_mock_1","name":"subagent","arguments":"{\"agent\":\"explore\",\"description\":\"inspect readme\",\"prompt\":\"Read README.md and report what this project is.\"}"}
+{"type":"tool_result","id":"call_mock_1","name":"subagent","content":"Done. Delegated, read, and verified.\n\n[subagent explore: 4 turns, 1230 in / 108 out / 3938 total tokens]","is_error":false,"diff":""}
+```
+
+`/tasks` lists the delegated task after the turn:
+
+```text
+> tasks (1):
+  1. explore  inspect readme  ✓ Done. Delegated, read, and verified.
+```
+
+### Session picker, undo/redo, stats and diff
+
+```text
+$ printf 'go\n/sessions\n/undo\n/redo\n/stats\n/tasks\n/diff\n/btw what is this?\n/quit\n' | \
+    ./bloodharness --provider openai --model mock-model --base-url http://127.0.0.1:8765/v1 \
+    --yolo --no-context-files --theme plain --session demo-repl
+...
+>   1. demo-repl  2026-12-25T14:18:01.635379388Z  8 messages  /tmp/bh-v02-demo/work  go
+  2. 20261225-141757-450f57  2026-12-25T14:17:57.339113464Z  6 messages  /tmp/bh-v02-demo/work  go
+...
+> undone 8 messages (user: "go")
+> redone 8 messages
+> session: demo-repl
+model: mock-model (openai)
+turns: 1
+tokens: in 1230 · out 108 · cache read 2600 · cache write 0
+context: 1,400/128,000 tokens (1%) · 8 messages
+overhead: 1294 tokens (prompt 443 · tools 666 · skills 76 · mcp 109)
+> tasks (1):
+  1. explore  inspect readme  ✓ Done. Delegated, read, and verified.
+> not a git repository: /tmp/bh-v02-demo/work
+> Hello! This is a scripted mock reply from the bloodharness mock server.
+```
+
+`session list` and `session export` expose the same data from the CLI:
+
+```text
+$ ./bloodharness session list
+  1. demo-repl  2026-12-25T14:18:01.635881269Z  8 messages  /tmp/bh-v02-demo/work  go
+...
+$ ./bloodharness session export demo-repl | head -2
+{"type":"session","version":1,"id":"demo-repl","timestamp":"2026-12-25T14:18:01.569500473Z","cwd":"/tmp/bh-v02-demo/work","provider":"openai","model":"mock-model"}
+{"type":"message","id":"95064175","timestamp":"2026-12-25T14:18:01.623648228Z","message":{"role":"user","content":[{"text":{"text":"go"}}]}}
+```
+
+In a git repository, `exec review` runs the review prompt headlessly and `/diff` prints the
+working-tree diff:
+
+```text
+$ ./bloodharness ... exec review
+...
+$ printf '/diff\n/quit\n' | ./bloodharness ... --theme plain
+> diff --git a/note.txt b/note.txt
+index 2d00bd5..e5c5c55 100644
+--- a/note.txt
++++ b/note.txt
+@@ -1 +1,2 @@
+ line one
++line two
+```
+
+Non-interactive `--resume` without an id prints the picker list to stderr and exits 1:
+
+```text
+$ ./bloodharness --resume -p hi
+  1. 20261225-141806-8dbf4b  2026-12-25T14:18:06.114989303Z  0 messages  /tmp/bh-v02-demo/gitrepo  (no prompt)
+error: session picker requires an interactive terminal; pass --resume <id> (use --all to list other folders)
+```
+
+Note: the exact `overhead` split in `/stats` depends on the configured skill description and
+cwd path length; the canonical `stats --json` numbers are in the transcript above.
 
 ## What to look for
 

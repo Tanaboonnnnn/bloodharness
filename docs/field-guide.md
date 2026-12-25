@@ -194,3 +194,170 @@ patterns where they help.
 - `Option<std.os.Fd>` is linear: consume it with `let .Some(fd) = blocker else { return }`
   before `defer close(move fd)`.
 - `Retry`s with `Clock.Test` assert exact virtual elapsed time (e.g. 6 s for 2 s + 4 s).
+
+## v0.2 seams: skills, commands, MCP, hooks, agents, platform
+
+### MCP
+
+- **A fresh server is spawned per tool call.** `tools.execute` only has `Fs/Process/Env`
+  needs and no persistent client handle, so each `mcp__...` call runs initialize →
+  initialized → tools/list → tools/call → close. Stateful MCP servers do not retain session
+  state across calls, and each call pays server startup; on the 2 GB device this keeps at
+  most one child alive at a time. The transport seam is an exchange closure
+  `(line, read, timeout_ns) -> Result<Option<str>, McpError>`: tests drive `run_session`
+  with a fake queue, `connect_and_run` drives a real `IoChild`.
+- **MCP specs/instructions travel through `cfg.tools` as encoded entries**
+  (`mcp__<server>__<tool>\u{1F}<json>` and `mcp-instructions\u{1F}<json>`). `tools.specs`
+  parses tool entries, `prompt.mcp_instructions_section` parses instruction entries, and
+  `main.blood` injects them after discovery. `--no-mcp` is detected inside `tools.execute` by
+  scanning `std.os.args()` (and `mcp.enabled: false` in config), because `tools.execute` does
+  not receive `cfg`.
+- `config.json` top-level keys are camelCase (`baseUrl`, `maxTurns`, …), but the `mcp`
+  sub-object is parsed manually and uses snake_case (`timeout_ms`, `startup_ms`, `catalog_ms`,
+  `exec_ms`). A manual test using `base_url` silently falls back to the real endpoint.
+- `std.sys.IoChild` is linear: every exit path must consume it (`close`, `abort`, or
+  `detach`). `wait_within` returns `Option<Exit>` and fails `IoError`, so inside `try` it
+  needs `?` (`try { child.wait_within(...)? } catch { ... }`).
+- `std.sys.argv_command(argv)` + `cmd.env = .Some(entries)` spawns the child;
+  `std.sys.Env.vars()` gives inherited `(key, value)` pairs. `SpawnOptions.piped()` sets
+  `own_group = true`, so `IoChild.abort` kills the whole process group.
+- `std.Vec.remove(0)` in a loop triggers `remove_front_in_loop`; use `std.VecDeque`
+  (`push_back`/`pop_front`) for pending lines.
+- `McpTimeouts` holds only `u64`s; `@derive(Copy)` keeps reads copying and avoids lint.
+- `std.sys.Env.Test.push_arg("--no-mcp")` covers the `--no-mcp` execution path offline.
+- `mcp list` exits 0 even when a server reports an error (status/error are in the output);
+  `mcp test` exits 0/1 and accepts the exact configured server name (not the normalized one).
+- `stats --json` keeps `tools_*`/`tool_count` for built-in tools only; MCP is reported in
+  `mcp_tools_bytes`/`mcp_tools_tokens`/`mcp_tool_count`, and `overhead_tokens` includes both.
+
+### Hooks and custom tools
+
+- **`match` is a Blood keyword.** The `Hook` struct field is named `pattern`; the config key
+  remains `match`.
+- Blood string interpolation treats `$BLOODHOOK_EVENT` / `$BLOODTOOL_NAME` as variable
+  references: use `$$BLOODHOOK_EVENT` in normal strings or raw strings for bash `$VAR`
+  literals.
+- `std.sys.Process.Test` makes `spawn_io` fail with `native process spawn is not available`;
+  hooks and custom tools fail open there. Real process tests use
+  `std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test` + `TempDir` and must seed
+  `PATH` in `Env.Test` (env entries replace the child environment).
+- `std.sys.Env.vars()` is needed to inherit env for hooks/custom tools; `cmd.env = .Some(...)`
+  replaces the whole environment, so `PATH` must be present.
+- `std.sys.Stdio.Capture.stdout_text()` does not drain; call `clear_stdout()` between multiple
+  `cmd_stats` calls in one test. There is no `clear_stderr()`.
+- Closures cannot live in locals; pass inline closures capturing local `Vec`s for the `_with`
+  seams.
+- `FileConfig.tools` is `Option<std.json.Value>`: an array is the built-in tool list, an
+  object is custom tools. Custom tool entries are encoded into `Config.tools` as
+  `customtool\u{1F}<json>` so `tools.specs`/`stats`/`repl`/`main` see them without new
+  plumbing; `Config.custom_tools` carries definitions for execution.
+- Custom tool names are rejected if they collide with built-ins (`read/bash/edit/write/grep/
+  glob/ls/skill/subagent`), start with `mcp__`, contain invalid characters, or duplicate
+  another custom tool. Args JSON goes on stdin; env also has `BLOODTOOL_NAME`/`BLOODTOOL_ARGS`.
+- `blood test src/config.blood` also runs transitive `main_tests`; update expected
+  `tool_count` when adding default tools.
+
+### Agents and subagents
+
+- Agent `mode` defaults to `subagent`; primary-mode agents are refused by the subagent tool
+  (`agent <name> is primary-mode and cannot be launched as a subagent`).
+- `subagent` is auto-enabled by default (the fifth default tool), because built-in `general`
+  and `explore` always exist. `all_tools()` stays 7 and `is_builtin("subagent")` is true.
+- Subagent runs are synchronous (one tool result with final text + usage summary), not
+  background; child events are suppressed. The child gets a fresh in-memory session, the
+  parent provider, the agent's model/provider override, `steps` as max turns, filtered tools,
+  inherited hooks/custom tools/agents, and depth+1. Depth limit is enforced both by removing
+  `subagent` from child tools and by an explicit `subagent depth limit reached (1)` error.
+- Tool validation enforces `enabled_tools` (`tool not enabled: <name>`), which is required
+  for restricted subagent tools and also blocks hallucinated calls to disabled tools.
+- Permissions: deny wins; empty allow = all parent tools; allowed built-in tools are added
+  even if the parent did not enable them (so `explore` always gets `read`/`grep`/`glob`/`ls`).
+- `Vec` indexing returns a view; `.clone()` when storing/returning elements (e.g.
+  `agents[0].clone()`).
+- `stats.blood` was not changed for hooks/agents: custom tool tokens count in `tools_*` and
+  agent descriptions in `prompt_*` via `compute_with_features`.
+
+### Skills and commands
+
+- Blood string interpolation treats `$ARGUMENTS` in normal strings as a variable reference:
+  use `$$ARGUMENTS` in normal strings or raw `r"$ARGUMENTS"` in code. `$1`/`$5` literals are
+  fine.
+- `std.text.push_char` requires the refined `std.text.Char(c)` constructor when iterating
+  `chars()` as `u32`.
+- Vec-mutating helpers need `mut` on the parameter and `mut` at every call site; `for` loop
+  elements are borrowed views, so return/store `.clone()`.
+- `split_frontmatter` must clone both slices before returning to avoid a live-view borrow
+  error.
+- `assert x is .Some(v)` standalone is rejected in tests; use `is .Some(_)` or the `&&` form.
+- Nested skill IDs use the leaf directory name (`teams/release/SKILL.md` → `release`); flat
+  skills use the filename stem. A directory containing `SKILL.md` is one skill and is not
+  recursed into.
+- The `skill` tool is auto-enabled only when at least one skill is advertised (non-empty
+  description, not hidden), keeping 0 tokens when no skills exist. `is_builtin("skill")` is
+  true so `--tools skill` can force it, but `all_tools()` stays the original 7.
+- Stats split: `skills_bytes`/`skills_tokens` measure the catalog section only; the `skill`
+  tool schema is counted in `tools_bytes`/`tools_tokens`/`tool_count` (5 with skills).
+- Command discovery is global + cwd project only (no ancestor walk for commands; skills walk
+  ancestors depth 6). Shell injection runs `bash -c` with a 30 s timeout; non-zero exit with
+  empty stdout inserts `[shell exited with code N]`.
+- `--no-commands` disables custom commands and the built-in `/init`/`/review` templates;
+  `--no-skills` disables discovery, catalog, the `skill` tool and `/skills`.
+
+### Platform and Windows
+
+- Blood 0.0.22 exposes compile-time `std.os.target()` / `std.os.windows()` /
+  `std.os.macos()` and `std.path.host_flavor()`; `std.sys.Command.win_shell(comspec, raw)`
+  builds the Windows `cmd.exe /d /s /c "<raw>"` command (constructible on Linux, so it is
+  unit-testable).
+- `std.path.join` always joins with `/` even on Windows; `std.path.join_in(.Windows, …)` uses
+  `\`. `std.path.parent`/`relative`/`normalize` are POSIX-only; use `parent_in`/`relative_in`/
+  `normalize_in` with `host_flavor()`. `std.path.parent_in` fails `std.NotFound`, so callers
+  need `?` inside `try`.
+- Returning a view from an `Option<str>` pattern (`if v is .Some(s) { return .Some(s) }`) is
+  rejected (`view_escapes`); clone it. `tmpdir ?? "/tmp"` also returns a view — clone.
+- `std.sys.Env.Test` provides fresh env per `provide` block; `Env.Test.set` works for both
+  POSIX and Windows variable names.
+- `blood lint` flags a `catch` arm that returns `()` as `empty_catch_swallow`; assign the try
+  result to a `_`-prefixed binding instead.
+- Cross-compiling with `blood build bloodharness.main --target x86_64-pc-windows-msvc`
+  compiles the whole project and reaches the link step, then fails on missing MSVC/Windows
+  SDK import libraries (`kernel32.lib`, `ws2_32.lib`, …). No Windows binary is produced on
+  Linux; `install.ps1` falls back to building from source until a Windows asset is published.
+- Blood 0.0.22 `std.sys.Signals.Live` is Linux/macOS only (`ENOSYS` elsewhere), so the
+  REPL/agent Ctrl-C watcher is inactive on Windows (already guarded with `catch IoError =>
+  None`); Ctrl-C keeps its default behaviour.
+- `oauth.login_browser` needs `std.sys.Env` (for `%COMSPEC%`); any new caller must provide it.
+- `tools.spec_for("bash")` returns a Windows-specific schema on Windows (`cmd /C`); POSIX
+  output is unchanged, so Linux token counts are unchanged.
+
+### Session tree and UX
+
+- `leaf` entries (`{type:"leaf", targetId, previousLeaf}`) implement undo/redo; `open` replays
+  entries in file order so existing session files remain readable. `append_leaf` must set
+  `s.leaf = target` after `append` (which sets the leaf to the new entry id). A `leaf` entry
+  with `targetId` omitted (undo before the first entry) yields `leaf = None`; `redo_target`
+  still finds `previousLeaf`.
+- `sort_summaries_newest` needs `mut out` at the call site (`sort_summaries_newest(mut out)`),
+  not just `mut` in the signature.
+- `MemFs` is fresh per `provide { ... }` block in tests; cross-provide persistence tests must
+  run both calls inside one `provide` (or use `SystemFs`/`TempDir`).
+- `blood test src/session.blood` also compiles/executes transitive `repl_tests` cases that
+  touch sessions; keep both green.
+- `git init` in tests needs `-c user.email=... -c user.name=... -c commit.gpgsign=false` for a
+  deterministic commit; `git diff HEAD` exits non-zero on an unborn HEAD, so the fallback path
+  matters.
+- `--resume` no longer requires a value; `--resume --continue` sets both picker and continue
+  (picker wins). Non-interactive picker output goes to stderr so `-p`/`exec --json` stdout
+  stays clean.
+- `repl.resolve_session` needs `std.sys.Stdio` (for picker list/hint and cross-folder notes);
+  `repl.run` uses `resolve_session_interactive(cfg, mut reader)` while `cli.cmd_print`/
+  `cmd_exec` keep calling the non-interactive `resolve_session`.
+- `Config` gained `resume_picker`; `CliArgs` gained `resume_picker` and `all_sessions`;
+  `Command.SessionList` is `{ json, all }`.
+
+### Version bump
+
+- `VERSION` lives in `src/types.blood`; `package.blood` carries the package version. Tests
+  asserting the version string live in `config_tests.blood`, `main_tests.blood`,
+  `repl_tests.blood` (banner) and `theme_tests.blood` (banner literal) — update all of them
+  together, then rebuild and run `blood test`.
