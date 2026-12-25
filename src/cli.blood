@@ -89,7 +89,7 @@ pub fn cmd_logout(cfg: bloodharness.config.Config, provider: Option<str>) -> u8 
     }
 }
 
-pub fn cmd_login(cfg: bloodharness.config.Config, provider: str, device: bool) -> u8 needs { http.Client, http.App, bloodharness.oauth.CallbackControl, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Env } {
+pub fn cmd_login(cfg: bloodharness.config.Config, provider: str, device: bool) -> u8 needs { http.Client, http.App, bloodharness.oauth.CallbackControl, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Random } {
     if provider != "openai" && provider != "openai-codex" && provider != "codex" {
         std.sys.Stdio.eprintln("error: login supports openai (OAuth); for anthropic set ANTHROPIC_API_KEY")
         return 1
