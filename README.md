@@ -38,6 +38,7 @@ your input stays in the provider's prompt cache.
 - [What it is](#what-it-is)
 - [Token efficiency & footprint](#token-efficiency--footprint)
 - [Features](#features)
+- [Install](#install)
 - [Quick start](#quick-start)
 - [Providers & authentication](#providers--authentication)
 - [CLI usage](#cli-usage)
@@ -147,9 +148,38 @@ What makes the numbers small:
 - **Headless modes** — `-p/--print` for the final answer only, `exec` for human-readable
   streaming, `exec --json` for one JSON event per line.
 
+## Install
+
+Prebuilt Linux x86_64 binaries are attached to
+[GitHub Releases](https://github.com/Tanaboonnnnn/bloodharness/releases).
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Tanaboonnnnn/bloodharness/main/install.sh | sh
+```
+
+The script downloads the latest release asset (`bloodharness-linux-x86_64`), installs it to
+`${BLOODHARNESS_INSTALL_DIR:-$HOME/.local/bin}/bloodharness`, runs `bloodharness --version`,
+and prints a PATH hint if that directory is not on your PATH. Pin a release with
+`sh install.sh --version v0.1.0`.
+
+Manual download:
+
+```sh
+curl -fsSL -o bloodharness https://github.com/Tanaboonnnnn/bloodharness/releases/latest/download/bloodharness-linux-x86_64
+chmod +x bloodharness
+mv bloodharness ~/.local/bin/
+```
+
+Build from source instead (requires the **Blood 0.0.22** toolchain and **clang-19**):
+
+```sh
+git clone https://github.com/Tanaboonnnnn/bloodharness.git && cd bloodharness
+sh install.sh --from-source     # or: source ./env.sh && blood build bloodharness.main -o ./bloodharness
+```
+
 ## Quick start
 
-Requires Blood 0.0.22 and Clang 16+.
+Working from a source checkout requires Blood 0.0.22 and Clang 16+.
 
 ```sh
 source ./env.sh                 # toolchain paths on the reference machine
