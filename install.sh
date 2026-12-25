@@ -32,6 +32,15 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+case "$(uname -s)" in
+  MINGW*|MSYS*|CYGWIN*)
+    echo "error: install.sh installs the Linux/macOS build; on Windows use PowerShell 7:" >&2
+    echo "       pwsh -File install.ps1" >&2
+    echo "       or run inside WSL2, which uses the Linux binary: sh install.sh" >&2
+    exit 1
+    ;;
+esac
+
 download() {
   url="$1"; out="$2"
   if command -v curl >/dev/null 2>&1; then

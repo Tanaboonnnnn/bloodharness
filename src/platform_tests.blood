@@ -1,0 +1,115 @@
+// Tests for bloodharness.platform: POSIX and Windows command, path and directory helpers.
+
+namespace bloodharness.platform_tests
+
+test "host os is the compile-time target" {
+    let os = bloodharness.platform.host_os()
+    assert bloodharness.platform.is_windows(os) == (std.os.target() is .Windows)
+    assert bloodharness.platform.flavor(.Windows) is .Windows
+    assert bloodharness.platform.flavor(.Linux) is .Posix
+    assert bloodharness.platform.flavor(.MacOs) is .Posix
+}
+
+test "shell command uses bash on posix and cmd on windows" {
+    let posix = bloodharness.platform.shell_command(.Linux, .None, "echo hi")
+    assert posix.program == "bash"
+    assert posix.args.len() == 2
+    assert posix.args[0] == "-c"
+    assert posix.args[1] == "echo hi"
+    let win = bloodharness.platform.shell_command(.Windows, .Some("C:\\Windows\\System32\\cmd.exe"), "dir /b")
+    assert win.program == "C:\\Windows\\System32\\cmd.exe"
+    assert win.args.len() == 4
+    assert win.args[0] == "/d"
+    assert win.args[1] == "/s"
+    assert win.args[2] == "/c"
+    assert win.args[3] == "dir /b"
+    let win_default = bloodharness.platform.shell_command(.Windows, .None, "echo hi")
+    assert win_default.program == "cmd.exe"
+    let win_empty = bloodharness.platform.shell_command(.Windows, .Some(""), "echo hi")
+    assert win_empty.program == "cmd.exe"
+    assert bloodharness.platform.shell_label(.Linux) == "bash"
+    assert bloodharness.platform.shell_label(.Windows) == "cmd"
+}
+
+test "taskkill command targets the process tree" {
+    let cmd = bloodharness.platform.taskkill_command(4242)
+    assert cmd.program == "taskkill"
+    assert cmd.args.len() == 4
+    assert cmd.args[0] == "/T"
+    assert cmd.args[1] == "/F"
+    assert cmd.args[2] == "/PID"
+    assert cmd.args[3] == "4242"
+}
+
+test "browser command picks the platform opener" {
+    let linux = bloodharness.platform.browser_command(.Linux, .None, "https://example.test/a?b=1&c=2")
+    assert linux.program == "xdg-open"
+    assert linux.args.len() == 1
+    assert linux.args[0] == "https://example.test/a?b=1&c=2"
+    let mac = bloodharness.platform.browser_command(.MacOs, .None, "https://example.test/")
+    assert mac.program == "open"
+    assert mac.args[0] == "https://example.test/"
+    let win = bloodharness.platform.browser_command(.Windows, .Some("cmd.exe"), "https://example.test/a?b=1&c=2")
+    assert win.program == "cmd.exe"
+    assert win.args.len() == 4
+    assert win.args[2] == "/c"
+    assert win.args[3] == "start \"\" \"https://example.test/a?b=1&c=2\""
+}
+
+test "temp dir honors env and platform fallbacks" {
+    assert bloodharness.platform.temp_dir_of(.Linux, .Some("/var/tmp"), .Some("/ignored"), .Some("/ignored2"), .Some("/ignored3"), .Some("/ignored4")) == "/var/tmp"
+    assert bloodharness.platform.temp_dir_of(.Linux, .None, .Some("/ignored"), .Some("/ignored2"), .Some("/ignored3"), .Some("/ignored4")) == "/tmp"
+    assert bloodharness.platform.temp_dir_of(.Linux, .Some(""), .None, .None, .None, .None) == ""
+    assert bloodharness.platform.temp_dir_of(.Windows, .Some("C:\\T"), .Some("C:\\TMP"), .Some("C:\\TEMP"), .Some("C:\\Users\\me\\AppData\\Local"), .Some("C:\\Users\\me")) == "C:\\TEMP"
+    assert bloodharness.platform.temp_dir_of(.Windows, .Some("C:\\T"), .Some("C:\\TMP"), .None, .Some("C:\\Users\\me\\AppData\\Local"), .Some("C:\\Users\\me")) == "C:\\TMP"
+    assert bloodharness.platform.temp_dir_of(.Windows, .Some("C:\\T"), .None, .None, .Some("C:\\Users\\me\\AppData\\Local"), .Some("C:\\Users\\me")) == "C:\\T"
+    assert bloodharness.platform.temp_dir_of(.Windows, .None, .None, .None, .Some("C:\\Users\\me\\AppData\\Local"), .Some("C:\\Users\\me")) == "C:\\Users\\me\\AppData\\Local\\Temp"
+    assert bloodharness.platform.temp_dir_of(.Windows, .None, .None, .None, .None, .Some("C:\\Users\\me")) == "C:\\Users\\me\\AppData\\Local\\Temp"
+    assert bloodharness.platform.temp_dir_of(.Windows, .None, .None, .None, .None, .None) == ".\\AppData\\Local\\Temp"
+}
+
+test "config and data dirs honor xdg and windows appdata" {
+    assert bloodharness.platform.config_dir_of(.Linux, .Some("/cfg"), .Some("/ignored"), .Some("/home/tester"), .Some("/ignored2")) == "/cfg/bloodharness"
+    assert bloodharness.platform.config_dir_of(.Linux, .None, .None, .Some("/home/tester"), .None) == "/home/tester/.config/bloodharness"
+    assert bloodharness.platform.config_dir_of(.Linux, .Some(""), .None, .Some(""), .None) == "./.config/bloodharness"
+    assert bloodharness.platform.data_dir_of(.Linux, .Some("/data"), .Some("/ignored"), .Some("/home/tester"), .None) == "/data/bloodharness"
+    assert bloodharness.platform.data_dir_of(.Linux, .None, .None, .Some("/home/tester"), .None) == "/home/tester/.local/share/bloodharness"
+    assert bloodharness.platform.config_dir_of(.Windows, .None, .Some("C:\\Users\\me\\AppData\\Roaming"), .Some("C:\\Users\\me"), .Some("C:\\Users\\me")) == "C:\\Users\\me\\AppData\\Roaming\\bloodharness"
+    assert bloodharness.platform.config_dir_of(.Windows, .Some("D:\\cfg"), .Some("C:\\Users\\me\\AppData\\Roaming"), .Some("C:\\Users\\me"), .Some("C:\\Users\\me")) == "D:\\cfg\\bloodharness"
+    assert bloodharness.platform.config_dir_of(.Windows, .None, .None, .None, .Some("C:\\Users\\me")) == "C:\\Users\\me\\AppData\\Roaming\\bloodharness"
+    assert bloodharness.platform.data_dir_of(.Windows, .None, .Some("C:\\Users\\me\\AppData\\Local"), .Some("C:\\Users\\me"), .Some("C:\\Users\\me")) == "C:\\Users\\me\\AppData\\Local\\bloodharness"
+    assert bloodharness.platform.data_dir_of(.Windows, .None, .None, .Some("C:\\Users\\me"), .None) == "C:\\Users\\me\\AppData\\Local\\bloodharness"
+}
+
+test "env-backed dirs read POSIX and Windows variables" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/cfg")
+        std.sys.Env.Test.set("XDG_DATA_HOME", "/data")
+        std.sys.Env.Test.set("TMPDIR", "/var/tmp")
+        assert bloodharness.platform.config_dir(.Linux) == "/cfg/bloodharness"
+        assert bloodharness.platform.data_dir(.Linux) == "/data/bloodharness"
+        assert bloodharness.platform.temp_dir(.Linux) == "/var/tmp"
+    }
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("APPDATA", "C:\\Users\\me\\AppData\\Roaming")
+        std.sys.Env.Test.set("LOCALAPPDATA", "C:\\Users\\me\\AppData\\Local")
+        std.sys.Env.Test.set("USERPROFILE", "C:\\Users\\me")
+        std.sys.Env.Test.set("TEMP", "C:\\Users\\me\\AppData\\Local\\Temp")
+        assert bloodharness.platform.config_dir(.Windows) == "C:\\Users\\me\\AppData\\Roaming\\bloodharness"
+        assert bloodharness.platform.data_dir(.Windows) == "C:\\Users\\me\\AppData\\Local\\bloodharness"
+        assert bloodharness.platform.temp_dir(.Windows) == "C:\\Users\\me\\AppData\\Local\\Temp"
+    }
+}
+
+test "path helpers follow the platform flavor" {
+    assert bloodharness.platform.join_path(.Linux, "/a", "b") == "/a/b"
+    assert bloodharness.platform.join_path(.Windows, "C:\\a", "b") == "C:\\a\\b"
+    assert bloodharness.platform.join_path(.Windows, "C:\\a", "D:\\b") == "D:\\b"
+    assert bloodharness.platform.is_abs_path(.Linux, "/a") && !bloodharness.platform.is_abs_path(.Linux, "a")
+    assert bloodharness.platform.is_abs_path(.Windows, "C:\\a") && bloodharness.platform.is_abs_path(.Windows, "\\a") && !bloodharness.platform.is_abs_path(.Windows, "a")
+    assert bloodharness.platform.parent_path(.Linux, "/a/b")? == "/a"
+    assert bloodharness.platform.parent_path(.Windows, "C:\\a\\b")? == "C:\\a"
+    assert bloodharness.platform.relative_path(.Linux, "/repo", "/repo/src/a.blood") == "src/a.blood"
+    assert bloodharness.platform.relative_path(.Windows, "C:\\repo", "C:\\repo\\src\\a.blood") == "src\\a.blood"
+}
