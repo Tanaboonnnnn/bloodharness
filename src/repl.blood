@@ -44,24 +44,53 @@ pub struct SessionResult {
     pub error: str,
 }
 
-// --resume <id> -> open (error if missing); --session <id> -> open or create; --fork <id> ->
-// fork into a new session; --continue -> latest session for this cwd or a new one; default ->
+// Numbered session list shared by /sessions, the --resume picker and `session list`.
+pub fn session_list_text(sessions: Vec<bloodharness.session.SessionSummary>) -> str {
+    let lines = Vec.new<str>()
+    let i: u64 = 0
+    while i < sessions.len() {
+        let s = sessions[i].clone()
+        let preview = if s.preview.is_empty() { "(no prompt)" } else { s.preview.clone() }
+        lines.push("  ${i + 1}. ${s.id}  ${s.updated}  ${s.message_count} messages  ${s.cwd}  ${preview}")
+        i += 1
+    }
+    std.text.join(lines, "\n")
+}
+
+fn open_with_note(id: str, cwd: str) -> SessionResult needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let opened: Option<bloodharness.session.Session> = try { .Some(bloodharness.session.open(id)?) } catch {
+        std.sys.IoError { kind, .. } => {
+            return SessionResult { session: .None, error: "could not open session ${id}: ${kind.message()}" }
+        },
+        e => {
+            return SessionResult { session: .None, error: "could not open session ${id}: ${std.text.show(e)}" }
+        },
+    }
+    if opened is .Some(s) && s.header.cwd != cwd {
+        std.sys.Stdio.eprintln("note: session ${id} was opened in ${s.header.cwd} (current: ${cwd})")
+    }
+    SessionResult { session: opened, error: "" }
+}
+
+// --resume <id> -> open (error if missing); --resume (no id) -> numbered picker (interactive
+// only); --session <id> -> open or create; --fork <id> -> fork into a new session;
+// --continue -> latest session for this cwd (or the picker when there is none); default ->
 // create a new session file.
-pub fn resolve_session(cfg: bloodharness.config.Config) -> SessionResult needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
+pub fn resolve_session(cfg: bloodharness.config.Config) -> SessionResult needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     let cwd = cfg.cwd.clone()
     let provider = cfg.provider.clone()
     let model = cfg.model.clone()
-    if !cfg.resume.is_empty() {
-        let id = cfg.resume.clone()
-        let opened: Option<bloodharness.session.Session> = try { .Some(bloodharness.session.open(id)?) } catch {
-            std.sys.IoError { kind, .. } => {
-                return SessionResult { session: .None, error: "could not open session ${id}: ${kind.message()}" }
-            },
-            e => {
-                return SessionResult { session: .None, error: "could not open session ${id}: ${std.text.show(e)}" }
-            },
+    if cfg.resume_picker {
+        let list = bloodharness.session.sessions_for_cwd(cwd)
+        if list.is_empty() {
+            std.sys.Stdio.eprintln("no sessions for ${cwd}")
+        } else {
+            std.sys.Stdio.eprintln(session_list_text(list))
         }
-        return SessionResult { session: opened, error: "" }
+        return SessionResult { session: .None, error: "session picker requires an interactive terminal; pass --resume <id> (use --all to list other folders)" }
+    }
+    if !cfg.resume.is_empty() {
+        return open_with_note(cfg.resume, cwd)
     }
     if !cfg.session.is_empty() {
         let id = cfg.session.clone()
@@ -89,15 +118,83 @@ pub fn resolve_session(cfg: bloodharness.config.Config) -> SessionResult needs {
     }
     if cfg.continue_session {
         if bloodharness.session.latest_for_cwd(cwd) is .Some(id) {
-            let opened: Option<bloodharness.session.Session> = try { .Some(bloodharness.session.open(id)?) } catch {
-                std.sys.IoError { kind, .. } => {
-                    return SessionResult { session: .None, error: "could not open session ${id}: ${kind.message()}" }
-                },
-                e => {
-                    return SessionResult { session: .None, error: "could not open session ${id}: ${std.text.show(e)}" }
-                },
+            return open_with_note(id, cwd)
+        }
+        let list = bloodharness.session.sessions_for_cwd(cwd)
+        if list.is_empty() {
+            std.sys.Stdio.eprintln("no sessions for ${cwd}")
+        } else {
+            std.sys.Stdio.eprintln(session_list_text(list))
+        }
+        return SessionResult { session: .None, error: "no session for ${cwd} to continue; pass --resume <id> or start a new session" }
+    }
+    let created: Option<bloodharness.session.Session> = try { .Some(bloodharness.session.create(cwd, provider, model)?) } catch {
+        std.sys.IoError { kind, .. } => {
+            return SessionResult { session: .None, error: "could not create session: ${kind.message()}" }
+        },
+    }
+    SessionResult { session: created, error: "" }
+}
+
+// Interactive variant: --resume (no id) and --continue with no session for the cwd show the
+// numbered picker and read a number from stdin.
+pub fn resolve_session_interactive(cfg: bloodharness.config.Config, mut reader: LineReader) -> SessionResult needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let cwd = cfg.cwd.clone()
+    let provider = cfg.provider.clone()
+    let model = cfg.model.clone()
+    let needs_picker = cfg.resume_picker || (cfg.continue_session && bloodharness.session.latest_for_cwd(cwd) is .None)
+    if needs_picker {
+        let list = bloodharness.session.sessions_for_cwd(cwd)
+        if list.is_empty() {
+            if cfg.resume_picker {
+                return SessionResult { session: .None, error: "no sessions found for ${cwd} (use /sessions --all to list other folders)" }
             }
-            return SessionResult { session: opened, error: "" }
+            let _ = write_out("no sessions for ${cwd}; starting a new session\n")
+        } else {
+            let _ = write_out("${session_list_text(list)}\n")
+            let _ = write_out("> ")
+            let answer = read_line(mut reader) ?? ""
+            let trimmed = answer.trim()
+            let parsed: Option<u64> = try { .Some(std.text.parse_u64(trimmed)?) } catch {
+                std.Malformed { .. } => .None,
+                std.Overflow { .. } => .None,
+            }
+            if parsed is .Some(n) && n >= 1 && n <= list.len() {
+                return open_with_note(list[n - 1].id.clone(), cwd)
+            }
+            return SessionResult { session: .None, error: "invalid session number: ${trimmed} (use 1-${list.len()})" }
+        }
+    }
+    if !cfg.resume.is_empty() {
+        return open_with_note(cfg.resume, cwd)
+    }
+    if !cfg.session.is_empty() {
+        let id = cfg.session.clone()
+        let opened: Option<bloodharness.session.Session> = try { .Some(bloodharness.session.open_or_create(id, cwd, provider, model)?) } catch {
+            std.sys.IoError { kind, .. } => {
+                return SessionResult { session: .None, error: "could not open session ${id}: ${kind.message()}" }
+            },
+            e => {
+                return SessionResult { session: .None, error: "could not open session ${id}: ${std.text.show(e)}" }
+            },
+        }
+        return SessionResult { session: opened, error: "" }
+    }
+    if !cfg.fork.is_empty() {
+        let id = cfg.fork.clone()
+        let forked: Option<bloodharness.session.Session> = try { .Some(bloodharness.session.fork(id, .None)?) } catch {
+            std.sys.IoError { kind, .. } => {
+                return SessionResult { session: .None, error: "could not fork session ${id}: ${kind.message()}" }
+            },
+            e => {
+                return SessionResult { session: .None, error: "could not fork session ${id}: ${std.text.show(e)}" }
+            },
+        }
+        return SessionResult { session: forked, error: "" }
+    }
+    if cfg.continue_session {
+        if bloodharness.session.latest_for_cwd(cwd) is .Some(id) {
+            return open_with_note(id, cwd)
         }
     }
     let created: Option<bloodharness.session.Session> = try { .Some(bloodharness.session.create(cwd, provider, model)?) } catch {
@@ -232,6 +329,103 @@ pub fn result_summary(content: str) -> str {
         return "(no output)"
     }
     truncate_line(first, 80)
+}
+
+pub struct TaskInfo {
+    pub agent: str,
+    pub description: str,
+    pub result: str,
+    pub is_error: bool,
+}
+
+// Subagent tool calls in the transcript with their matching tool results.
+pub fn subagent_tasks(messages: Vec<bloodharness.types.Message>) -> Vec<TaskInfo> {
+    let out = Vec.new<TaskInfo>()
+    for m in messages {
+        if m.role is bloodharness.types.Role.Assistant {
+            for b in m.content {
+                if b is .ToolCall { id, name, arguments } && name == "subagent" {
+                    let agent_name = ""
+                    let desc = ""
+                    let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(arguments)?) } catch {
+                        std.json.Bad { .. } => .None,
+                    }
+                    if parsed is .Some(v) {
+                        if v.get_view("agent") is .Some(f) {
+                            agent_name = f.as_str() ?? ""
+                        }
+                        if v.get_view("description") is .Some(f) {
+                            desc = f.as_str() ?? ""
+                        }
+                    }
+                    let result = ""
+                    let is_error = false
+                    let found = false
+                    for tm in messages {
+                        if found {
+                            break
+                        }
+                        for tb in tm.content {
+                            if tb is .ToolResult { call_id, content, is_error: err, .. } && call_id == id {
+                                result = result_summary(content)
+                                is_error = err
+                                found = true
+                                break
+                            }
+                        }
+                    }
+                    if !found {
+                        result = "(no result)"
+                    }
+                    out.push(TaskInfo { agent: agent_name.clone(), description: desc.clone(), result: result.clone(), is_error: is_error })
+                }
+            }
+        }
+    }
+    out
+}
+
+pub struct DiffResult {
+    pub is_repo: bool,
+    pub diff: str,
+    pub error: str,
+}
+
+// Working tree diff (staged + unstaged) via git; reports non-repos and spawn errors.
+pub fn working_tree_diff(cwd: str) -> DiffResult needs { std.sys.Process } {
+    let check_argv = Vec.new<str>()
+    check_argv.push("git")
+    check_argv.push("rev-parse")
+    check_argv.push("--is-inside-work-tree")
+    let check = bloodharness.hooks.run_capture(check_argv, cwd, Vec.new(), "", 10_000)
+    if !check.spawn_error.is_empty() {
+        return DiffResult { is_repo: false, diff: "", error: check.spawn_error.clone() }
+    }
+    if check.exit_code != 0 || check.stdout.trim() != "true" {
+        return DiffResult { is_repo: false, diff: "", error: "" }
+    }
+    let head_argv = Vec.new<str>()
+    head_argv.push("git")
+    head_argv.push("diff")
+    head_argv.push("HEAD")
+    let d = bloodharness.hooks.run_capture(head_argv, cwd, Vec.new(), "", 15_000)
+    if !d.spawn_error.is_empty() {
+        return DiffResult { is_repo: true, diff: "", error: d.spawn_error.clone() }
+    }
+    if d.exit_code == 0 {
+        return DiffResult { is_repo: true, diff: d.stdout.clone(), error: "" }
+    }
+    let cached_argv = Vec.new<str>()
+    cached_argv.push("git")
+    cached_argv.push("diff")
+    cached_argv.push("--cached")
+    let cached = bloodharness.hooks.run_capture(cached_argv, cwd, Vec.new(), "", 15_000)
+    let unstaged_argv = Vec.new<str>()
+    unstaged_argv.push("git")
+    unstaged_argv.push("diff")
+    let unstaged = bloodharness.hooks.run_capture(unstaged_argv, cwd, Vec.new(), "", 15_000)
+    let combined = "${cached.stdout}${unstaged.stdout}"
+    DiffResult { is_repo: true, diff: combined, error: "" }
 }
 
 fn write_out(text: str) -> bool needs { std.sys.Stdio } {
@@ -394,12 +588,21 @@ fn help_text(custom: Vec<bloodharness.commands.Command>) -> str {
     lines.push("commands:")
     lines.push("  /help                    show this help")
     lines.push("  /model [id]              show or set the model")
+    lines.push("  /models [n]              list models for the provider or select one by number")
     lines.push("  /provider [name]         show or set the provider")
     lines.push("  /new                     start a new session")
-    lines.push("  /resume <id>             resume a session")
+    lines.push("  /sessions [n|--all]      list sessions for this folder or resume one by number")
+    lines.push("  /resume <id|n>           resume a session by id or list number")
     lines.push("  /fork [entry-id]         fork the current session")
+    lines.push("  /undo                    undo the last turn")
+    lines.push("  /redo                    re-apply the undone turn")
     lines.push("  /compact [instructions]  summarize earlier context")
     lines.push("  /context                 show context usage")
+    lines.push("  /stats                   show session stats and overhead split")
+    lines.push("  /theme [blood|plain]     show or switch the theme")
+    lines.push("  /btw <question>          ask a side question without adding it to the session")
+    lines.push("  /tasks                   list subagent tasks in this session")
+    lines.push("  /diff                    show the working tree git diff")
     lines.push("  /export [path]           export the session JSONL")
     lines.push("  /skills [id]             list skills or load a skill into the next prompt")
     lines.push("  /mcp [reload]            list MCP servers or reload them")
@@ -426,9 +629,10 @@ struct SlashResult {
     quit: bool,
     submit: str = "",
     inject: str = "",
+    theme_mode: str = "",
 }
 
-fn handle_slash(move state: bloodharness.agent.AgentState, name: str, args: str, cfg: bloodharness.config.Config, t: bloodharness.theme.Theme) -> SlashResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, bloodharness.provider.Provider } {
+fn handle_slash(move state: bloodharness.agent.AgentState, name: str, args: str, cfg: bloodharness.config.Config, t: bloodharness.theme.Theme, theme_mode: str) -> SlashResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, bloodharness.provider.Provider } {
     if !cfg.no_commands {
         if bloodharness.commands.resolve_command(cfg.cwd, name) is .Some(cmd) {
             if !cmd.model.is_empty() && cmd.model != state.options.model {
@@ -472,6 +676,43 @@ fn handle_slash(move state: bloodharness.agent.AgentState, name: str, args: str,
         }
         return SlashResult { state: state, quit: false }
     }
+    if name == "models" {
+        let pname = bloodharness.types.provider_name(state.options.provider)
+        let models = bloodharness.config.models_for(pname)
+        let arg = args.trim()
+        if arg.is_empty() {
+            let lines = Vec.new<str>()
+            lines.push("models (${pname}):")
+            let i: u64 = 0
+            while i < models.len() {
+                let m = models[i].clone()
+                let mark = if m.id == state.options.model { "*" } else { " " }
+                lines.push("  ${mark} ${i + 1}. ${m.id}  (context ${bloodharness.theme.format_thousands(m.context_window)}, max output ${bloodharness.theme.format_thousands(m.max_output)})")
+                i += 1
+            }
+            let _ = write_out("${std.text.join(lines, "\n")}\n")
+            return SlashResult { state: state, quit: false }
+        }
+        let parsed: Option<u64> = try { .Some(std.text.parse_u64(arg)?) } catch {
+            std.Malformed { .. } => .None,
+            std.Overflow { .. } => .None,
+        }
+        if parsed is .Some(n) && n >= 1 && n <= models.len() {
+            let chosen = models[n - 1].id.clone()
+            state.options.model = chosen.clone()
+            if bloodharness.config.find_model(pname, chosen) is .Some(info) {
+                state.options.context_window = info.context_window
+            }
+            state.options.system_prompt = system_prompt_for(cfg, chosen, pname, state.options.enabled_tools)
+            let _ = try { bloodharness.session.append_model_change(mut state.session, pname, chosen)?; true } catch {
+                std.sys.IoError { .. } => false,
+            }
+            let _ = write_out("model set to ${chosen}\n")
+        } else {
+            let _ = write_err("${bloodharness.theme.error_line(t, "invalid model number: ${arg} (use 1-${models.len()})")}\n")
+        }
+        return SlashResult { state: state, quit: false }
+    }
     if name == "provider" {
         if args.is_empty() {
             let _ = write_out("provider: ${bloodharness.types.provider_name(state.options.provider)}\n")
@@ -512,22 +753,86 @@ fn handle_slash(move state: bloodharness.agent.AgentState, name: str, args: str,
         }
         return SlashResult { state: state, quit: false }
     }
-    if name == "resume" {
-        if args.is_empty() {
-            let _ = write_err("usage: /resume <id>\n")
+    if name == "sessions" {
+        let arg = args.trim()
+        if arg.is_empty() || arg == "--all" {
+            let show_all = arg == "--all"
+            let sessions = if show_all { bloodharness.session.list_sessions() } else { bloodharness.session.sessions_for_cwd(cfg.cwd) }
+            if sessions.is_empty() {
+                if show_all {
+                    let _ = write_out("no sessions found\n")
+                } else {
+                    let _ = write_out("no sessions for ${cfg.cwd} (use /sessions --all to list all folders)\n")
+                }
+            } else {
+                let _ = write_out("${session_list_text(sessions)}\n")
+            }
             return SlashResult { state: state, quit: false }
         }
-        let opened: Option<bloodharness.session.Session> = try { .Some(bloodharness.session.open(args)?) } catch {
+        let parsed: Option<u64> = try { .Some(std.text.parse_u64(arg)?) } catch {
+            std.Malformed { .. } => .None,
+            std.Overflow { .. } => .None,
+        }
+        let list = bloodharness.session.sessions_for_cwd(cfg.cwd)
+        if parsed is .Some(n) && n >= 1 && n <= list.len() {
+            let id = list[n - 1].id.clone()
+            let opened: Option<bloodharness.session.Session> = try { .Some(bloodharness.session.open(id)?) } catch {
+                std.sys.IoError { kind, .. } => {
+                    let _ = write_err("${bloodharness.theme.error_line(t, "could not open session ${id}: ${kind.message()}")}\n")
+                    .None
+                },
+                e => {
+                    let _ = write_err("${bloodharness.theme.error_line(t, "could not open session ${id}: ${std.text.show(e)}")}\n")
+                    .None
+                },
+            }
+            if opened is .Some(s) {
+                let opts = state.options.clone()
+                opts.session_id = s.header.id.clone()
+                let msgs = bloodharness.session.model_messages(s)
+                let next = bloodharness.agent.new_state(opts, s, msgs)
+                let _ = write_out("resumed session ${next.session.header.id} (${next.messages.len()} messages)\n")
+                return SlashResult { state: next, quit: false }
+            }
+            return SlashResult { state: state, quit: false }
+        }
+        let _ = write_err("${bloodharness.theme.error_line(t, "invalid session number: ${arg} (use /sessions to list)")}\n")
+        return SlashResult { state: state, quit: false }
+    }
+    if name == "resume" {
+        if args.is_empty() {
+            let _ = write_err("usage: /resume <id|n>\n")
+            return SlashResult { state: state, quit: false }
+        }
+        let arg = args.trim()
+        let parsed: Option<u64> = try { .Some(std.text.parse_u64(arg)?) } catch {
+            std.Malformed { .. } => .None,
+            std.Overflow { .. } => .None,
+        }
+        let target_id = arg.clone()
+        if parsed is .Some(n) {
+            let list = bloodharness.session.sessions_for_cwd(cfg.cwd)
+            if n >= 1 && n <= list.len() {
+                target_id = list[n - 1].id.clone()
+            } else {
+                let _ = write_err("${bloodharness.theme.error_line(t, "invalid session number: ${arg} (use /sessions to list)")}\n")
+                return SlashResult { state: state, quit: false }
+            }
+        }
+        let opened: Option<bloodharness.session.Session> = try { .Some(bloodharness.session.open(target_id)?) } catch {
             std.sys.IoError { kind, .. } => {
-                let _ = write_err("${bloodharness.theme.error_line(t, "could not open session ${args}: ${kind.message()}")}\n")
+                let _ = write_err("${bloodharness.theme.error_line(t, "could not open session ${target_id}: ${kind.message()}")}\n")
                 .None
             },
             e => {
-                let _ = write_err("${bloodharness.theme.error_line(t, "could not open session ${args}: ${std.text.show(e)}")}\n")
+                let _ = write_err("${bloodharness.theme.error_line(t, "could not open session ${target_id}: ${std.text.show(e)}")}\n")
                 .None
             },
         }
         if opened is .Some(s) {
+            if s.header.cwd != cfg.cwd {
+                let _ = write_err("note: session ${target_id} was opened in ${s.header.cwd} (current: ${cfg.cwd})\n")
+            }
             let opts = state.options.clone()
             opts.session_id = s.header.id.clone()
             let msgs = bloodharness.session.model_messages(s)
@@ -559,6 +864,51 @@ fn handle_slash(move state: bloodharness.agent.AgentState, name: str, args: str,
         }
         return SlashResult { state: state, quit: false }
     }
+    if name == "undo" {
+        let point = bloodharness.session.undo_point(state.session)
+        if !point.found {
+            let _ = write_out("nothing to undo\n")
+            return SlashResult { state: state, quit: false }
+        }
+        let before = state.messages.len()
+        let _ = try { bloodharness.session.append_leaf(mut state.session, point.target)?; true } catch {
+            std.sys.IoError { kind, .. } => {
+                let _ = write_err("${bloodharness.theme.error_line(t, "could not persist undo: ${kind.message()}")}\n")
+                false
+            },
+        }
+        let msgs = bloodharness.session.model_messages(state.session)
+        let after = msgs.len()
+        let undone = if before > after { before - after } else { 0 }
+        let usage = state.total_usage.clone()
+        let next = bloodharness.agent.new_state(state.options, state.session, msgs)
+        next.total_usage = usage
+        let preview = truncate_line(point.user_text, 60)
+        let _ = write_out("undone ${undone} messages (user: \"${preview}\")\n")
+        return SlashResult { state: next, quit: false }
+    }
+    if name == "redo" {
+        let target = bloodharness.session.redo_target(state.session)
+        if target is .None {
+            let _ = write_out("nothing to redo\n")
+            return SlashResult { state: state, quit: false }
+        }
+        let before = state.messages.len()
+        let _ = try { bloodharness.session.append_leaf(mut state.session, target)?; true } catch {
+            std.sys.IoError { kind, .. } => {
+                let _ = write_err("${bloodharness.theme.error_line(t, "could not persist redo: ${kind.message()}")}\n")
+                false
+            },
+        }
+        let msgs = bloodharness.session.model_messages(state.session)
+        let after = msgs.len()
+        let redone = if after > before { after - before } else { 0 }
+        let usage = state.total_usage.clone()
+        let next = bloodharness.agent.new_state(state.options, state.session, msgs)
+        next.total_usage = usage
+        let _ = write_out("redone ${redone} messages\n")
+        return SlashResult { state: next, quit: false }
+    }
     if name == "compact" {
         let next = bloodharness.agent.compact(move state, args, { ev: bloodharness.agent.AgentEvent => {
             match ev {
@@ -578,6 +928,142 @@ fn handle_slash(move state: bloodharness.agent.AgentState, name: str, args: str,
         let window = state.options.context_window
         let pct = if window > 0 { (est * 100) / window } else { 0 }
         let _ = write_out("context: ${est} / ${window} tokens (${pct}%) · ${state.messages.len()} messages · session ${state.session.header.id}\n")
+        return SlashResult { state: state, quit: false }
+    }
+    if name == "stats" {
+        let pname = bloodharness.types.provider_name(state.options.provider)
+        let turns: u64 = 0
+        for m in state.messages {
+            if m.role is bloodharness.types.Role.User {
+                turns += 1
+            }
+        }
+        let u = state.total_usage.clone()
+        let est = bloodharness.stats.estimate_request(state.options.system_prompt, state.options.tool_specs, state.messages)
+        let window = state.options.context_window
+        let pct = if window > 0 { (est * 100) / window } else { 0 }
+        let tool_specs = Vec.new<bloodharness.types.ToolSpec>()
+        let mcp_specs = Vec.new<bloodharness.types.ToolSpec>()
+        for sp in state.options.tool_specs {
+            if sp.name.starts_with("mcp__") {
+                mcp_specs.push(sp.clone())
+            } else {
+                tool_specs.push(sp.clone())
+            }
+        }
+        let catalog = skill_catalog(cfg)
+        let agents = bloodharness.agents.discover_with(cfg.cwd, cfg.agents.agents)
+        let base_prompt = bloodharness.prompt.base_prompt_with_agents(state.options.model, pname, cfg.cwd, state.options.enabled_tools, catalog, agents)
+        let prompt_tokens = bloodharness.stats.estimate_tokens(base_prompt)
+        let tools_tokens = bloodharness.stats.estimate_tokens(std.json.encode(tool_specs))
+        let mcp_tokens = bloodharness.stats.estimate_tokens(std.json.encode(mcp_specs))
+        let skills_tokens = bloodharness.stats.estimate_tokens(catalog)
+        let overhead = prompt_tokens + tools_tokens + mcp_tokens + skills_tokens
+        let lines = Vec.new<str>()
+        lines.push("session: ${state.session.header.id}")
+        lines.push("model: ${state.options.model} (${pname})")
+        lines.push("turns: ${turns}")
+        lines.push("tokens: in ${u.input} · out ${u.output} · cache read ${u.cache_read} · cache write ${u.cache_write}")
+        lines.push("context: ${bloodharness.theme.format_thousands(est)}/${bloodharness.theme.format_thousands(window)} tokens (${pct}%) · ${state.messages.len()} messages")
+        lines.push("overhead: ${overhead} tokens (prompt ${prompt_tokens} · tools ${tools_tokens} · skills ${skills_tokens} · mcp ${mcp_tokens})")
+        let _ = write_out("${std.text.join(lines, "\n")}\n")
+        return SlashResult { state: state, quit: false }
+    }
+    if name == "theme" {
+        let arg = args.trim()
+        if arg.is_empty() {
+            let _ = write_out("theme: ${theme_mode}\n")
+            return SlashResult { state: state, quit: false }
+        }
+        if arg == "blood" || arg == "plain" {
+            let _ = write_out("theme set to ${arg}\n")
+            return SlashResult { state: state, quit: false, theme_mode: arg.clone() }
+        }
+        let _ = write_err("${bloodharness.theme.error_line(t, "unknown theme: ${arg} (use blood or plain)")}\n")
+        return SlashResult { state: state, quit: false }
+    }
+    if name == "btw" {
+        let question = args.trim()
+        if question.is_empty() {
+            let _ = write_err("usage: /btw <question>\n")
+            return SlashResult { state: state, quit: false }
+        }
+        let msgs = Vec.new<bloodharness.types.Message>()
+        msgs.push(bloodharness.types.Message.user(question))
+        let req = bloodharness.types.ChatRequest {
+            provider: state.options.provider,
+            model: state.options.model.clone(),
+            system: state.options.system_prompt.clone(),
+            messages: msgs,
+            tools: Vec.new(),
+            options: bloodharness.agent.provider_options(state),
+        }
+        let answer = ""
+        let failed = ""
+        try {
+            let r = bloodharness.provider.Provider.stream(req, .None, { ev => {
+                match ev {
+                    .TextDelta { text } => { answer.push(text.clone()) },
+                    _ => (),
+                }
+            } })?
+            if r.error is .Some(e) {
+                failed = bloodharness.types.ProviderError.message(e)
+            }
+        } catch {
+            e => { failed = bloodharness.types.ProviderError.message(e) }
+        }
+        if !failed.is_empty() {
+            let _ = write_err("${bloodharness.theme.error_line(t, failed)}\n")
+        } else {
+            let _ = write_out("${answer}\n")
+        }
+        return SlashResult { state: state, quit: false }
+    }
+    if name == "tasks" {
+        let tasks = subagent_tasks(state.messages)
+        if tasks.is_empty() {
+            let _ = write_out("no subagent tasks\n")
+            return SlashResult { state: state, quit: false }
+        }
+        let lines = Vec.new<str>()
+        lines.push("tasks (${tasks.len()}):")
+        let i: u64 = 0
+        while i < tasks.len() {
+            let task = tasks[i].clone()
+            let mark = if task.is_error { "✗" } else { "✓" }
+            lines.push("  ${i + 1}. ${task.agent}  ${task.description}  ${mark} ${task.result}")
+            i += 1
+        }
+        let _ = write_out("${std.text.join(lines, "\n")}\n")
+        return SlashResult { state: state, quit: false }
+    }
+    if name == "diff" {
+        let res = working_tree_diff(cfg.cwd)
+        if !res.is_repo {
+            if !res.error.is_empty() {
+                let _ = write_err("${bloodharness.theme.error_line(t, "git diff failed: ${res.error}")}\n")
+            } else {
+                let _ = write_out("not a git repository: ${cfg.cwd}\n")
+            }
+            return SlashResult { state: state, quit: false }
+        }
+        if res.diff.trim().is_empty() {
+            let _ = write_out("no changes in working tree\n")
+            return SlashResult { state: state, quit: false }
+        }
+        let max_chars: u64 = 20_000
+        let body = if res.diff.len() > max_chars {
+            let cut = res.diff.floor_char_boundary(max_chars)
+            "${res.diff[0..cut]}\n… (diff truncated, ${res.diff.len()} bytes total)\n"
+        } else {
+            res.diff.clone()
+        }
+        let out = Vec.new<str>()
+        for dl in body.lines() {
+            out.push(bloodharness.theme.diff_line(t, dl))
+        }
+        let _ = write_out("${std.text.join(out, "\n")}\n")
         return SlashResult { state: state, quit: false }
     }
     if name == "export" {
@@ -738,7 +1224,8 @@ fn handle_slash(move state: bloodharness.agent.AgentState, name: str, args: str,
 
 pub fn run(cfg: bloodharness.config.Config) -> u8 needs { bloodharness.provider.Provider, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Signals, std.tasks.Tasks, http.Client } {
     let t = bloodharness.theme.make(cfg.theme, std.sys.Stdio.is_tty(1), true)
-    let resolved = resolve_session(cfg)
+    let reader = LineReader.new()
+    let resolved = resolve_session_interactive(cfg, mut reader)
     let .Some(session) = resolved.session.clone() else {
         std.sys.Stdio.eprintln("error: ${resolved.error}")
         return 1
@@ -752,14 +1239,14 @@ pub fn run(cfg: bloodharness.config.Config) -> u8 needs { bloodharness.provider.
         return 1
     }
     let width = terminal_width()
-    let boxed = t.enabled
+    let theme_mode = cfg.theme.clone()
     let box_w = bloodharness.theme.box_width(width)
     let _ = write_out("${bloodharness.theme.welcome(t, state.options.model, cfg.provider, cfg.cwd, state.session.header.id)}\n")
-    let reader = LineReader.new()
     let running = true
     let exit_code: u8 = 0
     let pending_skill = ""
     while running {
+        let boxed = t.enabled
         if boxed {
             let est = bloodharness.stats.estimate_request(state.options.system_prompt, state.options.tool_specs, state.messages)
             let status = bloodharness.theme.context_status(t, est, state.options.context_window, state.messages.len(), state.session.header.id)
@@ -795,8 +1282,12 @@ pub fn run(cfg: bloodharness.config.Config) -> u8 needs { bloodharness.provider.
                 if is_slash(trimmed) {
                     let name = slash_name(trimmed)
                     let args = slash_args(trimmed)
-                    let slash = handle_slash(move state, name, args, cfg, t)
+                    let slash = handle_slash(move state, name, args, cfg, t, theme_mode.clone())
                     state = slash.state
+                    if !slash.theme_mode.is_empty() {
+                        theme_mode = slash.theme_mode.clone()
+                        t = bloodharness.theme.make(theme_mode.clone(), std.sys.Stdio.is_tty(1), true)
+                    }
                     if slash.quit {
                         running = false
                         continue

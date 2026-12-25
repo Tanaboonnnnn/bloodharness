@@ -34,6 +34,7 @@ pub struct SessionEntry {
     @std.Json(omit_empty: true) pub first_kept_entry_id: Option<str>,
     @std.Json(omit_empty: true) pub tokens_before: Option<u64>,
     @std.Json(omit_empty: true) pub target_id: Option<str>,
+    @std.Json(omit_empty: true) pub previous_leaf: Option<str>,
     @std.Json(omit_empty: true) pub label: Option<str>,
     @std.Json(omit_empty: true) pub name: Option<str>,
 }
@@ -52,7 +53,16 @@ pub struct SessionSummary {
     pub provider: str,
     pub model: str,
     pub timestamp: str,
+    pub updated: str,
     pub message_count: u64,
+    pub preview: str,
+}
+
+pub struct UndoPoint {
+    pub found: bool,
+    pub target: Option<str>,
+    pub user_text: str,
+    pub messages: u64,
 }
 
 pub fn now_iso() -> str needs { std.sys.Clock } {
@@ -106,8 +116,15 @@ pub fn empty_entry(kind: str, id: str, parent_id: Option<str>, timestamp: str) -
         kind: kind.clone(), id: id.clone(), parent_id: parent_id.clone(), timestamp: timestamp.clone(),
         message: .None, provider: .None, model: .None, summary: .None,
         first_kept_entry_id: .None, tokens_before: .None, target_id: .None,
-        label: .None, name: .None,
+        previous_leaf: .None, label: .None, name: .None,
     }
+}
+
+pub fn leaf_entry(id: str, parent_id: Option<str>, timestamp: str, target: Option<str>, previous: Option<str>) -> SessionEntry {
+    let e = empty_entry("leaf", id, parent_id, timestamp)
+    e.target_id = target.clone()
+    e.previous_leaf = previous.clone()
+    e
 }
 
 pub fn message_entry(id: str, parent_id: Option<str>, timestamp: str, message: bloodharness.types.Message) -> SessionEntry {
@@ -238,7 +255,14 @@ pub fn open(id: str) -> Session needs { std.sys.Fs, std.sys.Env } fails { std.sy
         }
         i += 1
     }
-    let leaf: Option<str> = if entries.len() > 0 { .Some(entries[entries.len() - 1].id.clone()) } else { .None }
+    let leaf: Option<str> = .None
+    for e in entries {
+        if e.kind == "leaf" {
+            leaf = e.target_id.clone()
+        } else {
+            leaf = .Some(e.id.clone())
+        }
+    }
     Session { header: h, entries: entries, leaf: leaf, path: p }
 }
 
@@ -286,6 +310,52 @@ pub fn append_model_change(mut s: Session, provider: str, model: str) -> Session
 pub fn append_compaction(mut s: Session, summary: str, first_kept_entry_id: str, tokens_before: u64) -> SessionEntry needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
     let e = compaction_entry(new_entry_id(), s.leaf.clone(), now_iso(), summary, first_kept_entry_id, tokens_before)
     append(mut s, e)?
+}
+
+// Moves the active leaf to `target` (None = before the first entry) and persists a `leaf`
+// entry so the position survives /resume. `previous_leaf` records where the leaf came from
+// so /redo can move it forward again.
+pub fn append_leaf(mut s: Session, target: Option<str>) -> SessionEntry needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    let previous = s.leaf.clone()
+    let e = leaf_entry(new_entry_id(), s.leaf, now_iso(), target, previous)
+    let appended = append(mut s, e)?
+    s.leaf = target.clone()
+    appended
+}
+
+// Finds the last user message on the active branch: undo moves the leaf to its parent.
+pub fn undo_point(s: Session) -> UndoPoint {
+    let branch = active_branch(s)
+    let i = branch.len()
+    while i > 0 {
+        i -= 1
+        let e = branch[i].clone()
+        if e.kind == "message" && e.message is .Some(m) && m.role is bloodharness.types.Role.User {
+            let count: u64 = 0
+            let j = i
+            while j < branch.len() {
+                if branch[j].kind == "message" {
+                    count += 1
+                }
+                j += 1
+            }
+            return UndoPoint { found: true, target: e.parent_id.clone(), user_text: m.text(), messages: count }
+        }
+    }
+    UndoPoint { found: false, target: .None, user_text: "", messages: 0 }
+}
+
+// Redo is available only when the newest entry is a `leaf` entry (nothing was appended since
+// the undo); it returns the leaf recorded before that undo.
+pub fn redo_target(s: Session) -> Option<str> {
+    if s.entries.len() == 0 {
+        return .None
+    }
+    let last = s.entries[s.entries.len() - 1].clone()
+    if last.kind == "leaf" {
+        return last.previous_leaf.clone()
+    }
+    .None
 }
 
 pub fn active_branch(s: Session) -> Vec<SessionEntry> {
@@ -404,6 +474,30 @@ fn read_header(path: str) -> Option<SessionHeader> needs { std.sys.Fs } {
     .None
 }
 
+pub fn preview_text(text: str, max: u64) -> str {
+    let flat = std.text.replace(text, "\n", " ")
+    let trimmed = flat.trim()
+    if trimmed.len() <= max {
+        return trimmed.clone()
+    }
+    let cut = trimmed.floor_char_boundary(max)
+    "${trimmed[0..cut]}…"
+}
+
+fn sort_summaries_newest(mut out: Vec<SessionSummary>) {
+    let i: u64 = 1
+    while i < out.len() {
+        let cur = out[i].clone()
+        let j = i
+        while j > 0 && std.text.cmp(out[j - 1].updated, cur.updated) == .Less {
+            out[j] = out[j - 1].clone()
+            j -= 1
+        }
+        out[j] = cur
+        i += 1
+    }
+}
+
 pub fn list_sessions() -> Vec<SessionSummary> needs { std.sys.Fs, std.sys.Env } {
     let out = Vec.new<SessionSummary>()
     let dir = bloodharness.config.paths().sessions_dir
@@ -424,17 +518,50 @@ pub fn list_sessions() -> Vec<SessionSummary> needs { std.sys.Fs, std.sys.Env } 
                 std.Malformed { .. } => .None,
             }
             let count: u64 = 0
+            let updated = h.timestamp.clone()
+            let preview = ""
+            let has_preview = false
             if text is .Some(t) {
+                let first = true
                 for line in t.lines() {
-                    if line.contains("\"type\":\"message\"") {
+                    let trimmed = line.trim()
+                    if trimmed.is_empty() {
+                        continue
+                    }
+                    if first {
+                        first = false
+                        continue
+                    }
+                    if trimmed.contains("\"type\":\"message\"") {
                         count += 1
+                    }
+                    let parsed: Option<SessionEntry> = try { .Some(std.json.decode<SessionEntry>(trimmed)?) } catch {
+                        std.json.Bad { .. } => .None,
+                    }
+                    if parsed is .Some(entry) {
+                        updated = entry.timestamp.clone()
+                        if !has_preview && entry.kind == "message" && entry.message is .Some(m) && m.role is bloodharness.types.Role.User {
+                            preview = preview_text(m.text(), 60)
+                            has_preview = true
+                        }
                     }
                 }
             }
             out.push(SessionSummary {
                 id: h.id, path: path, cwd: h.cwd, provider: h.provider, model: h.model,
-                timestamp: h.timestamp, message_count: count,
+                timestamp: h.timestamp, updated: updated, message_count: count, preview: preview,
             })
+        }
+    }
+    sort_summaries_newest(mut out)
+    out
+}
+
+pub fn sessions_for_cwd(cwd: str) -> Vec<SessionSummary> needs { std.sys.Fs, std.sys.Env } {
+    let out = Vec.new<SessionSummary>()
+    for s in list_sessions() {
+        if s.cwd == cwd {
+            out.push(s.clone())
         }
     }
     out

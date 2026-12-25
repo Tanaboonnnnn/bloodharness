@@ -22,6 +22,12 @@ pub enum Command {
     Stats { json: bool },
     McpList { json: bool },
     McpTest { name: str },
+    SessionList { json: bool, all: bool },
+    SessionExport { id: str, path: Option<str> },
+    ExecReview { json: bool },
+    Init,
+    SkillList { json: bool },
+    AgentList { json: bool },
     Version,
     Help,
     Invalid { message: str },
@@ -49,8 +55,10 @@ pub struct CliArgs {
     pub theme: Option<str>,
     pub continue_session: bool,
     pub resume: Option<str>,
+    pub resume_picker: bool,
     pub session: Option<str>,
     pub fork: Option<str>,
+    pub all_sessions: bool,
     pub json: bool,
     pub device: bool,
     pub no_mcp: bool,
@@ -104,6 +112,7 @@ pub struct Config {
     pub theme: str,
     pub continue_session: bool,
     pub resume: str,
+    pub resume_picker: bool,
     pub session: str,
     pub fork: str,
     pub context_window: u64,
@@ -214,7 +223,8 @@ pub fn parse_args(args: [str]) -> CliArgs {
         provider: .None, model: .None, cwd: .None, max_turns: .None,
         yolo: false, readonly: false, tools: .None, no_context_files: false,
         base_url: .None, theme: .None, continue_session: false,
-        resume: .None, session: .None, fork: .None, json: false, device: false, no_mcp: false,
+        resume: .None, resume_picker: false, session: .None, fork: .None, all_sessions: false,
+        json: false, device: false, no_mcp: false,
         no_skills: false, no_commands: false, no_hooks: false,
     }
     let i: u64 = 0
@@ -238,7 +248,17 @@ pub fn parse_args(args: [str]) -> CliArgs {
             i += 2
             continue
         }
-        if a == "--provider" || a == "--model" || a == "--cwd" || a == "--base-url" || a == "--theme" || a == "--resume" || a == "--session" || a == "--fork" || a == "--tools" || a == "--max-turns" {
+        if a == "--resume" {
+            if i + 1 < n && !args[i + 1].starts_with("-") {
+                cli.resume = .Some(args[i + 1].clone())
+                i += 2
+            } else {
+                cli.resume_picker = true
+                i += 1
+            }
+            continue
+        }
+        if a == "--provider" || a == "--model" || a == "--cwd" || a == "--base-url" || a == "--theme" || a == "--session" || a == "--fork" || a == "--tools" || a == "--max-turns" {
             if i + 1 >= n {
                 cli.command = Command.Invalid { message: "${a} requires a value" }
                 return cli
@@ -254,8 +274,6 @@ pub fn parse_args(args: [str]) -> CliArgs {
                 cli.base_url = .Some(v)
             } else if a == "--theme" {
                 cli.theme = .Some(v)
-            } else if a == "--resume" {
-                cli.resume = .Some(v)
             } else if a == "--session" {
                 cli.session = .Some(v)
             } else if a == "--fork" {
@@ -327,6 +345,11 @@ pub fn parse_args(args: [str]) -> CliArgs {
             i += 1
             continue
         }
+        if a == "--all" {
+            cli.all_sessions = true
+            i += 1
+            continue
+        }
         if a == "--device" {
             cli.device = true
             i += 1
@@ -337,9 +360,79 @@ pub fn parse_args(args: [str]) -> CliArgs {
                 cli.command = Command.Invalid { message: "exec requires a prompt" }
                 return cli
             }
+            if args[i + 1] == "review" {
+                cli.command = Command.ExecReview { json: false }
+                i += 2
+                continue
+            }
             cli.command = Command.Exec { prompt: args[i + 1].clone(), json: false }
             i += 2
             continue
+        }
+        if a == "init" {
+            cli.command = Command.Init
+            i += 1
+            continue
+        }
+        if a == "session" {
+            if i + 1 >= n {
+                cli.command = Command.SessionList { json: false, all: false }
+                i += 1
+                continue
+            }
+            let sub = args[i + 1].clone()
+            if sub == "list" {
+                cli.command = Command.SessionList { json: false, all: false }
+                i += 2
+                continue
+            }
+            if sub == "export" {
+                if i + 2 >= n {
+                    cli.command = Command.Invalid { message: "session export requires a session id" }
+                    return cli
+                }
+                let id = args[i + 2].clone()
+                if i + 3 < n && !args[i + 3].starts_with("-") {
+                    cli.command = Command.SessionExport { id: id, path: .Some(args[i + 3].clone()) }
+                    i += 4
+                } else {
+                    cli.command = Command.SessionExport { id: id, path: .None }
+                    i += 3
+                }
+                continue
+            }
+            cli.command = Command.Invalid { message: "unknown session subcommand: ${sub} (use list or export <id> [path])" }
+            return cli
+        }
+        if a == "skill" {
+            if i + 1 >= n {
+                cli.command = Command.SkillList { json: false }
+                i += 1
+                continue
+            }
+            let sub = args[i + 1].clone()
+            if sub == "list" {
+                cli.command = Command.SkillList { json: false }
+                i += 2
+                continue
+            }
+            cli.command = Command.Invalid { message: "unknown skill subcommand: ${sub} (use list)" }
+            return cli
+        }
+        if a == "agent" {
+            if i + 1 >= n {
+                cli.command = Command.AgentList { json: false }
+                i += 1
+                continue
+            }
+            let sub = args[i + 1].clone()
+            if sub == "list" {
+                cli.command = Command.AgentList { json: false }
+                i += 2
+                continue
+            }
+            cli.command = Command.Invalid { message: "unknown agent subcommand: ${sub} (use list)" }
+            return cli
         }
         if a == "login" {
             if i + 1 >= n {
@@ -419,6 +512,18 @@ pub fn parse_args(args: [str]) -> CliArgs {
         .McpList { .. } => {
             cli.command = Command.McpList { json: cli.json }
         },
+        .SessionList { .. } => {
+            cli.command = Command.SessionList { json: cli.json, all: cli.all_sessions }
+        },
+        .ExecReview { .. } => {
+            cli.command = Command.ExecReview { json: cli.json }
+        },
+        .SkillList { .. } => {
+            cli.command = Command.SkillList { json: cli.json }
+        },
+        .AgentList { .. } => {
+            cli.command = Command.AgentList { json: cli.json }
+        },
         .Login { provider, .. } => {
             cli.command = Command.Login { provider: provider, device: cli.device }
         },
@@ -489,6 +594,7 @@ pub fn resolve(cli: CliArgs, file: FileConfig, p: Paths, cwd: str) -> Config {
     let max_tokens = file.max_tokens ?? DEFAULT_MAX_TOKENS
     let temperature = file.temperature
     let resume = cli.resume.clone() ?? ""
+    let resume_picker = cli.resume_picker
     let session = cli.session.clone() ?? ""
     let fork = cli.fork.clone() ?? ""
     let command = cli.command.clone()
@@ -509,6 +615,7 @@ pub fn resolve(cli: CliArgs, file: FileConfig, p: Paths, cwd: str) -> Config {
         theme: theme,
         continue_session: cli.continue_session,
         resume: resume,
+        resume_picker: resume_picker,
         session: session,
         fork: fork,
         context_window: context_window,
@@ -574,10 +681,16 @@ pub fn help_text() -> str {
     out.push("  (none)                    start the interactive REPL")
     out.push("  -p, --print \"prompt\"      print the final response and exit")
     out.push("  exec \"prompt\" [--json]    run one prompt headless (JSONL events with --json)")
+    out.push("  exec review [--json]      review the working tree git diff headless")
+    out.push("  init                      generate AGENTS.md from the repo (built-in /init)")
     out.push("  login openai [--device]   sign in with OpenAI OAuth (ChatGPT/Codex)")
     out.push("  logout [provider]         remove stored credentials")
     out.push("  models [--json]           list known models")
     out.push("  stats [--json]            report harness overhead tokens")
+    out.push("  session list [--json] [--all]  list saved sessions for this folder (--all: every folder)")
+    out.push("  session export <id> [path]  export a session JSONL to stdout or a file")
+    out.push("  skill list [--json]       list discovered skills")
+    out.push("  agent list [--json]       list discovered agents")
     out.push("  mcp list [--json]         list configured MCP servers and tool counts")
     out.push("  mcp test <name>           connect to an MCP server and list its tools")
     out.push("  --version, -v             print the version")
@@ -599,7 +712,8 @@ pub fn help_text() -> str {
     out.push("  --base-url <url>          override the provider API base URL")
     out.push("  --theme <blood|plain>     terminal colour theme (default blood)")
     out.push("  --continue                resume the most recent session for this cwd")
-    out.push("  --resume <id>             resume an existing session")
+    out.push("  --resume [id]             resume a session by id, or pick one from a numbered list")
+    out.push("  --all                     with session list: include sessions from every folder")
     out.push("  --session <id>            use or create a session with this id")
     out.push("  --fork <id>               fork an existing session into a new one")
     out.push("")

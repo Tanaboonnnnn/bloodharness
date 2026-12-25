@@ -81,7 +81,7 @@ pub fn run() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Proce
     }
     let cmd = cfg.command.clone()
     let wants_mcp = match cmd {
-        .Repl | .Print { .. } | .Exec { .. } | .Stats { .. } => true,
+        .Repl | .Print { .. } | .Exec { .. } | .Stats { .. } | .ExecReview { .. } | .Init => true,
         _ => false,
     }
     if wants_mcp && cfg.mcp.enabled && !cfg.mcp.servers.is_empty() {

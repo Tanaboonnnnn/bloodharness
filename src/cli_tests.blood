@@ -475,3 +475,281 @@ test "mcp test unknown and disabled servers" {
         assert err.contains("disabled")
     }
 }
+
+priv fn cfg_at(args: [str], cwd: str) -> bloodharness.config.Config {
+    let paths = bloodharness.config.Paths {
+        config_dir: "/cfg/bloodharness",
+        config_file: "/cfg/bloodharness/config.json",
+        auth_file: "/cfg/bloodharness/auth.json",
+        data_dir: "/data/bloodharness",
+        sessions_dir: "/data/bloodharness/sessions",
+    }
+    bloodharness.config.resolve(bloodharness.config.parse_args(args), bloodharness.config.FileConfig.empty(), paths, cwd)
+}
+
+priv fn write_mem_file(path: str, content: str) needs { std.sys.Fs } {
+    let dir: Option<str> = try { .Some(std.path.parent(path)?) } catch {
+        std.NotFound { .. } => .None,
+    }
+    if dir is .Some(d) {
+        let _ = try { std.sys.Fs.make_dir_all(d)?; true } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+    let _ = try { std.sys.Fs.write(path, std.bytes.of_str(content))?; true } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn init_git_repo(repo: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let _ = try { std.sys.Fs.make_dir_all(repo)?; true } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let init = Vec.new<str>()
+    init.push("git")
+    init.push("init")
+    init.push("-q")
+    let r1 = bloodharness.hooks.run_capture(init, repo, Vec.new(), "", 10_000)
+    if r1.exit_code != 0 {
+        return false
+    }
+    let _ = try { std.sys.Fs.write_atomic(std.path.join(repo, "a.txt"), std.bytes.of_str("old\n"))?; true } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let add = Vec.new<str>()
+    add.push("git")
+    add.push("add")
+    add.push("a.txt")
+    let r2 = bloodharness.hooks.run_capture(add, repo, Vec.new(), "", 10_000)
+    if r2.exit_code != 0 {
+        return false
+    }
+    let commit = Vec.new<str>()
+    commit.push("git")
+    commit.push("-c")
+    commit.push("user.email=t@t")
+    commit.push("-c")
+    commit.push("user.name=T")
+    commit.push("-c")
+    commit.push("commit.gpgsign=false")
+    commit.push("commit")
+    commit.push("-q")
+    commit.push("-m")
+    commit.push("init")
+    let r3 = bloodharness.hooks.run_capture(commit, repo, Vec.new(), "", 10_000)
+    r3.exit_code == 0
+}
+
+test "session list and export" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        set_env()
+        let s = bloodharness.session.create("/work", "openai", "gpt-5.2")?
+        let sid = s.header.id.clone()
+        let _ = bloodharness.session.append_message(mut s, bloodharness.types.Message.user("hello"))?
+        let code = bloodharness.cli.cmd_session_list(cfg_at(["--no-context-files"], "/work"), false, false)
+        assert code == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains(sid)
+        assert out.contains("1 messages")
+        assert out.contains("/work")
+        std.sys.Stdio.Capture.clear_stdout()
+        let code2 = bloodharness.cli.cmd_session_list(cfg_at(["--no-context-files"], "/work"), true, false)
+        assert code2 == 0
+        let v = std.json.Value.parse(std.sys.Stdio.Capture.stdout_text()?)?
+        assert v is .List { items } && items.len() == 1
+        let first = v.at(0)?
+        assert first.get("id")?.as_str() is .Some(x) && x == sid
+        assert first.get("cwd")?.as_str() is .Some(x) && x == "/work"
+        assert first.get("messages")?.as_u64() is .Some(1)
+        assert first.get("updated")?.as_str() is .Some(_)
+        std.sys.Stdio.Capture.clear_stdout()
+        let code3 = bloodharness.cli.cmd_session_export(cfg(), sid, .None)
+        assert code3 == 0
+        let exported = std.sys.Stdio.Capture.stdout_text()?
+        assert exported.contains("\"type\":\"session\"")
+        assert exported.contains("\"type\":\"message\"")
+        std.sys.Stdio.Capture.clear_stdout()
+        let code4 = bloodharness.cli.cmd_session_export(cfg(), sid, .Some("/data/export.jsonl"))
+        assert code4 == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("exported to /data/export.jsonl")
+        assert std.sys.Fs.read_text("/data/export.jsonl")?.contains("\"type\":\"message\"")
+        let code5 = bloodharness.cli.cmd_session_export(cfg(), "missing", .None)
+        assert code5 == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("could not open session missing")
+    }
+}
+
+test "exec review builds a prompt from the git diff" {
+    let prompt = bloodharness.cli.review_prompt("diff --git a/x b/x\n+hello\n")
+    assert prompt.contains("Review the following git diff")
+    assert prompt.contains("```diff")
+    assert prompt.contains("+hello")
+    assert prompt.contains("diff --git a/x b/x")
+}
+
+test "exec review runs the agent on a real diff" {
+    provide { bloodharness.provider.StubProvider(bloodharness.provider.StubReply.text("reviewed")), std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("bh-review")?
+        defer std.r#test.TempDir.close(move t)?
+        std.sys.Env.Test.set("HOME", t.path())
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", t.path())
+        std.sys.Env.Test.set("XDG_DATA_HOME", t.path())
+        let repo = std.path.join(t.path(), "repo")
+        assert init_git_repo(repo)
+        let _ = std.sys.Fs.write_atomic(std.path.join(repo, "a.txt"), std.bytes.of_str("new\n"))?
+        let code = bloodharness.cli.cmd_exec_review(cfg_at(["--no-context-files"], repo), false)
+        assert code == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("reviewed")
+        let sessions = bloodharness.session.list_sessions()
+        assert sessions.len() == 1
+        let opened = bloodharness.session.open(sessions[0].id.clone())?
+        let found = false
+        for m in bloodharness.session.messages(opened) {
+            if m.role is bloodharness.types.Role.User && m.text().contains("+new") {
+                found = true
+            }
+        }
+        assert found
+    }
+    provide { bloodharness.provider.StubProvider(bloodharness.provider.StubReply.text("x")), std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("bh-review-norepo")?
+        defer std.r#test.TempDir.close(move t)?
+        std.sys.Env.Test.set("HOME", t.path())
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", t.path())
+        std.sys.Env.Test.set("XDG_DATA_HOME", t.path())
+        let code = bloodharness.cli.cmd_exec_review(cfg_at(["--no-context-files"], t.path()), false)
+        assert code == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("not a git repository")
+    }
+    provide { bloodharness.provider.StubProvider(bloodharness.provider.StubReply.text("x")), std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("bh-review-clean")?
+        defer std.r#test.TempDir.close(move t)?
+        std.sys.Env.Test.set("HOME", t.path())
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", t.path())
+        std.sys.Env.Test.set("XDG_DATA_HOME", t.path())
+        let repo = std.path.join(t.path(), "repo")
+        assert init_git_repo(repo)
+        let code = bloodharness.cli.cmd_exec_review(cfg_at(["--no-context-files"], repo), false)
+        assert code == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("no diff to review")
+    }
+}
+
+test "init runs the built-in init command headlessly" {
+    provide { bloodharness.provider.StubProvider(bloodharness.provider.StubReply.text("ok")), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks } {
+        set_env()
+        let code = bloodharness.cli.cmd_init(base_cfg(["--no-context-files"]))
+        assert code == 0
+        let sessions = bloodharness.session.list_sessions()
+        assert sessions.len() == 1
+        let opened = bloodharness.session.open(sessions[0].id.clone())?
+        let found = false
+        for m in bloodharness.session.messages(opened) {
+            if m.role is bloodharness.types.Role.User && m.text().contains("AGENTS.md") {
+                found = true
+            }
+        }
+        assert found
+    }
+}
+
+test "skill and agent list human and json" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Env.Test } {
+        set_env()
+        write_mem_file("/work/.bloodharness/skills/release.md", "---\nname: Release\ndescription: Ship releases\n---\nbody")
+        write_mem_file("/work/.bloodharness/agents/reviewer.md", "---\ndescription: Reviews diffs\nmodel: gpt-4o\n---\nReview.")
+        let code = bloodharness.cli.cmd_skill_list(base_cfg(["--no-context-files"]), false)
+        assert code == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("release")
+        assert out.contains("Ship releases")
+        std.sys.Stdio.Capture.clear_stdout()
+        let code2 = bloodharness.cli.cmd_skill_list(base_cfg(["--no-context-files"]), true)
+        assert code2 == 0
+        let v = std.json.Value.parse(std.sys.Stdio.Capture.stdout_text()?)?
+        assert v is .List { items } && items.len() == 1
+        let first = v.at(0)?
+        assert first.get("id")?.as_str() is .Some("release")
+        assert first.get("description")?.as_str() is .Some("Ship releases")
+        std.sys.Stdio.Capture.clear_stdout()
+        let code3 = bloodharness.cli.cmd_agent_list(base_cfg(["--no-context-files"]), false)
+        assert code3 == 0
+        let out3 = std.sys.Stdio.Capture.stdout_text()?
+        assert out3.contains("general")
+        assert out3.contains("explore")
+        assert out3.contains("reviewer")
+        assert out3.contains("Reviews diffs")
+        assert out3.contains("model=gpt-4o")
+        std.sys.Stdio.Capture.clear_stdout()
+        let code4 = bloodharness.cli.cmd_agent_list(base_cfg(["--no-context-files"]), true)
+        assert code4 == 0
+        let v4 = std.json.Value.parse(std.sys.Stdio.Capture.stdout_text()?)?
+        assert v4 is .List { items } && items.len() == 3
+        let code5 = bloodharness.cli.cmd_skill_list(base_cfg(["--no-context-files", "--no-skills"]), false)
+        assert code5 == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("skills are disabled")
+    }
+}
+
+test "session list filters by cwd and includes preview" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        set_env()
+        let a = bloodharness.session.create("/work", "openai", "gpt-5.2")?
+        let aid = a.header.id.clone()
+        let _ = bloodharness.session.append_message(mut a, bloodharness.types.Message.user("fix the parser bug"))?
+        let b = bloodharness.session.create("/other", "openai", "gpt-5.2")?
+        let bid = b.header.id.clone()
+        let _ = bloodharness.session.append_message(mut b, bloodharness.types.Message.user("other task"))?
+        let code = bloodharness.cli.cmd_session_list(cfg_at(["--no-context-files"], "/work"), false, false)
+        assert code == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains(aid)
+        assert out.contains("fix the parser bug")
+        assert !out.contains(bid)
+        std.sys.Stdio.Capture.clear_stdout()
+        let code2 = bloodharness.cli.cmd_session_list(cfg_at(["--no-context-files"], "/work"), true, false)
+        assert code2 == 0
+        let v = std.json.Value.parse(std.sys.Stdio.Capture.stdout_text()?)?
+        assert v is .List { items } && items.len() == 1
+        let first = v.at(0)?
+        assert first.get("preview")?.as_str() is .Some("fix the parser bug")
+        std.sys.Stdio.Capture.clear_stdout()
+        let code3 = bloodharness.cli.cmd_session_list(cfg_at(["--no-context-files"], "/work"), false, true)
+        assert code3 == 0
+        let out3 = std.sys.Stdio.Capture.stdout_text()?
+        assert out3.contains(aid)
+        assert out3.contains(bid)
+        assert out3.contains("/other")
+        std.sys.Stdio.Capture.clear_stdout()
+        let code4 = bloodharness.cli.cmd_session_list(cfg_at(["--no-context-files"], "/work"), true, true)
+        assert code4 == 0
+        let v4 = std.json.Value.parse(std.sys.Stdio.Capture.stdout_text()?)?
+        assert v4 is .List { items } && items.len() == 2
+    }
+}
+
+test "resume picker in non-interactive mode prints list and exits 1" {
+    provide { bloodharness.provider.StubProvider(bloodharness.provider.StubReply.text("x")), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks } {
+        set_env()
+        let s = bloodharness.session.create("/work", "openai", "gpt-5.2")?
+        let sid = s.header.id.clone()
+        let _ = bloodharness.session.append_message(mut s, bloodharness.types.Message.user("hello"))?
+        let code = bloodharness.cli.cmd_print(cfg_at(["--no-context-files", "--resume"], "/work"), "hi")
+        assert code == 1
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains(sid)
+        assert err.contains("hello")
+        assert err.contains("interactive")
+    }
+    provide { bloodharness.provider.StubProvider(bloodharness.provider.StubReply.text("x")), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks } {
+        set_env()
+        let s = bloodharness.session.create("/other", "openai", "gpt-5.2")?
+        let _ = bloodharness.session.append_message(mut s, bloodharness.types.Message.user("other"))?
+        let code = bloodharness.cli.cmd_print(cfg_at(["--no-context-files", "--continue"], "/work"), "hi")
+        assert code == 1
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("no sessions for /work")
+        assert err.contains("continue")
+    }
+}

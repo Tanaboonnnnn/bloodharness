@@ -58,3 +58,34 @@ test "file roundtrip and fork" {
         assert bloodharness.session.list_sessions().len() == 2
     }
 }
+
+test "leaf entries persist undo and redo across open" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live } {
+        let t = std.r#test.TempDir.with_prefix("bh-undo")?
+        defer std.r#test.TempDir.close(move t)?
+        std.sys.Env.Test.set("XDG_DATA_HOME", t.path())
+        let s = bloodharness.session.create("/work", "openai", "mock")?
+        let id = s.header.id.clone()
+        let _ = bloodharness.session.append_message(mut s, bloodharness.types.Message.user("one"))?
+        let _ = bloodharness.session.append_message(mut s, bloodharness.types.Message.assistant([bloodharness.types.Block.text("reply")]))?
+        let point = bloodharness.session.undo_point(s)
+        assert point.found
+        assert point.messages == 2
+        assert point.user_text == "one"
+        let _ = bloodharness.session.append_leaf(mut s, point.target)?
+        assert bloodharness.session.messages(s).len() == 0
+        let opened = bloodharness.session.open(id)?
+        assert bloodharness.session.messages(opened).len() == 0
+        assert opened.leaf is .None
+        let target = bloodharness.session.redo_target(opened)
+        assert target is .Some(_)
+        let _ = bloodharness.session.append_leaf(mut opened, target)?
+        assert bloodharness.session.messages(opened).len() == 2
+        let reopened = bloodharness.session.open(id)?
+        assert bloodharness.session.messages(reopened).len() == 2
+        assert bloodharness.session.redo_target(reopened) is .None
+        let summary = bloodharness.session.list_sessions()[0].clone()
+        assert summary.updated.len() > 0
+        assert summary.message_count == 2
+    }
+}

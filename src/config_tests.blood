@@ -178,3 +178,53 @@ test "resolve parses config agents" {
     assert cfg.agents.agents[0].allow.len() == 1
     assert cfg.agents.agents[0].system_prompt == "Review."
 }
+
+test "parse session review init skill and agent commands" {
+    let l = bloodharness.config.parse_args(["session", "list", "--json"])
+    assert l.command is .SessionList { json, all } && json && !all
+    let l2 = bloodharness.config.parse_args(["session"])
+    assert l2.command is .SessionList { json, all } && !json && !all
+    let l3 = bloodharness.config.parse_args(["session", "list", "--all", "--json"])
+    assert l3.command is .SessionList { json, all } && json && all
+    let rp = bloodharness.config.parse_args(["--resume"])
+    assert rp.resume_picker
+    assert rp.resume is .None
+    let rp2 = bloodharness.config.parse_args(["--resume", "abc"])
+    assert !rp2.resume_picker
+    assert rp2.resume is .Some("abc")
+    let rp3 = bloodharness.config.parse_args(["--resume", "--continue"])
+    assert rp3.resume_picker && rp3.continue_session
+    let e = bloodharness.config.parse_args(["session", "export", "abc"])
+    assert e.command is .SessionExport { id, path } && id == "abc" && path is .None
+    let e2 = bloodharness.config.parse_args(["session", "export", "abc", "/tmp/out.jsonl"])
+    assert e2.command is .SessionExport { id, path } && id == "abc" && path is .Some(p) && p == "/tmp/out.jsonl"
+    let bad = bloodharness.config.parse_args(["session", "export"])
+    assert bad.command is .Invalid { .. }
+    let bad2 = bloodharness.config.parse_args(["session", "bogus"])
+    assert bad2.command is .Invalid { .. }
+    let r = bloodharness.config.parse_args(["exec", "review", "--json"])
+    assert r.command is .ExecReview { json: true }
+    let r2 = bloodharness.config.parse_args(["exec", "review"])
+    assert r2.command is .ExecReview { json: false }
+    let i = bloodharness.config.parse_args(["init"])
+    assert i.command is .Init
+    let s = bloodharness.config.parse_args(["skill", "list", "--json"])
+    assert s.command is .SkillList { json: true }
+    let s2 = bloodharness.config.parse_args(["skill"])
+    assert s2.command is .SkillList { json: false }
+    let a = bloodharness.config.parse_args(["agent", "list", "--json"])
+    assert a.command is .AgentList { json: true }
+    let a2 = bloodharness.config.parse_args(["agent"])
+    assert a2.command is .AgentList { json: false }
+    let bad3 = bloodharness.config.parse_args(["skill", "bogus"])
+    assert bad3.command is .Invalid { .. }
+    let bad4 = bloodharness.config.parse_args(["agent", "bogus"])
+    assert bad4.command is .Invalid { .. }
+    let h = bloodharness.config.help_text()
+    assert h.contains("session list")
+    assert h.contains("session export")
+    assert h.contains("exec review")
+    assert h.contains("init")
+    assert h.contains("skill list")
+    assert h.contains("agent list")
+}

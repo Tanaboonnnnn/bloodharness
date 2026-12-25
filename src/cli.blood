@@ -35,6 +35,12 @@ pub fn run(cfg: bloodharness.config.Config) -> u8 needs { bloodharness.provider.
         .Models { json } => cmd_models(cfg, json),
         .McpList { json } => cmd_mcp_list(cfg, json),
         .McpTest { name } => cmd_mcp_test(cfg, name),
+        .SessionList { json, all } => cmd_session_list(cfg, json, all),
+        .SessionExport { id, path } => cmd_session_export(cfg, id, path),
+        .ExecReview { json } => cmd_exec_review(cfg, json),
+        .Init => cmd_init(cfg),
+        .SkillList { json } => cmd_skill_list(cfg, json),
+        .AgentList { json } => cmd_agent_list(cfg, json),
         .Repl => bloodharness.repl.run(cfg),
         .Version => {
             write_line(bloodharness.config.version_text())
@@ -441,4 +447,191 @@ pub fn cmd_exec(cfg: bloodharness.config.Config, prompt: str, json: bool) -> u8 
         }
     } }, { _c => bloodharness.agent.Approval.Allow })
     exit_for_stop(stop, state2.aborted)
+}
+
+@derive(std.Json)
+struct SessionListEntry {
+    id: str,
+    cwd: str,
+    updated: str,
+    messages: u64,
+    preview: str,
+    provider: str,
+    model: str,
+    path: str,
+}
+
+pub fn cmd_session_list(cfg: bloodharness.config.Config, json: bool, all: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let sessions = if all { bloodharness.session.list_sessions() } else { bloodharness.session.sessions_for_cwd(cfg.cwd) }
+    let entries = Vec.new<SessionListEntry>()
+    for s in sessions {
+        entries.push(SessionListEntry {
+            id: s.id.clone(), cwd: s.cwd.clone(), updated: s.updated.clone(), messages: s.message_count,
+            preview: s.preview.clone(), provider: s.provider.clone(), model: s.model.clone(), path: s.path.clone(),
+        })
+    }
+    if json {
+        write_line(std.json.encode(entries))
+    } else if entries.is_empty() {
+        if all {
+            write_line("no sessions")
+        } else {
+            write_line("no sessions for ${cfg.cwd} (use --all to list every folder)")
+        }
+    } else {
+        write_line(bloodharness.repl.session_list_text(sessions))
+    }
+    0
+}
+
+pub fn cmd_session_export(cfg: bloodharness.config.Config, id: str, path: Option<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let opened: Option<bloodharness.session.Session> = try { .Some(bloodharness.session.open(id)?) } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("error: could not open session ${id}: ${kind.message()}")
+            .None
+        },
+        e => {
+            std.sys.Stdio.eprintln("error: could not open session ${id}: ${std.text.show(e)}")
+            .None
+        },
+    }
+    let .Some(s) = opened else {
+        return 1
+    }
+    let data = bloodharness.session.export_jsonl(s)
+    if path is .Some(p) {
+        let ok: bool = try { std.sys.Fs.write_atomic(p, std.bytes.of_str(data))?; true } catch {
+            std.sys.IoError { kind, .. } => {
+                std.sys.Stdio.eprintln("error: export failed: ${kind.message()}")
+                false
+            },
+        }
+        if !ok {
+            return 1
+        }
+        write_line("exported to ${p}")
+    } else {
+        let _ = write_out(data)
+    }
+    0
+}
+
+pub fn review_prompt(diff: str) -> str {
+    let max_chars: u64 = 100_000
+    let body = if diff.len() > max_chars {
+        let cut = diff.floor_char_boundary(max_chars)
+        "${diff[0..cut]}\n… (diff truncated, ${diff.len()} bytes total)\n"
+    } else {
+        diff.clone()
+    }
+    "Review the following git diff of the working tree (staged and unstaged changes). Identify bugs, regressions, security issues, and concrete improvements. Be specific with file and line references.\n\n```diff\n${body}\n```"
+}
+
+pub fn cmd_exec_review(cfg: bloodharness.config.Config, json: bool) -> u8 needs { bloodharness.provider.Provider, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Signals, std.tasks.Tasks } {
+    let res = bloodharness.repl.working_tree_diff(cfg.cwd)
+    if !res.is_repo {
+        if !res.error.is_empty() {
+            std.sys.Stdio.eprintln("error: git diff failed: ${res.error}")
+        } else {
+            std.sys.Stdio.eprintln("error: not a git repository: ${cfg.cwd}")
+        }
+        return 1
+    }
+    if res.diff.trim().is_empty() {
+        std.sys.Stdio.eprintln("error: no diff to review")
+        return 1
+    }
+    cmd_exec(cfg, review_prompt(res.diff), json)
+}
+
+pub fn cmd_init(cfg: bloodharness.config.Config) -> u8 needs { bloodharness.provider.Provider, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Signals, std.tasks.Tasks } {
+    let found = bloodharness.commands.resolve_command(cfg.cwd, "init")
+    let .Some(cmd) = found else {
+        std.sys.Stdio.eprintln("error: init command is not available")
+        return 1
+    }
+    let prompt = bloodharness.commands.expand(cmd, "", cfg.cwd)
+    cmd_exec(cfg, prompt, false)
+}
+
+@derive(std.Json)
+struct SkillListEntry {
+    id: str,
+    name: str,
+    description: str,
+    hidden: bool,
+    path: str,
+}
+
+pub fn cmd_skill_list(cfg: bloodharness.config.Config, json: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    if cfg.no_skills {
+        std.sys.Stdio.eprintln("error: skills are disabled")
+        return 1
+    }
+    let skills = bloodharness.skills.discover(cfg.cwd)
+    let entries = Vec.new<SkillListEntry>()
+    for s in skills {
+        entries.push(SkillListEntry {
+            id: s.id.clone(), name: s.name.clone(), description: s.description.clone(),
+            hidden: s.hidden, path: s.path.clone(),
+        })
+    }
+    if json {
+        write_line(std.json.encode(entries))
+    } else if entries.is_empty() {
+        write_line("no skills found")
+    } else {
+        for e in entries {
+            let flags = ""
+            if e.hidden {
+                flags = "  [hidden]"
+            }
+            if e.description.trim().is_empty() {
+                flags = "${flags}  [no description]"
+            }
+            write_line("  ${e.id}  ${e.name}  ${e.description}${flags}")
+        }
+    }
+    0
+}
+
+@derive(std.Json)
+struct AgentListEntry {
+    name: str,
+    mode: str,
+    description: str,
+    model: str,
+    builtin: bool,
+    allow: Vec<str>,
+    deny: Vec<str>,
+    steps: u64,
+}
+
+pub fn cmd_agent_list(cfg: bloodharness.config.Config, json: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let agents = bloodharness.agents.discover_with(cfg.cwd, cfg.agents.agents)
+    let entries = Vec.new<AgentListEntry>()
+    for a in agents {
+        entries.push(AgentListEntry {
+            name: a.name.clone(), mode: a.mode.clone(), description: a.description.clone(),
+            model: a.model.clone(), builtin: a.builtin, allow: a.allow.clone(), deny: a.deny.clone(), steps: a.steps,
+        })
+    }
+    if json {
+        write_line(std.json.encode(entries))
+    } else if entries.is_empty() {
+        write_line("no agents found")
+    } else {
+        for e in entries {
+            let desc = if e.description.trim().is_empty() { "(no description)" } else { e.description.clone() }
+            let flags = ""
+            if e.builtin {
+                flags = "  [built-in]"
+            }
+            if !e.model.is_empty() {
+                flags = "${flags}  model=${e.model}"
+            }
+            write_line("  ${e.name}  ${e.mode}  ${desc}${flags}")
+        }
+    }
+    0
 }
