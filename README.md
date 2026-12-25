@@ -80,6 +80,7 @@ configured.*
 - [Hooks](#hooks)
 - [Custom tools](#custom-tools)
 - [Agents & subagents](#agents--subagents)
+- [Permissions](#permissions)
 - [Architecture](#architecture)
 - [Testing & verification](#testing--verification)
 - [Limitations & roadmap](#limitations--roadmap)
@@ -210,9 +211,11 @@ cannot claim yet (no real-model eval on this device).
   as `leaf` entries; `session list`/`session export`; sessions are scoped to the folder they
   were started in, with `--all` / `/sessions --all` as the escape hatch.
 - **Skills, commands, MCP, hooks, custom tools, agents** — see the dedicated sections below.
-- **Permissions** — the interactive REPL asks `y/N/a` before `bash`, `edit`, `write`, MCP
-  tools, custom tools and `subagent`; `--yolo` allows everything; `--readonly` denies every
-  mutating tool; headless runs auto-approve unless `--readonly` is set.
+- **Permissions** — named modes `ask` (prompt `y/N/a`), `auto` (auto-approve with a review
+  pass: deny/ask rules and risky-pattern escalation, dim `auto-review:` lines), `readonly`
+  (deny mutating tools) and `full` (allow everything); `--permission`, `--yolo`/`--readonly`
+  aliases, `/permission`, and `permissions: { allow, ask, deny }` rules. See
+  [Permissions](#permissions).
 - **Theme** — crimson/arterial truecolor palette with a 256-colour fallback, the Caphar
   capybara banner, streaming markdown via `pkg/md`, coloured tool lines, unified diffs, a
   context bar and a usage footer (`in · out · cache · ctx · tools`). `--theme plain` disables
@@ -403,7 +406,8 @@ bloodharness [options] [command]
 options (before or after the command):
   --provider <openai|anthropic|openai-codex>     --model <id>
   --cwd <dir>                                    --max-turns <n>   (default 50)
-  --yolo                                         --readonly
+  --permission <ask|auto|readonly|full>          --yolo  (alias full)
+  --readonly  (alias readonly)
   --tools <grep,glob,ls|all|default>             --no-context-files
   --no-mcp                                       --no-skills
   --no-commands                                  --no-hooks
@@ -466,6 +470,7 @@ closes each turn. Ctrl-C clears the line or aborts the running turn; Ctrl-D exit
 | `/context` | show context usage for the current session |
 | `/stats` | session id, model/provider, turns, tokens, context and overhead split (`prompt · tools · skills · mcp`) |
 | `/theme [blood\|plain]` | show or switch the theme at runtime |
+| `/permission [mode]` | show or set the permission mode (`ask`, `auto`, `readonly`, `full`) |
 | `/btw <question>` | one-off side question with no tools, not added to the session |
 | `/tasks` | list subagent tasks in this session with their result summaries |
 | `/diff` | show the working-tree git diff (`git diff HEAD`, truncated at 20,000 chars) |
@@ -480,7 +485,8 @@ closes each turn. Ctrl-C clears the line or aborts the running turn; Ctrl-D exit
 
 Approval prompt for mutating tools: `allow <tool>? [y/N/a]` — `y` allows once, `a` allows
 everything for the session, anything else denies (the model receives a denial result and can
-continue).
+continue). The default mode is `ask` interactively and `auto` headless; see
+[Permissions](#permissions).
 
 ### Session picker
 
@@ -514,9 +520,9 @@ On Windows, when `XDG_CONFIG_HOME`/`XDG_DATA_HOME` are unset, config and `auth.j
 under `%APPDATA%\bloodharness` and sessions under `%LOCALAPPDATA%\bloodharness`.
 
 `config.json` accepts camelCase fields matching the flags: `provider`, `model`, `maxTurns`,
-`tools`, `baseUrl`, `theme`, `contextWindow`, `maxTokens`, `temperature`, `yolo`, `readonly`,
-`noContextFiles`, `noSkills`, `noCommands`, `noHooks`, plus the `mcp`, `hooks` and `agents`
-objects described below. Provider selection is top-level (`provider`, `model`, `baseUrl`);
+`tools`, `baseUrl`, `theme`, `contextWindow`, `maxTokens`, `temperature`, `permission`,
+`permissions`, `yolo`, `readonly`, `noContextFiles`, `noSkills`, `noCommands`, `noHooks`, plus
+the `mcp`, `hooks` and `agents` objects described below. Provider selection is top-level (`provider`, `model`, `baseUrl`);
 credentials live in `auth.json` or the environment. A missing or malformed file falls back to
 defaults.
 
@@ -528,6 +534,12 @@ while an **object** defines custom tools (see [Custom tools](#custom-tools)).
   "provider": "openai",
   "model": "gpt-5.2",
   "theme": "blood",
+  "permission": "ask",
+  "permissions": {
+    "allow": ["read", "bash:git status*"],
+    "ask": ["write:.blood/*"],
+    "deny": ["bash:rm -rf*", "write:/etc/*"]
+  },
   "tools": ["read", "bash", "edit", "write", "grep"],
   "mcp": {
     "enabled": true,
@@ -837,6 +849,52 @@ You review code carefully and report concrete findings.
   chars).
 - **REPL:** `/agents` lists agents; `/agents <name>` shows mode, description, model, steps,
   allow/deny and system prompt. **CLI:** `agent list [--json]`.
+
+## Permissions
+
+Every tool call is checked against a permission mode and optional rules. Read-only tools
+(`read`, `grep`, `glob`, `ls`, `skill`) are auto-allowed in `ask`/`auto`/`readonly`; the
+approval-requiring tools are `bash`, `edit`, `write`, `subagent`, MCP tools (`mcp__*`) and
+config-defined custom tools.
+
+| Mode | Behaviour |
+|---|---|
+| `ask` | Read-only tools run; approval-requiring tools prompt `allow <tool>? [y/N/a]` in the REPL. Headless runs deny them with `permission denied: <tool> requires approval in non-interactive mode`. |
+| `auto` | Auto-approve with a review pass: deny rules deny with a reason; ask rules escalate to the approval prompt (headless: deny); risky patterns escalate to the prompt (headless: deny); otherwise allow and print a dim `auto-review: allow <tool> <summary>` line in the REPL. `before_tool` hooks still run first and can block. |
+| `readonly` | Deny every approval-requiring tool (`read-only mode: <tool> is disabled`). |
+| `full` | Allow everything and bypass all rules and risky-pattern checks. |
+
+Defaults: interactive REPL = `ask`; headless (`-p`, `exec`, `exec review`, `init`) = `auto`.
+Precedence: `--permission` > `--yolo` (= `full`) > `--readonly` (= `readonly`) > config
+`permission` > config `yolo`/`readonly` > default. `/permission [mode]` shows or switches the
+mode at runtime.
+
+**Risky patterns** (auto review, approval-requiring calls only): `bash` commands containing
+`rm -rf`/`rm -fr`, `sudo`, `curl`/`wget` piped to `sh`/`bash`, `chmod 777`,
+`git push --force`/`-f`, `mkfs`, `dd of=/dev/`, `shutdown`/`reboot`; `write`/`edit` paths that
+resolve outside the working directory.
+
+**Rules** live in `config.json` under `permissions: { allow: [...], ask: [...], deny: [...] }`.
+Each entry is `tool` or `tool:glob`:
+
+- `bash:git status*` — glob matches the command string.
+- `write:/etc/*`, `edit:src/*`, `read:/etc/*` — glob matches the path (raw or resolved
+  against cwd).
+- `mcp__server__tool`, `deploy`, `mcp__gh__*` — tool name (glob allowed).
+
+Precedence is **deny > ask > allow**; rules apply in `ask`, `auto` and `readonly` (`full`
+bypasses them). An explicit `allow` rule overrides the risky-pattern heuristic. Example:
+
+```json
+{
+  "permission": "auto",
+  "permissions": {
+    "allow": ["read", "bash:git status*", "bash:npm test*"],
+    "ask": ["write:.blood/*", "bash:git push*"],
+    "deny": ["bash:rm -rf*", "write:/etc/*", "mcp__prod__*"]
+  }
+}
+```
 
 ## Architecture
 

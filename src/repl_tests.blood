@@ -1092,3 +1092,81 @@ test "repl resume picker reads a number from stdin" {
         assert std.sys.Stdio.Capture.stdout_text()?.contains("no sessions for /work; starting a new session")
     }
 }
+
+test "repl permission slash shows and sets mode" {
+    provide { bloodharness.provider.StubProvider(bloodharness.provider.StubReply.text("x")), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+        set_env()
+        std.sys.Stdio.Capture.feed_text("/permission\n/permission auto\n/permission\n/permission bogus\n/quit\n")
+        let code = bloodharness.repl.run(base_cfg(["--no-context-files"]))
+        assert code == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert out.contains("permission: ask")
+        assert out.contains("permission set to auto")
+        assert out.contains("permission: auto")
+        assert err.contains("unknown permission mode: bogus")
+    }
+}
+
+test "repl permission auto prints review line and allows write" {
+    let replies = Vec.new<bloodharness.provider.StubReply>()
+    replies.push(bloodharness.provider.StubReply.tool_call("c1", "write", "{\"path\":\"out.txt\",\"content\":\"hi\"}"))
+    replies.push(bloodharness.provider.StubReply.text("done"))
+    provide { ScriptedProvider(replies, ""), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+        set_env()
+        std.sys.Stdio.Capture.feed_text("go\n/quit\n")
+        let code = bloodharness.repl.run(base_cfg(["--no-context-files", "--permission", "auto"]))
+        assert code == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert out.contains("auto-review: allow write out.txt")
+        assert out.contains("Successfully wrote")
+        assert err == ""
+        assert std.sys.Fs.exists("/work/out.txt")?
+    }
+}
+
+test "repl permission slash readonly and full at runtime" {
+    let replies = Vec.new<bloodharness.provider.StubReply>()
+    replies.push(bloodharness.provider.StubReply.tool_call("c1", "write", "{\"path\":\"out.txt\",\"content\":\"hi\"}"))
+    replies.push(bloodharness.provider.StubReply.text("done"))
+    provide { ScriptedProvider(replies.clone(), ""), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+        set_env()
+        std.sys.Stdio.Capture.feed_text("/permission readonly\ngo\n/quit\n")
+        let code = bloodharness.repl.run(base_cfg(["--no-context-files"]))
+        assert code == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("permission set to readonly")
+        assert out.contains("read-only mode: write is disabled")
+        assert !std.sys.Fs.exists("/work/out.txt")?
+    }
+    provide { ScriptedProvider(replies.clone(), ""), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+        set_env()
+        std.sys.Stdio.Capture.feed_text("/permission full\ngo\n/quit\n")
+        let code = bloodharness.repl.run(base_cfg(["--no-context-files"]))
+        assert code == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert out.contains("permission set to full")
+        assert out.contains("Successfully wrote")
+        assert err == ""
+        assert std.sys.Fs.exists("/work/out.txt")?
+    }
+}
+
+test "repl permission auto risky bash prompts and denies" {
+    let replies = Vec.new<bloodharness.provider.StubReply>()
+    replies.push(bloodharness.provider.StubReply.tool_call("c1", "bash", "{\"command\":\"rm -rf /tmp/x\"}"))
+    replies.push(bloodharness.provider.StubReply.text("done"))
+    provide { ScriptedProvider(replies, ""), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+        set_env()
+        std.sys.Stdio.Capture.feed_text("go\nn\n/quit\n")
+        let code = bloodharness.repl.run(base_cfg(["--no-context-files", "--permission", "auto"]))
+        assert code == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert out.contains("auto-review: ask bash rm -rf /tmp/x")
+        assert out.contains("user denied bash")
+        assert err.contains("allow bash? [y/N/a] ")
+    }
+}
