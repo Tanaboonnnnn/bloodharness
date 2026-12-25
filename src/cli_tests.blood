@@ -1,4 +1,6 @@
-// Tests for bloodharness.cli: models listing and logout.
+// Tests for bloodharness.cli: models listing, logout, headless print, exec JSONL/human
+// output, session resume/continue/session/fork wiring, max turns and compaction events.
+// All offline: scripted providers, MemFs, Env.Test, Stdio.Capture, Signals.Test, PoolTasks.
 
 namespace bloodharness.cli_tests
 
@@ -11,6 +13,145 @@ priv fn cfg() -> bloodharness.config.Config {
         sessions_dir: "/tmp/bh-data/sessions",
     }
     bloodharness.config.resolve(bloodharness.config.parse_args([]), bloodharness.config.FileConfig.empty(), paths, "/work")
+}
+
+priv fn base_cfg(args: [str]) -> bloodharness.config.Config {
+    let paths = bloodharness.config.Paths {
+        config_dir: "/cfg/bloodharness",
+        config_file: "/cfg/bloodharness/config.json",
+        auth_file: "/cfg/bloodharness/auth.json",
+        data_dir: "/data/bloodharness",
+        sessions_dir: "/data/bloodharness/sessions",
+    }
+    bloodharness.config.resolve(bloodharness.config.parse_args(args), bloodharness.config.FileConfig.empty(), paths, "/work")
+}
+
+priv fn cfg_window(args: [str], window: u64) -> bloodharness.config.Config {
+    let paths = bloodharness.config.Paths {
+        config_dir: "/cfg/bloodharness",
+        config_file: "/cfg/bloodharness/config.json",
+        auth_file: "/cfg/bloodharness/auth.json",
+        data_dir: "/data/bloodharness",
+        sessions_dir: "/data/bloodharness/sessions",
+    }
+    let file = bloodharness.config.FileConfig.empty()
+    file.context_window = .Some(window)
+    bloodharness.config.resolve(bloodharness.config.parse_args(args), file, paths, "/work")
+}
+
+priv fn set_env() needs { std.sys.Env.TestControl } {
+    std.sys.Env.Test.set("HOME", "/home/tester")
+    std.sys.Env.Test.set("XDG_CONFIG_HOME", "/cfg")
+    std.sys.Env.Test.set("XDG_DATA_HOME", "/data")
+}
+
+priv fn emit_reply(reply: bloodharness.provider.StubReply, req: bloodharness.types.ChatRequest, on_event: bloodharness.types.StreamEvent -> ()) -> bloodharness.types.ChatResult fails { bloodharness.types.ProviderError } {
+    if reply.fail_with is .Some(e) {
+        fail e.clone()
+    }
+    on_event(bloodharness.types.StreamEvent.Start { model: req.model.clone() })
+    let blocks = Vec.new<bloodharness.types.Block>()
+    if !reply.thinking.is_empty() {
+        on_event(bloodharness.types.StreamEvent.ThinkingDelta { text: reply.thinking.clone() })
+        blocks.push(bloodharness.types.Block.Thinking { text: reply.thinking.clone() })
+    }
+    if !reply.text.is_empty() {
+        on_event(bloodharness.types.StreamEvent.TextDelta { text: reply.text.clone() })
+        blocks.push(bloodharness.types.Block.Text { text: reply.text.clone() })
+    }
+    let idx: u64 = 0
+    for c in reply.tool_calls {
+        on_event(bloodharness.types.StreamEvent.ToolCallStart { index: idx, id: c.id.clone(), name: c.name.clone() })
+        on_event(bloodharness.types.StreamEvent.ToolCallDelta { index: idx, arguments: c.arguments.clone() })
+        on_event(bloodharness.types.StreamEvent.ToolCallEnd { index: idx })
+        blocks.push(bloodharness.types.Block.ToolCall { id: c.id.clone(), name: c.name.clone(), arguments: c.arguments.clone() })
+        idx += 1
+    }
+    on_event(bloodharness.types.StreamEvent.Usage { usage: reply.usage.clone() })
+    let stop: bloodharness.types.StopReason = if reply.error is .Some(_) { .Error } else { reply.stop }
+    if reply.error is .Some(e) {
+        on_event(bloodharness.types.StreamEvent.Error { message: bloodharness.types.ProviderError.message(e), retryable: bloodharness.types.ProviderError.is_retryable(e), overflow: bloodharness.types.ProviderError.is_overflow(e) })
+    }
+    on_event(bloodharness.types.StreamEvent.Done { stop: stop })
+    bloodharness.types.ChatResult {
+        message: bloodharness.types.Message { role: .Assistant, content: blocks },
+        usage: reply.usage.clone(),
+        stop: stop,
+        response_id: "scripted",
+        error: reply.error.clone(),
+    }
+}
+
+priv layer ScriptedProvider(replies: Vec<bloodharness.provider.StubReply>, summary: str): bloodharness.provider.Provider {
+    let index: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    fn stream(req: bloodharness.types.ChatRequest, cancel: Option<std.tasks.CancelToken>, on_event: bloodharness.types.StreamEvent -> ()) -> bloodharness.types.ChatResult fails { bloodharness.types.ProviderError } {
+        let reply: bloodharness.provider.StubReply = if req.system == bloodharness.context.SUMMARY_SYSTEM {
+            bloodharness.provider.StubReply.text(summary)
+        } else {
+            let i = index.fetch_add(1u64, std.sync.Ordering.AcqRel)
+            let n = replies.len()
+            if n == 0 {
+                bloodharness.provider.StubReply.text("")
+            } else if i < n {
+                replies.get_cloned(i) ?? bloodharness.provider.StubReply.text("")
+            } else {
+                replies.get_cloned(n - 1) ?? bloodharness.provider.StubReply.text("")
+            }
+        }
+        emit_reply(reply, req, on_event)?
+    }
+}
+
+priv fn json_lines(text: str) -> Vec<std.json.Value> {
+    let out = Vec.new<std.json.Value>()
+    for line in text.lines() {
+        let t = line.trim()
+        if !t.is_empty() {
+            let v: Option<std.json.Value> = try { .Some(std.json.Value.parse(t)?) } catch {
+                std.json.Bad { .. } => .None,
+            }
+            if v is .Some(val) {
+                out.push(val.clone())
+            }
+        }
+    }
+    out
+}
+
+priv fn field_str(v: std.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(f) {
+        return f.as_str() ?? ""
+    }
+    ""
+}
+
+priv fn field_u64(v: std.json.Value, key: str) -> u64 {
+    if v.get_view(key) is .Some(f) {
+        return f.as_u64() ?? 0
+    }
+    0
+}
+
+priv fn field_bool(v: std.json.Value, key: str) -> bool {
+    if v.get_view(key) is .Some(f) {
+        return f.as_bool() ?? false
+    }
+    false
+}
+
+priv fn type_at(lines: Vec<std.json.Value>, i: u64) -> str {
+    if lines.get_view(i) is .Some(v) {
+        return field_str(v.clone(), "type")
+    }
+    ""
+}
+
+priv fn tool_replies() -> Vec<bloodharness.provider.StubReply> {
+    let replies = Vec.new<bloodharness.provider.StubReply>()
+    replies.push(bloodharness.provider.StubReply.tool_call("c1", "read", "{\"path\":\"a.txt\"}"))
+    let usage = bloodharness.types.Usage { input: 10, output: 5, cache_read: 2, cache_write: 0, total: 15 }
+    replies.push(bloodharness.provider.StubReply.text("final").with_usage(usage))
+    replies
 }
 
 test "models json lists the provider catalog" {
@@ -33,5 +174,244 @@ test "logout with no credentials reports nothing stored" {
         assert code == 0
         let out = std.sys.Stdio.Capture.stdout_text()?
         assert out.contains("no stored credentials")
+    }
+}
+
+test "print outputs the final assistant text only" {
+    provide { bloodharness.provider.StubProvider(bloodharness.provider.StubReply.text("hello world")), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks } {
+        set_env()
+        let code = bloodharness.cli.cmd_print(base_cfg(["--no-context-files"]), "hi")
+        assert code == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert out == "hello world\n"
+        assert err == ""
+    }
+}
+
+test "print with a tool call writes tool lines to stderr" {
+    provide { ScriptedProvider(tool_replies(), ""), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks } {
+        set_env()
+        std.sys.Fs.make_dir_all("/work")?
+        let _ = std.sys.Fs.write_atomic("/work/a.txt", std.bytes.of_str("alpha\n"))?
+        let code = bloodharness.cli.cmd_print(base_cfg(["--no-context-files"]), "read a.txt")
+        assert code == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert out == "final\n"
+        assert err.contains("● read a.txt")
+        assert err.contains("✓ read")
+    }
+}
+
+test "print exits 1 on provider error" {
+    let reply = bloodharness.provider.StubReply.text("").with_fail(bloodharness.types.ProviderError.Auth { message: "no key" })
+    provide { bloodharness.provider.StubProvider(reply), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks } {
+        set_env()
+        let code = bloodharness.cli.cmd_print(base_cfg(["--no-context-files"]), "hi")
+        assert code == 1
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("error: no key")
+    }
+}
+
+test "exec json emits JSONL events in order" {
+    provide { ScriptedProvider(tool_replies(), ""), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks } {
+        set_env()
+        std.sys.Fs.make_dir_all("/work")?
+        let _ = std.sys.Fs.write_atomic("/work/a.txt", std.bytes.of_str("alpha\n"))?
+        let code = bloodharness.cli.cmd_exec(base_cfg(["--no-context-files"]), "read a.txt", true)
+        assert code == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err == ""
+        let lines = json_lines(out)
+        assert lines.len() == 9
+        assert type_at(lines, 0) == "turn_start"
+        assert type_at(lines, 1) == "usage"
+        assert type_at(lines, 2) == "tool_call"
+        assert type_at(lines, 3) == "tool_result"
+        assert type_at(lines, 4) == "turn_start"
+        assert type_at(lines, 5) == "text_delta"
+        assert type_at(lines, 6) == "usage"
+        assert type_at(lines, 7) == "turn_end"
+        assert type_at(lines, 8) == "done"
+        let tc = lines[2].clone()
+        assert field_str(tc, "id") == "c1"
+        assert field_str(tc, "name") == "read"
+        assert field_str(tc, "arguments").contains("a.txt")
+        let tr = lines[3].clone()
+        assert field_str(tr, "id") == "c1"
+        assert field_str(tr, "name") == "read"
+        assert !field_bool(tr, "is_error")
+        assert field_str(tr, "diff") == ""
+        let td = lines[5].clone()
+        assert field_str(td, "text") == "final"
+        let usage = lines[6].clone()
+        assert field_u64(usage, "input") == 10
+        assert field_u64(usage, "output") == 5
+        assert field_u64(usage, "cache_read") == 2
+        assert field_u64(usage, "total") == 15
+        assert field_u64(usage, "context_tokens") > 0
+        let done = lines[8].clone()
+        assert field_str(done, "stop") == "stop"
+        assert field_u64(lines[0], "turn") == 1
+    }
+}
+
+test "exec human streams text and tool lines" {
+    provide { ScriptedProvider(tool_replies(), ""), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks } {
+        set_env()
+        std.sys.Fs.make_dir_all("/work")?
+        let _ = std.sys.Fs.write_atomic("/work/a.txt", std.bytes.of_str("alpha\n"))?
+        let code = bloodharness.cli.cmd_exec(base_cfg(["--no-context-files"]), "read a.txt", false)
+        assert code == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert out.contains("● read a.txt")
+        assert out.contains("✓ read")
+        assert out.contains("final")
+        assert err == ""
+    }
+}
+
+test "exec json emits error and done events on failure" {
+    let reply = bloodharness.provider.StubReply.text("").with_fail(bloodharness.types.ProviderError.Auth { message: "no key" })
+    provide { bloodharness.provider.StubProvider(reply), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks } {
+        set_env()
+        let code = bloodharness.cli.cmd_exec(base_cfg(["--no-context-files"]), "hi", true)
+        assert code == 1
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        let lines = json_lines(out)
+        assert lines.len() == 4
+        assert type_at(lines, 0) == "turn_start"
+        assert type_at(lines, 1) == "error"
+        assert field_str(lines[1], "message") == "no key"
+        assert type_at(lines, 2) == "turn_end"
+        assert type_at(lines, 3) == "done"
+        assert field_str(lines[3], "stop") == "error"
+        assert err.contains("error: no key")
+    }
+}
+
+test "print resumes a session and appends messages" {
+    provide { bloodharness.provider.StubProvider(bloodharness.provider.StubReply.text("resumed answer")), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks } {
+        set_env()
+        let seeded = bloodharness.session.create("/work", "openai", "gpt-5.2")?
+        let sid = seeded.header.id.clone()
+        let _ = bloodharness.session.append_message(mut seeded, bloodharness.types.Message.user("earlier"))?
+        let code = bloodharness.cli.cmd_print(base_cfg(["--no-context-files", "--resume", sid.clone()]), "next")
+        assert code == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out == "resumed answer\n"
+        let opened = bloodharness.session.open(sid)?
+        assert bloodharness.session.messages(opened).len() == 3
+    }
+}
+
+test "print continue resumes the latest session for cwd" {
+    provide { bloodharness.provider.StubProvider(bloodharness.provider.StubReply.text("continued")), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks } {
+        set_env()
+        let seeded = bloodharness.session.create("/work", "openai", "gpt-5.2")?
+        let sid = seeded.header.id.clone()
+        let _ = bloodharness.session.append_message(mut seeded, bloodharness.types.Message.user("earlier"))?
+        let code = bloodharness.cli.cmd_print(base_cfg(["--no-context-files", "--continue"]), "next")
+        assert code == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out == "continued\n"
+        let opened = bloodharness.session.open(sid)?
+        assert bloodharness.session.messages(opened).len() == 3
+        assert bloodharness.session.list_sessions().len() == 1
+    }
+}
+
+test "print session uses the given id and fork copies the branch" {
+    provide { bloodharness.provider.StubProvider(bloodharness.provider.StubReply.text("ok")), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks } {
+        set_env()
+        let code = bloodharness.cli.cmd_print(base_cfg(["--no-context-files", "--session", "fixed-id"]), "hi")
+        assert code == 0
+        let opened = bloodharness.session.open("fixed-id")?
+        assert opened.header.id == "fixed-id"
+        assert bloodharness.session.messages(opened).len() == 2
+    }
+    provide { bloodharness.provider.StubProvider(bloodharness.provider.StubReply.text("forked answer")), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks } {
+        set_env()
+        let seeded = bloodharness.session.create("/work", "openai", "gpt-5.2")?
+        let sid = seeded.header.id.clone()
+        let _ = bloodharness.session.append_message(mut seeded, bloodharness.types.Message.user("earlier"))?
+        let code = bloodharness.cli.cmd_print(base_cfg(["--no-context-files", "--fork", sid.clone()]), "next")
+        assert code == 0
+        let sessions = bloodharness.session.list_sessions()
+        assert sessions.len() == 2
+        let forked_id = ""
+        for s in sessions {
+            if s.id != sid {
+                forked_id = s.id.clone()
+            }
+        }
+        assert !forked_id.is_empty()
+        let forked = bloodharness.session.open(forked_id)?
+        assert forked.header.parent_session is .Some(_)
+        assert bloodharness.session.messages(forked).len() == 3
+    }
+}
+
+test "print resume of a missing session exits 1" {
+    provide { bloodharness.provider.StubProvider(bloodharness.provider.StubReply.text("x")), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks } {
+        set_env()
+        let code = bloodharness.cli.cmd_print(base_cfg(["--no-context-files", "--resume", "missing"]), "hi")
+        assert code == 1
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("could not open session missing")
+    }
+}
+
+test "print max turns stops the loop" {
+    let replies = Vec.new<bloodharness.provider.StubReply>()
+    replies.push(bloodharness.provider.StubReply.tool_call("c1", "read", "{\"path\":\"a.txt\"}"))
+    provide { ScriptedProvider(replies, ""), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks } {
+        set_env()
+        std.sys.Fs.make_dir_all("/work")?
+        let _ = std.sys.Fs.write_atomic("/work/a.txt", std.bytes.of_str("alpha\n"))?
+        let code = bloodharness.cli.cmd_print(base_cfg(["--no-context-files", "--max-turns", "2"]), "loop")
+        assert code == 1
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("max turns reached (2)")
+    }
+}
+
+test "exec json emits compaction before the request" {
+    let replies = Vec.new<bloodharness.provider.StubReply>()
+    replies.push(bloodharness.provider.StubReply.text("after compact"))
+    provide { ScriptedProvider(replies, "## Goal\nsummary"), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks } {
+        set_env()
+        let seeded = bloodharness.session.create("/work", "openai", "gpt-5.2")?
+        let sid = seeded.header.id.clone()
+        let long = std.text.repeat("x", 40_000)
+        let i: u64 = 0
+        while i < 6 {
+            let _ = bloodharness.session.append_message(mut seeded, bloodharness.types.Message.user(long))?
+            i += 1
+        }
+        let code = bloodharness.cli.cmd_exec(cfg_window(["--no-context-files", "--resume", sid], 1000), "hi", true)
+        assert code == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        let lines = json_lines(out)
+        let saw_compaction = false
+        let saw_text = false
+        for v in lines {
+            let t = field_str(v, "type")
+            if t == "compaction" {
+                saw_compaction = true
+                assert field_u64(v, "tokens_before") > 0
+                assert field_str(v, "summary").contains("summary")
+            }
+            if t == "text_delta" && field_str(v, "text") == "after compact" {
+                saw_text = true
+            }
+        }
+        assert saw_compaction
+        assert saw_text
     }
 }

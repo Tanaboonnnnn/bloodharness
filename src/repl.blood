@@ -1,6 +1,7 @@
 // Interactive line-mode REPL: blood-red banner, prompt, streaming markdown, tool call lines,
 // diff display, usage footer and slash commands (/help /model /provider /new /resume /fork
-// /compact /context /export /quit). Wave 2 (S5) implements run.
+// /compact /context /export /quit). Also hosts the session-resolution and agent-option
+// helpers shared with the headless CLI commands.
 
 namespace bloodharness.repl
 
@@ -22,7 +23,621 @@ pub fn slash_name(line: str) -> str {
     parts[0].trim().clone()
 }
 
+// "/compact keep tests" -> "keep tests"; "" when there are no arguments.
+pub fn slash_args(line: str) -> str {
+    let t = line.trim()
+    if !t.starts_with("/") {
+        return ""
+    }
+    let rest = t[1..].clone()
+    let idx: Option<u64> = try { .Some(rest.find(" ")?) } catch {
+        std.NotFound { .. } => .None,
+    }
+    if idx is .Some(i) {
+        return rest[(i + 1)..].trim().clone()
+    }
+    ""
+}
+
+pub struct SessionResult {
+    pub session: Option<bloodharness.session.Session>,
+    pub error: str,
+}
+
+// --resume <id> -> open (error if missing); --session <id> -> open or create; --fork <id> ->
+// fork into a new session; --continue -> latest session for this cwd or a new one; default ->
+// create a new session file.
+pub fn resolve_session(cfg: bloodharness.config.Config) -> SessionResult needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
+    let cwd = cfg.cwd.clone()
+    let provider = cfg.provider.clone()
+    let model = cfg.model.clone()
+    if !cfg.resume.is_empty() {
+        let id = cfg.resume.clone()
+        let opened: Option<bloodharness.session.Session> = try { .Some(bloodharness.session.open(id)?) } catch {
+            std.sys.IoError { kind, .. } => {
+                return SessionResult { session: .None, error: "could not open session ${id}: ${kind.message()}" }
+            },
+            e => {
+                return SessionResult { session: .None, error: "could not open session ${id}: ${std.text.show(e)}" }
+            },
+        }
+        return SessionResult { session: opened, error: "" }
+    }
+    if !cfg.session.is_empty() {
+        let id = cfg.session.clone()
+        let opened: Option<bloodharness.session.Session> = try { .Some(bloodharness.session.open_or_create(id, cwd, provider, model)?) } catch {
+            std.sys.IoError { kind, .. } => {
+                return SessionResult { session: .None, error: "could not open session ${id}: ${kind.message()}" }
+            },
+            e => {
+                return SessionResult { session: .None, error: "could not open session ${id}: ${std.text.show(e)}" }
+            },
+        }
+        return SessionResult { session: opened, error: "" }
+    }
+    if !cfg.fork.is_empty() {
+        let id = cfg.fork.clone()
+        let forked: Option<bloodharness.session.Session> = try { .Some(bloodharness.session.fork(id, .None)?) } catch {
+            std.sys.IoError { kind, .. } => {
+                return SessionResult { session: .None, error: "could not fork session ${id}: ${kind.message()}" }
+            },
+            e => {
+                return SessionResult { session: .None, error: "could not fork session ${id}: ${std.text.show(e)}" }
+            },
+        }
+        return SessionResult { session: forked, error: "" }
+    }
+    if cfg.continue_session {
+        if bloodharness.session.latest_for_cwd(cwd) is .Some(id) {
+            let opened: Option<bloodharness.session.Session> = try { .Some(bloodharness.session.open(id)?) } catch {
+                std.sys.IoError { kind, .. } => {
+                    return SessionResult { session: .None, error: "could not open session ${id}: ${kind.message()}" }
+                },
+                e => {
+                    return SessionResult { session: .None, error: "could not open session ${id}: ${std.text.show(e)}" }
+                },
+            }
+            return SessionResult { session: opened, error: "" }
+        }
+    }
+    let created: Option<bloodharness.session.Session> = try { .Some(bloodharness.session.create(cwd, provider, model)?) } catch {
+        std.sys.IoError { kind, .. } => {
+            return SessionResult { session: .None, error: "could not create session: ${kind.message()}" }
+        },
+    }
+    SessionResult { session: created, error: "" }
+}
+
+// System prompt + tool specs are built once at startup and kept in AgentOptions (prefix
+// freeze); /model and /provider rebuild them explicitly.
+pub fn build_options(cfg: bloodharness.config.Config, session_id: str) -> bloodharness.agent.AgentOptions needs { std.sys.Fs, std.sys.Env } {
+    let context = bloodharness.prompt.load_project_context(cfg.cwd, cfg.no_context_files)
+    let system_prompt = bloodharness.prompt.build(cfg.model, cfg.provider, cfg.cwd, cfg.tools, context)
+    let specs = bloodharness.tools.specs(cfg.tools)
+    let kind = bloodharness.types.provider_from_name(cfg.provider) ?? .OpenAi
+    let insecure = cfg.base_url.starts_with("http://") || cfg.base_url.contains("127.0.0.1") || cfg.base_url.contains("localhost")
+    bloodharness.agent.AgentOptions {
+        cwd: cfg.cwd.clone(),
+        max_turns: cfg.max_turns,
+        yolo: cfg.yolo,
+        readonly: cfg.readonly,
+        context_window: cfg.context_window,
+        max_tokens: cfg.max_tokens,
+        temperature: cfg.temperature,
+        enabled_tools: cfg.tools.clone(),
+        system_prompt: system_prompt,
+        tool_specs: specs,
+        provider: kind,
+        model: cfg.model.clone(),
+        session_id: session_id.clone(),
+        base_url: cfg.base_url.clone(),
+        allow_insecure_http: insecure,
+    }
+}
+
+fn truncate_line(s: str, max: u64) -> str {
+    let flat = std.text.replace(s, "\n", " ")
+    if flat.len() <= max {
+        return flat
+    }
+    let cut = flat.floor_char_boundary(max)
+    "${flat[0..cut]}…"
+}
+
+// Short one-line summary of a tool call's arguments for the tool call line.
+pub fn tool_summary(name: str, arguments: str) -> str {
+    let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(arguments)?) } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let key = if name == "bash" {
+        "command"
+    } else if name == "grep" || name == "glob" {
+        "pattern"
+    } else {
+        "path"
+    }
+    let raw = ""
+    if parsed is .Some(v) {
+        if v.get_view(key) is .Some(field) {
+            raw = field.as_str() ?? ""
+        }
+    }
+    if raw.is_empty() {
+        return truncate_line(arguments, 80)
+    }
+    truncate_line(raw, 80)
+}
+
+// Short one-line summary of a tool result for the tool result line.
+pub fn result_summary(content: str) -> str {
+    let first = ""
+    for line in content.lines() {
+        let t = line.trim()
+        if !t.is_empty() {
+            first = t.clone()
+            break
+        }
+    }
+    if first.is_empty() {
+        return "(no output)"
+    }
+    truncate_line(first, 80)
+}
+
+fn write_out(text: str) -> bool needs { std.sys.Stdio } {
+    if text.is_empty() {
+        return true
+    }
+    try {
+        std.sys.Stdio.write_out(std.bytes.of_str(text))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+fn write_err(text: str) -> bool needs { std.sys.Stdio } {
+    if text.is_empty() {
+        return true
+    }
+    try {
+        std.sys.Stdio.write_err_bytes(std.bytes.of_str(text))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+fn terminal_width() -> u64 needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("COLUMNS") is .Some(v) {
+        let parsed: Option<u64> = try { .Some(std.text.parse_u64(v)?) } catch {
+            std.Malformed { .. } => .None,
+            std.Overflow { .. } => .None,
+        }
+        if parsed is .Some(n) && n >= 20 {
+            return n
+        }
+    }
+    100
+}
+
+pub struct LineReader {
+    pub buf: str,
+}
+
+pub fn LineReader.new() -> LineReader {
+    LineReader { buf: "" }
+}
+
+fn take_line(mut r: LineReader) -> Option<str> {
+    let idx: Option<u64> = try { .Some(r.buf.find("\n")?) } catch {
+        std.NotFound { .. } => .None,
+    }
+    if idx is .Some(i) {
+        let line = r.buf[0..i].clone()
+        let rest = r.buf[(i + 1)..].clone()
+        r.buf = rest
+        return .Some(line)
+    }
+    .None
+}
+
+// Reads one line from stdin, buffering partial reads; None at EOF.
+pub fn read_line(mut r: LineReader) -> Option<str> needs { std.sys.Stdio } {
+    loop {
+        if take_line(mut r) is .Some(line) {
+            return .Some(line)
+        }
+        let b = std.bytes.Bytes.new()
+        let n: Option<u64> = try { .Some(std.sys.Stdio.read_in(mut b)?) } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        let .Some(count) = n else {
+            return .None
+        }
+        if count == 0 {
+            if r.buf.is_empty() {
+                return .None
+            }
+            let last = r.buf.clone()
+            r.buf = ""
+            return .Some(last)
+        }
+        let chunk: Option<str> = try { .Some(b.to_str()?) } catch {
+            std.Malformed { .. } => .None,
+        }
+        if chunk is .Some(c) {
+            r.buf.push(c)
+        }
+    }
+}
+
+enum PromptRead {
+    Line { text: str },
+    Interrupted,
+    Eof,
+}
+
+fn pending_int(watcher: Option<std.sys.SignalWatcher>) -> bool needs { std.sys.Signals } {
+    if watcher is .Some(w) {
+        let sig: Option<std.sys.Signal> = try { std.sys.Signals.try_recv(w)? } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        if sig is .Some(.Int) {
+            return true
+        }
+    }
+    false
+}
+
+// Reads one prompt line with a SIGINT watcher open so Ctrl-C never kills the REPL: a pending
+// interrupt discards the line and re-prompts.
+fn read_prompt(mut reader: LineReader) -> PromptRead needs { std.sys.Stdio, std.sys.Signals } {
+    let watcher: Option<std.sys.SignalWatcher> = try { .Some(std.sys.Signals.open([std.sys.Signal.Int])?) } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let result = PromptRead.Eof
+    if pending_int(watcher) {
+        result = PromptRead.Interrupted
+    } else {
+        let line = read_line(mut reader)
+        if pending_int(watcher) {
+            result = PromptRead.Interrupted
+        } else if line is .Some(text) {
+            result = PromptRead.Line { text: text.clone() }
+        } else {
+            result = PromptRead.Eof
+        }
+    }
+    match watcher {
+        .Some(w) => {
+            let _ = try { std.sys.Signals.close(move w)?; true } catch {
+                std.sys.IoError { .. } => false,
+            }
+        },
+        .None => (),
+    }
+    result
+}
+
+priv fn approve_tool(mut reader: LineReader, t: bloodharness.theme.Theme, yolo: bool, readonly: bool, call: bloodharness.types.ToolCall) -> bloodharness.agent.Approval needs { std.sys.Stdio } {
+    if yolo {
+        return bloodharness.agent.Approval.Allow
+    }
+    if readonly {
+        return bloodharness.agent.Approval.Deny
+    }
+    let _ = write_err("allow ${call.name}? [y/N/a] ")
+    let answer = read_line(mut reader) ?? ""
+    let a = std.text.lower(answer.trim())
+    if a == "y" || a == "yes" {
+        return bloodharness.agent.Approval.Allow
+    }
+    if a == "a" || a == "always" {
+        return bloodharness.agent.Approval.AllowAll
+    }
+    bloodharness.agent.Approval.Deny
+}
+
+fn help_text() -> str {
+    let lines = Vec.new<str>()
+    lines.push("commands:")
+    lines.push("  /help                    show this help")
+    lines.push("  /model [id]              show or set the model")
+    lines.push("  /provider [name]         show or set the provider")
+    lines.push("  /new                     start a new session")
+    lines.push("  /resume <id>             resume a session")
+    lines.push("  /fork [entry-id]         fork the current session")
+    lines.push("  /compact [instructions]  summarize earlier context")
+    lines.push("  /context                 show context usage")
+    lines.push("  /export [path]           export the session JSONL")
+    lines.push("  /quit, /exit             exit")
+    "${std.text.join(lines, "\n")}\n"
+}
+
+struct SlashResult {
+    state: bloodharness.agent.AgentState,
+    quit: bool,
+}
+
+fn handle_slash(move state: bloodharness.agent.AgentState, name: str, args: str, cfg: bloodharness.config.Config, t: bloodharness.theme.Theme) -> SlashResult needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Stdio, bloodharness.provider.Provider } {
+    if name == "quit" || name == "exit" {
+        return SlashResult { state: state, quit: true }
+    }
+    if name == "help" {
+        let _ = write_out(help_text())
+        return SlashResult { state: state, quit: false }
+    }
+    if name == "model" {
+        let pname = bloodharness.types.provider_name(state.options.provider)
+        if args.is_empty() {
+            let _ = write_out("model: ${state.options.model} (${pname})\n")
+        } else {
+            let new_model = args.clone()
+            state.options.model = new_model.clone()
+            if bloodharness.config.find_model(pname, new_model) is .Some(info) {
+                state.options.context_window = info.context_window
+            }
+            let context = bloodharness.prompt.load_project_context(cfg.cwd, cfg.no_context_files)
+            state.options.system_prompt = bloodharness.prompt.build(new_model, pname, cfg.cwd, cfg.tools, context)
+            let _ = try { bloodharness.session.append_model_change(mut state.session, pname, new_model)?; true } catch {
+                std.sys.IoError { .. } => false,
+            }
+            let _ = write_out("model set to ${new_model}\n")
+        }
+        return SlashResult { state: state, quit: false }
+    }
+    if name == "provider" {
+        if args.is_empty() {
+            let _ = write_out("provider: ${bloodharness.types.provider_name(state.options.provider)}\n")
+        } else {
+            let kind = bloodharness.types.provider_from_name(args)
+            if kind is .Some(k) {
+                state.options.provider = k
+                let pname = bloodharness.types.provider_name(k)
+                if bloodharness.config.find_model(pname, state.options.model) is .None {
+                    state.options.model = bloodharness.config.default_model(pname)
+                    state.options.context_window = bloodharness.config.context_window_for(pname, state.options.model)
+                }
+                let context = bloodharness.prompt.load_project_context(cfg.cwd, cfg.no_context_files)
+                state.options.system_prompt = bloodharness.prompt.build(state.options.model, pname, cfg.cwd, cfg.tools, context)
+                let _ = try { bloodharness.session.append_model_change(mut state.session, pname, state.options.model)?; true } catch {
+                    std.sys.IoError { .. } => false,
+                }
+                let _ = write_out("provider set to ${pname} (model ${state.options.model})\n")
+            } else {
+                let _ = write_err("${bloodharness.theme.error_line(t, "unknown provider: ${args} (use openai, anthropic, or openai-codex)")}\n")
+            }
+        }
+        return SlashResult { state: state, quit: false }
+    }
+    if name == "new" {
+        let created: Option<bloodharness.session.Session> = try { .Some(bloodharness.session.create(cfg.cwd, bloodharness.types.provider_name(state.options.provider), state.options.model)?) } catch {
+            std.sys.IoError { kind, .. } => {
+                let _ = write_err("${bloodharness.theme.error_line(t, "could not create session: ${kind.message()}")}\n")
+                .None
+            },
+        }
+        if created is .Some(s) {
+            let opts = state.options.clone()
+            opts.session_id = s.header.id.clone()
+            let msgs = bloodharness.session.model_messages(s)
+            let next = bloodharness.agent.new_state(opts, s, msgs)
+            let _ = write_out("new session ${next.session.header.id}\n")
+            return SlashResult { state: next, quit: false }
+        }
+        return SlashResult { state: state, quit: false }
+    }
+    if name == "resume" {
+        if args.is_empty() {
+            let _ = write_err("usage: /resume <id>\n")
+            return SlashResult { state: state, quit: false }
+        }
+        let opened: Option<bloodharness.session.Session> = try { .Some(bloodharness.session.open(args)?) } catch {
+            std.sys.IoError { kind, .. } => {
+                let _ = write_err("${bloodharness.theme.error_line(t, "could not open session ${args}: ${kind.message()}")}\n")
+                .None
+            },
+            e => {
+                let _ = write_err("${bloodharness.theme.error_line(t, "could not open session ${args}: ${std.text.show(e)}")}\n")
+                .None
+            },
+        }
+        if opened is .Some(s) {
+            let opts = state.options.clone()
+            opts.session_id = s.header.id.clone()
+            let msgs = bloodharness.session.model_messages(s)
+            let next = bloodharness.agent.new_state(opts, s, msgs)
+            let _ = write_out("resumed session ${next.session.header.id} (${next.messages.len()} messages)\n")
+            return SlashResult { state: next, quit: false }
+        }
+        return SlashResult { state: state, quit: false }
+    }
+    if name == "fork" {
+        let from: Option<str> = if args.is_empty() { .None } else { .Some(args.clone()) }
+        let forked: Option<bloodharness.session.Session> = try { .Some(bloodharness.session.fork(state.session.header.id, from)?) } catch {
+            std.sys.IoError { kind, .. } => {
+                let _ = write_err("${bloodharness.theme.error_line(t, "could not fork session: ${kind.message()}")}\n")
+                .None
+            },
+            e => {
+                let _ = write_err("${bloodharness.theme.error_line(t, "could not fork session: ${std.text.show(e)}")}\n")
+                .None
+            },
+        }
+        if forked is .Some(s) {
+            let opts = state.options.clone()
+            opts.session_id = s.header.id.clone()
+            let msgs = bloodharness.session.model_messages(s)
+            let next = bloodharness.agent.new_state(opts, s, msgs)
+            let _ = write_out("forked to session ${next.session.header.id}\n")
+            return SlashResult { state: next, quit: false }
+        }
+        return SlashResult { state: state, quit: false }
+    }
+    if name == "compact" {
+        let next = bloodharness.agent.compact(move state, args, { ev: bloodharness.agent.AgentEvent => {
+            match ev {
+                .Compaction { tokens_before: b, tokens_after: a, .. } => {
+                    let _ = write_out("${bloodharness.theme.dim(t, "compacted: ${b} → ${a} tokens")}\n")
+                },
+                .Error { message: m } => {
+                    let _ = write_err("${bloodharness.theme.error_line(t, m)}\n")
+                },
+                _ => (),
+            }
+        } })
+        return SlashResult { state: next, quit: false }
+    }
+    if name == "context" {
+        let est = bloodharness.stats.estimate_request(state.options.system_prompt, state.options.tool_specs, state.messages)
+        let window = state.options.context_window
+        let pct = if window > 0 { (est * 100) / window } else { 0 }
+        let _ = write_out("context: ${est} / ${window} tokens (${pct}%) · ${state.messages.len()} messages · session ${state.session.header.id}\n")
+        return SlashResult { state: state, quit: false }
+    }
+    if name == "export" {
+        let data = bloodharness.session.export_jsonl(state.session)
+        if args.is_empty() {
+            let _ = write_out(data)
+        } else {
+            let ok: bool = try { std.sys.Fs.write_atomic(args, std.bytes.of_str(data))?; true } catch {
+                std.sys.IoError { kind, .. } => {
+                    let _ = write_err("${bloodharness.theme.error_line(t, "export failed: ${kind.message()}")}\n")
+                    false
+                },
+            }
+            if ok {
+                let _ = write_out("exported to ${args}\n")
+            }
+        }
+        return SlashResult { state: state, quit: false }
+    }
+    let _ = write_err("${bloodharness.theme.error_line(t, "unknown command: /${name} (type /help for commands)")}\n")
+    SlashResult { state: state, quit: false }
+}
+
 pub fn run(cfg: bloodharness.config.Config) -> u8 needs { bloodharness.provider.Provider, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Signals, std.tasks.Tasks, http.Client } {
-    std.sys.Stdio.eprintln("error: the interactive REPL is not implemented yet (Wave 2 S5)")
-    1
+    let t = bloodharness.theme.make(cfg.theme, std.sys.Stdio.is_tty(1), true)
+    let resolved = resolve_session(cfg)
+    let .Some(session) = resolved.session.clone() else {
+        std.sys.Stdio.eprintln("error: ${resolved.error}")
+        return 1
+    }
+    let options = build_options(cfg, session.header.id)
+    let messages = bloodharness.session.model_messages(session)
+    let state = bloodharness.agent.new_state(options, session, messages)
+    let width = terminal_width()
+    let _ = write_out("${bloodharness.theme.welcome(t, state.options.model, cfg.provider, cfg.cwd, state.session.header.id)}\n")
+    let reader = LineReader.new()
+    let running = true
+    let exit_code: u8 = 0
+    while running {
+        let _ = write_out(bloodharness.theme.prompt_marker(t))
+        let input = read_prompt(mut reader)
+        match input {
+            .Eof => { running = false },
+            .Interrupted => { let _ = write_out("\n") },
+            .Line { text } => {
+                let trimmed = text.trim()
+                if trimmed.is_empty() {
+                    continue
+                }
+                if is_slash(trimmed) {
+                    let name = slash_name(trimmed)
+                    let args = slash_args(trimmed)
+                    let slash = handle_slash(move state, name, args, cfg, t)
+                    state = slash.state
+                    if slash.quit {
+                        running = false
+                    }
+                } else {
+                    let context_window = state.options.context_window
+                    let yolo = state.options.yolo
+                    let readonly = state.options.readonly
+                    let md_stream = bloodharness.theme.markdown_stream(t, width)
+                    let last_usage = bloodharness.types.Usage {}
+                    let last_context: u64 = 0
+                    let turn_tools: u64 = 0
+                    let at_line_start = false
+                    state.turn = 0
+                    state.aborted = false
+                    state = bloodharness.agent.run_turn(move state, trimmed.clone(), { ev: bloodharness.agent.AgentEvent => {
+                        match ev {
+                            .TurnStart { .. } => (),
+                            .TextDelta { text: chunk_text } => {
+                                let chunk = md_stream.feed(chunk_text)
+                                if !chunk.is_empty() {
+                                    let _ = write_out(chunk.clone())
+                                    at_line_start = chunk.ends_with("\n")
+                                }
+                            },
+                            .ThinkingDelta { text: think } => {
+                                let _ = write_out(bloodharness.theme.dim(t, think.clone()))
+                                at_line_start = think.ends_with("\n")
+                            },
+                            .ToolCall { name: tool_name, arguments: tool_args, .. } => {
+                                turn_tools += 1
+                                if !at_line_start {
+                                    let _ = write_out("\n")
+                                }
+                                let summary = tool_summary(tool_name, tool_args)
+                                let _ = write_out("${bloodharness.theme.tool_line(t, tool_name, summary)}\n")
+                                at_line_start = true
+                            },
+                            .ToolResult { name: tool_name, content: tool_content, is_error: tool_err, diff: tool_diff, .. } => {
+                                if !at_line_start {
+                                    let _ = write_out("\n")
+                                }
+                                let summary = result_summary(tool_content)
+                                let _ = write_out("${bloodharness.theme.tool_result_line(t, tool_name, summary, tool_err)}\n")
+                                if !tool_diff.is_empty() {
+                                    for dl in tool_diff.lines() {
+                                        let _ = write_out("${bloodharness.theme.diff_line(t, dl)}\n")
+                                    }
+                                }
+                                at_line_start = true
+                            },
+                            .Usage { usage: u, context_tokens: c } => {
+                                last_usage = u.clone()
+                                last_context = c
+                            },
+                            .Compaction { tokens_before: b, tokens_after: a, .. } => {
+                                if !at_line_start {
+                                    let _ = write_out("\n")
+                                }
+                                let _ = write_out("${bloodharness.theme.dim(t, "compacted: ${b} → ${a} tokens")}\n")
+                                at_line_start = true
+                            },
+                            .Retry { attempt: att, delay_ms: d, reason: r } => {
+                                if !at_line_start {
+                                    let _ = write_out("\n")
+                                }
+                                let _ = write_out("${bloodharness.theme.dim(t, "retrying (attempt ${att}) in ${d}ms: ${r}")}\n")
+                                at_line_start = true
+                            },
+                            .Error { message: m } => {
+                                let _ = write_err("${bloodharness.theme.error_line(t, m)}\n")
+                            },
+                            .TurnEnd { .. } => {
+                                let tail = md_stream.finish()
+                                if !tail.is_empty() {
+                                    let _ = write_out(tail.clone())
+                                    at_line_start = tail.ends_with("\n")
+                                }
+                                if !at_line_start {
+                                    let _ = write_out("\n")
+                                }
+                                let footer = "in ${last_usage.input} · out ${last_usage.output} · cache ${last_usage.cache_read} · ctx ${last_context}/${context_window} · ${turn_tools} tools"
+                                let _ = write_out("${bloodharness.theme.usage_line(t, footer)}\n")
+                                at_line_start = true
+                            },
+                            .Done { .. } => (),
+                        }
+                    } }, { call: bloodharness.types.ToolCall => approve_tool(mut reader, t, yolo, readonly, call) })
+                }
+            },
+        }
+    }
+    exit_code
 }

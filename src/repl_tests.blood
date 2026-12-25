@@ -1,6 +1,145 @@
-// Tests for bloodharness.repl: slash command detection helpers.
+// Tests for bloodharness.repl: slash command parsing, REPL turns, permission prompts,
+// slash commands, /compact, /context, session resume/fork/export and SIGINT abort. All
+// offline: scripted providers, MemFs, Env.Test, Stdio.Capture, Signals.Test, PoolTasks.
 
 namespace bloodharness.repl_tests
+
+priv fn base_cfg(args: [str]) -> bloodharness.config.Config {
+    let paths = bloodharness.config.Paths {
+        config_dir: "/cfg/bloodharness",
+        config_file: "/cfg/bloodharness/config.json",
+        auth_file: "/cfg/bloodharness/auth.json",
+        data_dir: "/data/bloodharness",
+        sessions_dir: "/data/bloodharness/sessions",
+    }
+    bloodharness.config.resolve(bloodharness.config.parse_args(args), bloodharness.config.FileConfig.empty(), paths, "/work")
+}
+
+priv fn set_env() needs { std.sys.Env.TestControl } {
+    std.sys.Env.Test.set("HOME", "/home/tester")
+    std.sys.Env.Test.set("XDG_CONFIG_HOME", "/cfg")
+    std.sys.Env.Test.set("XDG_DATA_HOME", "/data")
+}
+
+priv fn emit_reply(reply: bloodharness.provider.StubReply, req: bloodharness.types.ChatRequest, on_event: bloodharness.types.StreamEvent -> ()) -> bloodharness.types.ChatResult fails { bloodharness.types.ProviderError } {
+    if reply.fail_with is .Some(e) {
+        fail e.clone()
+    }
+    on_event(bloodharness.types.StreamEvent.Start { model: req.model.clone() })
+    let blocks = Vec.new<bloodharness.types.Block>()
+    if !reply.thinking.is_empty() {
+        on_event(bloodharness.types.StreamEvent.ThinkingDelta { text: reply.thinking.clone() })
+        blocks.push(bloodharness.types.Block.Thinking { text: reply.thinking.clone() })
+    }
+    if !reply.text.is_empty() {
+        on_event(bloodharness.types.StreamEvent.TextDelta { text: reply.text.clone() })
+        blocks.push(bloodharness.types.Block.Text { text: reply.text.clone() })
+    }
+    let idx: u64 = 0
+    for c in reply.tool_calls {
+        on_event(bloodharness.types.StreamEvent.ToolCallStart { index: idx, id: c.id.clone(), name: c.name.clone() })
+        on_event(bloodharness.types.StreamEvent.ToolCallDelta { index: idx, arguments: c.arguments.clone() })
+        on_event(bloodharness.types.StreamEvent.ToolCallEnd { index: idx })
+        blocks.push(bloodharness.types.Block.ToolCall { id: c.id.clone(), name: c.name.clone(), arguments: c.arguments.clone() })
+        idx += 1
+    }
+    on_event(bloodharness.types.StreamEvent.Usage { usage: reply.usage.clone() })
+    let stop: bloodharness.types.StopReason = if reply.error is .Some(_) { .Error } else { reply.stop }
+    if reply.error is .Some(e) {
+        on_event(bloodharness.types.StreamEvent.Error { message: bloodharness.types.ProviderError.message(e), retryable: bloodharness.types.ProviderError.is_retryable(e), overflow: bloodharness.types.ProviderError.is_overflow(e) })
+    }
+    on_event(bloodharness.types.StreamEvent.Done { stop: stop })
+    bloodharness.types.ChatResult {
+        message: bloodharness.types.Message { role: .Assistant, content: blocks },
+        usage: reply.usage.clone(),
+        stop: stop,
+        response_id: "scripted",
+        error: reply.error.clone(),
+    }
+}
+
+// Scripted provider: summarize requests (system == SUMMARY_SYSTEM) answer `summary`; other
+// requests consume `replies` in order and repeat the last one when exhausted.
+priv layer ScriptedProvider(replies: Vec<bloodharness.provider.StubReply>, summary: str): bloodharness.provider.Provider {
+    let index: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    fn stream(req: bloodharness.types.ChatRequest, cancel: Option<std.tasks.CancelToken>, on_event: bloodharness.types.StreamEvent -> ()) -> bloodharness.types.ChatResult fails { bloodharness.types.ProviderError } {
+        let reply: bloodharness.provider.StubReply = if req.system == bloodharness.context.SUMMARY_SYSTEM {
+            bloodharness.provider.StubReply.text(summary)
+        } else {
+            let i = index.fetch_add(1u64, std.sync.Ordering.AcqRel)
+            let n = replies.len()
+            if n == 0 {
+                bloodharness.provider.StubReply.text("")
+            } else if i < n {
+                replies.get_cloned(i) ?? bloodharness.provider.StubReply.text("")
+            } else {
+                replies.get_cloned(n - 1) ?? bloodharness.provider.StubReply.text("")
+            }
+        }
+        emit_reply(reply, req, on_event)?
+    }
+}
+
+// Summary requests echo their user prompt back as the summary, so tests can inspect the
+// summary prompt (including extra /compact instructions).
+priv layer SummaryEchoProvider(reply: bloodharness.provider.StubReply): bloodharness.provider.Provider {
+    fn stream(req: bloodharness.types.ChatRequest, cancel: Option<std.tasks.CancelToken>, on_event: bloodharness.types.StreamEvent -> ()) -> bloodharness.types.ChatResult fails { bloodharness.types.ProviderError } {
+        let r: bloodharness.provider.StubReply = if req.system == bloodharness.context.SUMMARY_SYSTEM {
+            let first = req.messages.get_cloned(0) ?? bloodharness.types.Message.user("")
+            bloodharness.provider.StubReply.text(first.text())
+        } else {
+            reply.clone()
+        }
+        emit_reply(r, req, on_event)?
+    }
+}
+
+// Abort provider: injects SIGINT after the first delta and answers .Aborted when the agent's
+// signal watcher cancelled the turn.
+priv layer AbortProvider: bloodharness.provider.Provider needs { std.sys.Signals.TestControl, std.tasks.Tasks } {
+    fn stream(req: bloodharness.types.ChatRequest, cancel: Option<std.tasks.CancelToken>, on_event: bloodharness.types.StreamEvent -> ()) -> bloodharness.types.ChatResult fails { bloodharness.types.ProviderError } {
+        on_event(bloodharness.types.StreamEvent.Start { model: req.model.clone() })
+        on_event(bloodharness.types.StreamEvent.TextDelta { text: "partial" })
+        std.sys.Signals.Test.inject(.Int)
+        on_event(bloodharness.types.StreamEvent.TextDelta { text: " more" })
+        let aborted = false
+        if cancel is .Some(tok) {
+            if std.tasks.CancelToken.is_cancelled(tok) {
+                aborted = true
+            }
+        }
+        if aborted {
+            on_event(bloodharness.types.StreamEvent.Done { stop: .Aborted })
+            return bloodharness.types.ChatResult {
+                message: bloodharness.types.Message { role: .Assistant, content: Vec.new() },
+                usage: bloodharness.types.Usage {},
+                stop: .Aborted,
+                response_id: "abort",
+                error: .Some(bloodharness.types.ProviderError.Aborted),
+            }
+        }
+        on_event(bloodharness.types.StreamEvent.Done { stop: .Stop })
+        bloodharness.types.ChatResult {
+            message: bloodharness.types.Message.assistant([bloodharness.types.Block.text("done")]),
+            usage: bloodharness.types.Usage {},
+            stop: .Stop,
+            response_id: "ok",
+            error: .None,
+        }
+    }
+}
+
+
+priv fn seed_long_session(count: u64, fill: str) -> bloodharness.session.Session needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    let s = bloodharness.session.create("/work", "openai", "gpt-5.2")?
+    let long = std.text.repeat(fill, 40_000)
+    let i: u64 = 0
+    while i < count {
+        let _ = bloodharness.session.append_message(mut s, bloodharness.types.Message.user(long))?
+        i += 1
+    }
+    s
+}
 
 test "slash detection and names" {
     assert bloodharness.repl.is_slash("/help")
@@ -11,3 +150,237 @@ test "slash detection and names" {
     assert bloodharness.repl.slash_name("/compact keep tests") == "compact"
     assert bloodharness.repl.slash_name("plain") == ""
 }
+
+test "slash args parsing" {
+    assert bloodharness.repl.slash_args("/compact keep tests") == "keep tests"
+    assert bloodharness.repl.slash_args("/model gpt-4o") == "gpt-4o"
+    assert bloodharness.repl.slash_args("/help") == ""
+    assert bloodharness.repl.slash_args("plain") == ""
+}
+
+test "tool and result summaries" {
+    assert bloodharness.repl.tool_summary("read", "{\"path\":\"src/a.blood\"}") == "src/a.blood"
+    assert bloodharness.repl.tool_summary("bash", "{\"command\":\"ls -la\"}") == "ls -la"
+    assert bloodharness.repl.tool_summary("grep", "{\"pattern\":\"foo\"}") == "foo"
+    assert bloodharness.repl.tool_summary("read", "not json").contains("not json")
+    assert bloodharness.repl.result_summary("") == "(no output)"
+    assert bloodharness.repl.result_summary("\n\nfirst line\nsecond") == "first line"
+}
+
+test "repl runs a turn and quits" {
+    provide { bloodharness.provider.StubProvider(bloodharness.provider.StubReply.text("hi there")), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+        set_env()
+        std.sys.Stdio.Capture.feed_text("hello\n/quit\n")
+        let code = bloodharness.repl.run(base_cfg(["--no-context-files"]))
+        assert code == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert out.contains("bloodharness  v0.1.0")
+        assert out.contains("Caphar the capybara")
+        assert out.contains("model:")
+        assert out.contains("session:")
+        assert out.contains("hi there")
+        assert out.contains("in 0 · out 0 · cache 0 · ctx ")
+        assert out.contains("0 tools")
+        assert err == ""
+    }
+}
+
+test "repl tty banner uses blood-red ANSI" {
+    provide { bloodharness.provider.StubProvider(bloodharness.provider.StubReply.text("x")), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+        set_env()
+        std.sys.Stdio.Capture.set_tty(true)
+        std.sys.Stdio.Capture.feed_text("/quit\n")
+        let code = bloodharness.repl.run(base_cfg(["--no-context-files"]))
+        assert code == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("\x1b[38;2;220;20;60m")
+        assert out.contains("❯ ")
+    }
+}
+
+test "repl exits on EOF" {
+    provide { bloodharness.provider.StubProvider(bloodharness.provider.StubReply.text("x")), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+        set_env()
+        let code = bloodharness.repl.run(base_cfg(["--no-context-files"]))
+        assert code == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("bloodharness  v0.1.0")
+    }
+}
+
+test "repl unknown slash command prints an error" {
+    provide { bloodharness.provider.StubProvider(bloodharness.provider.StubReply.text("x")), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+        set_env()
+        std.sys.Stdio.Capture.feed_text("/bogus\n/quit\n")
+        let code = bloodharness.repl.run(base_cfg(["--no-context-files"]))
+        assert code == 0
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("unknown command: /bogus")
+    }
+}
+
+test "repl permission prompt denies then allows a write" {
+    let replies = Vec.new<bloodharness.provider.StubReply>()
+    replies.push(bloodharness.provider.StubReply.tool_call("c1", "write", "{\"path\":\"out.txt\",\"content\":\"hi\"}"))
+    replies.push(bloodharness.provider.StubReply.text("done"))
+    provide { ScriptedProvider(replies.clone(), ""), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+        set_env()
+        std.sys.Stdio.Capture.feed_text("write it\nn\n/quit\n")
+        let code = bloodharness.repl.run(base_cfg(["--no-context-files"]))
+        assert code == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("allow write? [y/N/a] ")
+        assert out.contains("user denied write")
+        assert !std.sys.Fs.exists("/work/out.txt")?
+    }
+    provide { ScriptedProvider(replies.clone(), ""), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+        set_env()
+        std.sys.Stdio.Capture.feed_text("write it\ny\n/quit\n")
+        let code = bloodharness.repl.run(base_cfg(["--no-context-files"]))
+        assert code == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("Successfully wrote")
+        assert std.sys.Fs.exists("/work/out.txt")?
+        assert std.sys.Fs.read_text("/work/out.txt")? == "hi"
+    }
+}
+
+test "repl yolo skips approval and readonly denies mutating" {
+    let replies = Vec.new<bloodharness.provider.StubReply>()
+    replies.push(bloodharness.provider.StubReply.tool_call("c1", "write", "{\"path\":\"out.txt\",\"content\":\"hi\"}"))
+    replies.push(bloodharness.provider.StubReply.text("done"))
+    provide { ScriptedProvider(replies.clone(), ""), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+        set_env()
+        std.sys.Stdio.Capture.feed_text("go\n/quit\n")
+        let code = bloodharness.repl.run(base_cfg(["--no-context-files", "--yolo"]))
+        assert code == 0
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err == ""
+        assert std.sys.Fs.exists("/work/out.txt")?
+    }
+    provide { ScriptedProvider(replies.clone(), ""), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+        set_env()
+        std.sys.Stdio.Capture.feed_text("go\n/quit\n")
+        let code = bloodharness.repl.run(base_cfg(["--no-context-files", "--readonly"]))
+        assert code == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("read-only mode: write is disabled")
+        assert !std.sys.Fs.exists("/work/out.txt")?
+    }
+}
+
+test "repl slash commands model provider context help" {
+    provide { bloodharness.provider.StubProvider(bloodharness.provider.StubReply.text("x")), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+        set_env()
+        std.sys.Stdio.Capture.feed_text("/help\n/model\n/model gpt-4o\n/provider\n/provider anthropic\n/provider bogus\n/context\n/quit\n")
+        let code = bloodharness.repl.run(base_cfg(["--no-context-files"]))
+        assert code == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert out.contains("commands:")
+        assert out.contains("model: gpt-5.2 (openai)")
+        assert out.contains("model set to gpt-4o")
+        assert out.contains("provider: openai")
+        assert out.contains("provider set to anthropic (model claude-sonnet-4-5)")
+        assert out.contains("context: ")
+        assert err.contains("unknown provider: bogus")
+        let sessions = bloodharness.session.list_sessions()
+        assert sessions.len() == 1
+        let opened = bloodharness.session.open(sessions[0].id.clone())?
+        let changes: u64 = 0
+        for e in opened.entries {
+            if e.kind == "model_change" {
+                changes += 1
+            }
+        }
+        assert changes == 2
+    }
+}
+
+test "repl new resume fork export" {
+    provide { bloodharness.provider.StubProvider(bloodharness.provider.StubReply.text("x")), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+        set_env()
+        let seeded = bloodharness.session.create("/work", "openai", "gpt-5.2")?
+        let sid = seeded.header.id.clone()
+        let _ = bloodharness.session.append_message(mut seeded, bloodharness.types.Message.user("one"))?
+        let _ = bloodharness.session.append_message(mut seeded, bloodharness.types.Message.user("two"))?
+        std.sys.Stdio.Capture.feed_text("/resume ${sid}\n/fork\n/export /data/out.jsonl\n/new\n/quit\n")
+        let code = bloodharness.repl.run(base_cfg(["--no-context-files"]))
+        assert code == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("resumed session ${sid} (2 messages)")
+        assert out.contains("forked to session ")
+        assert out.contains("exported to /data/out.jsonl")
+        assert out.contains("new session ")
+        let exported = std.sys.Fs.read_text("/data/out.jsonl")?
+        assert exported.contains("\"type\":\"session\"")
+        assert exported.contains("\"type\":\"message\"")
+        let sessions = bloodharness.session.list_sessions()
+        assert sessions.len() == 4
+    }
+}
+
+test "repl compact summarizes and reports nothing to compact" {
+    provide { ScriptedProvider(Vec.new(), "## Goal\nsummary"), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+        set_env()
+        let seeded = seed_long_session(6, "x")?
+        let sid = seeded.header.id.clone()
+        std.sys.Stdio.Capture.feed_text("/compact\n/quit\n")
+        let code = bloodharness.repl.run(base_cfg(["--no-context-files", "--resume", sid.clone()]))
+        assert code == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("compacted: ")
+        let opened = bloodharness.session.open(sid)?
+        let compactions: u64 = 0
+        for e in opened.entries {
+            if e.kind == "compaction" {
+                compactions += 1
+            }
+        }
+        assert compactions == 1
+    }
+    provide { ScriptedProvider(Vec.new(), "## Goal\nsummary"), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+        set_env()
+        std.sys.Stdio.Capture.feed_text("/compact\n/quit\n")
+        let code = bloodharness.repl.run(base_cfg(["--no-context-files"]))
+        assert code == 0
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("nothing to compact")
+    }
+}
+
+test "repl compact passes instructions to the summary prompt" {
+    provide { SummaryEchoProvider(bloodharness.provider.StubReply.text("unused")), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+        set_env()
+        let seeded = seed_long_session(6, "y")?
+        let sid = seeded.header.id.clone()
+        std.sys.Stdio.Capture.feed_text("/compact keep tests\n/quit\n")
+        let code = bloodharness.repl.run(base_cfg(["--no-context-files", "--resume", sid.clone()]))
+        assert code == 0
+        let opened = bloodharness.session.open(sid)?
+        let found = false
+        for e in opened.entries {
+            if e.kind == "compaction" {
+                if e.summary is .Some(s) && s.contains("Extra instructions: keep tests") {
+                    found = true
+                }
+            }
+        }
+        assert found
+    }
+}
+
+test "repl aborts a turn on SIGINT and keeps running" {
+    provide { AbortProvider, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+        set_env()
+        std.sys.Stdio.Capture.feed_text("hello\n/quit\n")
+        let code = bloodharness.repl.run(base_cfg(["--no-context-files"]))
+        assert code == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("partial")
+        assert out.contains("tools")
+    }
+}
+

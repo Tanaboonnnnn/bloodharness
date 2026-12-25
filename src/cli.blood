@@ -1,11 +1,24 @@
 // Headless commands: -p/--print, exec [--json], login, logout, models. `stats` lives in
-// main.blood. Wave 2 (S5) implements cmd_print and cmd_exec; models/logout/login are real.
+// main.blood. cmd_print prints the final assistant text only; cmd_exec streams human text or
+// JSONL events (one object per line on stdout, diagnostics on stderr).
 
 namespace bloodharness.cli
 
 fn write_line(text: str) -> bool needs { std.sys.Stdio } {
     try {
         std.sys.Stdio.write_out(std.bytes.of_str("${text}\n"))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+fn write_out(text: str) -> bool needs { std.sys.Stdio } {
+    if text.is_empty() {
+        return true
+    }
+    try {
+        std.sys.Stdio.write_out(std.bytes.of_str(text))?
         true
     } catch {
         std.sys.IoError { .. } => false,
@@ -100,12 +113,238 @@ pub fn cmd_login(cfg: bloodharness.config.Config, provider: str, device: bool) -
     }
 }
 
+@derive(std.Json)
+struct EvTurnStart {
+    @std.Json(rename: "type") kind: str,
+    turn: u64,
+}
+
+@derive(std.Json)
+struct EvText {
+    @std.Json(rename: "type") kind: str,
+    text: str,
+}
+
+@derive(std.Json)
+struct EvToolCall {
+    @std.Json(rename: "type") kind: str,
+    id: str,
+    name: str,
+    arguments: str,
+}
+
+@derive(std.Json)
+struct EvToolResult {
+    @std.Json(rename: "type") kind: str,
+    id: str,
+    name: str,
+    content: str,
+    is_error: bool,
+    diff: str,
+}
+
+@derive(std.Json)
+struct EvUsage {
+    @std.Json(rename: "type") kind: str,
+    input: u64,
+    output: u64,
+    cache_read: u64,
+    cache_write: u64,
+    total: u64,
+    context_tokens: u64,
+}
+
+@derive(std.Json)
+struct EvCompaction {
+    @std.Json(rename: "type") kind: str,
+    tokens_before: u64,
+    tokens_after: u64,
+    summary: str,
+}
+
+@derive(std.Json)
+struct EvRetry {
+    @std.Json(rename: "type") kind: str,
+    attempt: u64,
+    delay_ms: u64,
+    reason: str,
+}
+
+@derive(std.Json)
+struct EvError {
+    @std.Json(rename: "type") kind: str,
+    message: str,
+}
+
+@derive(std.Json)
+struct EvStop {
+    @std.Json(rename: "type") kind: str,
+    stop: str,
+}
+
+fn exit_for_stop(stop: Option<bloodharness.types.StopReason>, aborted: bool) -> u8 {
+    if aborted {
+        return 1
+    }
+    match stop {
+        .Some(.Error) => 1,
+        .Some(.Aborted) => 1,
+        .Some(_) => 0,
+        .None => 1,
+    }
+}
+
 pub fn cmd_print(cfg: bloodharness.config.Config, prompt: str) -> u8 needs { bloodharness.provider.Provider, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Signals, std.tasks.Tasks } {
-    std.sys.Stdio.eprintln("error: headless print is not implemented yet (Wave 2 S5)")
-    1
+    let resolved = bloodharness.repl.resolve_session(cfg)
+    let .Some(session) = resolved.session.clone() else {
+        std.sys.Stdio.eprintln("error: ${resolved.error}")
+        return 1
+    }
+    let options = bloodharness.repl.build_options(cfg, session.header.id)
+    let messages = bloodharness.session.model_messages(session)
+    let state = bloodharness.agent.new_state(options, session, messages)
+    let plain = bloodharness.theme.plain()
+    let final_text = ""
+    let stop: Option<bloodharness.types.StopReason> = .None
+    let state2 = bloodharness.agent.run_turn(move state, prompt, { ev: bloodharness.agent.AgentEvent => {
+        match ev {
+            .TurnStart { .. } => { final_text = "" },
+            .TextDelta { text } => { final_text.push(text) },
+            .ToolCall { name, arguments, .. } => {
+                let summary = bloodharness.repl.tool_summary(name, arguments)
+                std.sys.Stdio.eprintln("${bloodharness.theme.tool_line(plain, name, summary)}")
+            },
+            .ToolResult { name, content, is_error, diff, .. } => {
+                let summary = bloodharness.repl.result_summary(content)
+                std.sys.Stdio.eprintln("${bloodharness.theme.tool_result_line(plain, name, summary, is_error)}")
+                if !diff.is_empty() {
+                    for dl in diff.lines() {
+                        std.sys.Stdio.eprintln(dl)
+                    }
+                }
+            },
+            .Compaction { tokens_before, tokens_after, .. } => {
+                std.sys.Stdio.eprintln("compacted: ${tokens_before} → ${tokens_after} tokens")
+            },
+            .Retry { attempt, delay_ms, reason } => {
+                std.sys.Stdio.eprintln("retrying (attempt ${attempt}) in ${delay_ms}ms: ${reason}")
+            },
+            .Error { message } => {
+                std.sys.Stdio.eprintln("error: ${message}")
+            },
+            .Done { stop: s } => { stop = .Some(s) },
+            _ => (),
+        }
+    } }, { _c => bloodharness.agent.Approval.Allow })
+    let _ = write_line(final_text)
+    exit_for_stop(stop, state2.aborted)
 }
 
 pub fn cmd_exec(cfg: bloodharness.config.Config, prompt: str, json: bool) -> u8 needs { bloodharness.provider.Provider, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Signals, std.tasks.Tasks } {
-    std.sys.Stdio.eprintln("error: headless exec is not implemented yet (Wave 2 S5)")
-    1
+    let resolved = bloodharness.repl.resolve_session(cfg)
+    let .Some(session) = resolved.session.clone() else {
+        std.sys.Stdio.eprintln("error: ${resolved.error}")
+        return 1
+    }
+    let options = bloodharness.repl.build_options(cfg, session.header.id)
+    let messages = bloodharness.session.model_messages(session)
+    let state = bloodharness.agent.new_state(options, session, messages)
+    let plain = bloodharness.theme.plain()
+    let stop: Option<bloodharness.types.StopReason> = .None
+    let wrote_text = false
+    let at_line_start = true
+    let state2 = bloodharness.agent.run_turn(move state, prompt, { ev: bloodharness.agent.AgentEvent => {
+        if json {
+            match ev {
+                .TurnStart { turn } => {
+                    let _ = write_line(std.json.encode(EvTurnStart { kind: "turn_start", turn: turn }))
+                },
+                .TextDelta { text } => {
+                    let _ = write_line(std.json.encode(EvText { kind: "text_delta", text: text.clone() }))
+                },
+                .ThinkingDelta { text } => {
+                    let _ = write_line(std.json.encode(EvText { kind: "thinking_delta", text: text.clone() }))
+                },
+                .ToolCall { id, name, arguments } => {
+                    let _ = write_line(std.json.encode(EvToolCall { kind: "tool_call", id: id.clone(), name: name.clone(), arguments: arguments.clone() }))
+                },
+                .ToolResult { id, name, content, is_error, diff } => {
+                    let _ = write_line(std.json.encode(EvToolResult { kind: "tool_result", id: id.clone(), name: name.clone(), content: content.clone(), is_error: is_error, diff: diff.clone() }))
+                },
+                .Usage { usage, context_tokens } => {
+                    let _ = write_line(std.json.encode(EvUsage { kind: "usage", input: usage.input, output: usage.output, cache_read: usage.cache_read, cache_write: usage.cache_write, total: usage.total, context_tokens: context_tokens }))
+                },
+                .Compaction { tokens_before, tokens_after, summary } => {
+                    let _ = write_line(std.json.encode(EvCompaction { kind: "compaction", tokens_before: tokens_before, tokens_after: tokens_after, summary: summary.clone() }))
+                },
+                .Retry { attempt, delay_ms, reason } => {
+                    let _ = write_line(std.json.encode(EvRetry { kind: "retry", attempt: attempt, delay_ms: delay_ms, reason: reason.clone() }))
+                },
+                .Error { message } => {
+                    let _ = write_line(std.json.encode(EvError { kind: "error", message: message.clone() }))
+                    std.sys.Stdio.eprintln("error: ${message}")
+                },
+                .TurnEnd { stop: s } => {
+                    let _ = write_line(std.json.encode(EvStop { kind: "turn_end", stop: bloodharness.types.stop_name(s) }))
+                },
+                .Done { stop: s } => {
+                    stop = .Some(s)
+                    let _ = write_line(std.json.encode(EvStop { kind: "done", stop: bloodharness.types.stop_name(s) }))
+                },
+            }
+        } else {
+            match ev {
+                .TurnStart { .. } => { wrote_text = false },
+                .TextDelta { text } => {
+                    wrote_text = true
+                    let _ = write_out(text.clone())
+                    at_line_start = text.ends_with("\n")
+                },
+                .ThinkingDelta { .. } => (),
+                .Usage { .. } => (),
+                .ToolCall { name, arguments, .. } => {
+                    if !at_line_start {
+                        let _ = write_out("\n")
+                    }
+                    let summary = bloodharness.repl.tool_summary(name, arguments)
+                    let _ = write_line(bloodharness.theme.tool_line(plain, name, summary))
+                    at_line_start = true
+                },
+                .ToolResult { name, content, is_error, diff, .. } => {
+                    if !at_line_start {
+                        let _ = write_out("\n")
+                    }
+                    let summary = bloodharness.repl.result_summary(content)
+                    let _ = write_line(bloodharness.theme.tool_result_line(plain, name, summary, is_error))
+                    if !diff.is_empty() {
+                        for dl in diff.lines() {
+                            let _ = write_line(dl)
+                        }
+                    }
+                    at_line_start = true
+                },
+                .Compaction { tokens_before, tokens_after, .. } => {
+                    if !at_line_start {
+                        let _ = write_out("\n")
+                    }
+                    let _ = write_line("compacted: ${tokens_before} → ${tokens_after} tokens")
+                    at_line_start = true
+                },
+                .Retry { attempt, delay_ms, reason } => {
+                    std.sys.Stdio.eprintln("retrying (attempt ${attempt}) in ${delay_ms}ms: ${reason}")
+                },
+                .Error { message } => {
+                    std.sys.Stdio.eprintln("error: ${message}")
+                },
+                .TurnEnd { .. } => {
+                    if wrote_text && !at_line_start {
+                        let _ = write_out("\n")
+                        at_line_start = true
+                    }
+                },
+                .Done { stop: s } => { stop = .Some(s) },
+            }
+        }
+    } }, { _c => bloodharness.agent.Approval.Allow })
+    exit_for_stop(stop, state2.aborted)
 }
