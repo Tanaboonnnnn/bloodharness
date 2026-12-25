@@ -18,7 +18,7 @@ pub enum Command {
     Exec { prompt: str, json: bool },
     Login { provider: str, device: bool },
     Logout { provider: Option<str> },
-    Models { json: bool },
+    Models { json: bool, refresh: bool },
     Stats { json: bool },
     McpList { json: bool },
     McpTest { name: str },
@@ -68,6 +68,7 @@ pub struct CliArgs {
     pub no_hooks: bool,
     pub reasoning: Option<str>,
     pub hide_thinking: bool,
+    pub refresh: bool,
 }
 
 @derive(std.Json)
@@ -150,6 +151,9 @@ pub struct ModelInfo {
     pub context_window: u64,
     pub max_output: u64,
     pub reasoning: bool,
+    pub display_name: str = "",
+    pub description: str = "",
+    pub reasoning_levels: Vec<str> = [],
 }
 
 pub fn model_catalog() -> Vec<ModelInfo> {
@@ -231,7 +235,7 @@ pub fn parse_args(args: [str]) -> CliArgs {
         resume: .None, resume_picker: false, session: .None, fork: .None, all_sessions: false,
         json: false, device: false, no_mcp: false,
         no_skills: false, no_commands: false, no_hooks: false,
-        reasoning: .None, hide_thinking: false,
+        reasoning: .None, hide_thinking: false, refresh: false,
     }
     let i: u64 = 0
     let n = args.len()
@@ -360,6 +364,11 @@ pub fn parse_args(args: [str]) -> CliArgs {
             i += 1
             continue
         }
+        if a == "--refresh" {
+            cli.refresh = true
+            i += 1
+            continue
+        }
         if a == "--continue" || a == "-c" {
             cli.continue_session = true
             i += 1
@@ -483,7 +492,7 @@ pub fn parse_args(args: [str]) -> CliArgs {
             continue
         }
         if a == "models" {
-            cli.command = Command.Models { json: false }
+            cli.command = Command.Models { json: false, refresh: false }
             i += 1
             continue
         }
@@ -529,7 +538,7 @@ pub fn parse_args(args: [str]) -> CliArgs {
             cli.command = Command.Exec { prompt: prompt, json: cli.json }
         },
         .Models { .. } => {
-            cli.command = Command.Models { json: cli.json }
+            cli.command = Command.Models { json: cli.json, refresh: cli.refresh }
         },
         .Stats { .. } => {
             cli.command = Command.Stats { json: cli.json }
@@ -752,7 +761,7 @@ pub fn help_text() -> str {
     out.push("  init                      generate AGENTS.md from the repo (built-in /init)")
     out.push("  login openai [--device]   sign in with OpenAI OAuth (ChatGPT/Codex)")
     out.push("  logout [provider]         remove stored credentials")
-    out.push("  models [--json]           list known models")
+    out.push("  models [--json] [--refresh]  list models (live when credentials exist; --refresh bypasses cache)")
     out.push("  stats [--json]            report harness overhead tokens")
     out.push("  session list [--json] [--all]  list saved sessions for this folder (--all: every folder)")
     out.push("  session export <id> [path]  export a session JSONL to stdout or a file")

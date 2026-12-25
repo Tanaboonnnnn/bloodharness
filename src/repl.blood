@@ -586,7 +586,7 @@ fn help_text(custom: Vec<bloodharness.commands.Command>) -> str {
     lines.push("commands:")
     lines.push("  /help                    show this help")
     lines.push("  /model [id]              show or set the model")
-    lines.push("  /models [n]              list models for the provider or select one by number")
+    lines.push("  /models [n|refresh]      list models for the provider, refresh, or select one by number")
     lines.push("  /provider [name]         show or set the provider")
     lines.push("  /reasoning [level]       show or set reasoning effort (none|low|medium|high|max)")
     lines.push("  /thinking [on|off]       show or hide model thinking in the REPL")
@@ -634,7 +634,21 @@ struct SlashResult {
     thinking_mode: str = "",
 }
 
-fn handle_slash(move state: bloodharness.agent.AgentState, name: str, args: str, cfg: bloodharness.config.Config, t: bloodharness.theme.Theme, theme_mode: str, show_thinking: bool) -> SlashResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, bloodharness.provider.Provider } {
+fn model_reasoning_levels(pname: str, model: str, base_url: str) -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, http.Client } {
+    let models = if bloodharness.types.provider_from_name(pname) is .Some(kind) {
+        bloodharness.models.list_models(kind, base_url, false).models
+    } else {
+        bloodharness.config.models_for(pname)
+    }
+    for m in models {
+        if m.id == model {
+            return m.reasoning_levels.clone()
+        }
+    }
+    Vec.new()
+}
+
+fn handle_slash(move state: bloodharness.agent.AgentState, name: str, args: str, cfg: bloodharness.config.Config, t: bloodharness.theme.Theme, theme_mode: str, show_thinking: bool) -> SlashResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, bloodharness.provider.Provider, http.Client } {
     if !cfg.no_commands {
         if bloodharness.commands.resolve_command(cfg.cwd, name) is .Some(cmd) {
             if !cmd.model.is_empty() && cmd.model != state.options.model {
@@ -680,16 +694,26 @@ fn handle_slash(move state: bloodharness.agent.AgentState, name: str, args: str,
     }
     if name == "models" {
         let pname = bloodharness.types.provider_name(state.options.provider)
-        let models = bloodharness.config.models_for(pname)
         let arg = args.trim()
-        if arg.is_empty() {
+        let refresh = arg == "refresh" || arg == "--refresh"
+        let models = if bloodharness.types.provider_from_name(pname) is .Some(kind) {
+            bloodharness.models.list_models(kind, cfg.base_url, refresh).models
+        } else {
+            bloodharness.config.models_for(pname)
+        }
+        if arg.is_empty() || refresh {
             let lines = Vec.new<str>()
             lines.push("models (${pname}):")
             let i: u64 = 0
             while i < models.len() {
                 let m = models[i].clone()
                 let mark = if m.id == state.options.model { "*" } else { " " }
-                lines.push("  ${mark} ${i + 1}. ${m.id}  (context ${bloodharness.theme.format_thousands(m.context_window)}, max output ${bloodharness.theme.format_thousands(m.max_output)})")
+                let suffix = if m.reasoning_levels.is_empty() {
+                    ""
+                } else {
+                    "  reasoning: ${std.text.join(m.reasoning_levels, ", ")}"
+                }
+                lines.push("  ${mark} ${i + 1}. ${m.id}  (context ${bloodharness.theme.format_thousands(m.context_window)}, max output ${bloodharness.theme.format_thousands(m.max_output)})${suffix}")
                 i += 1
             }
             let _ = write_out("${std.text.join(lines, "\n")}\n")
@@ -700,11 +724,10 @@ fn handle_slash(move state: bloodharness.agent.AgentState, name: str, args: str,
             std.Overflow { .. } => .None,
         }
         if parsed is .Some(n) && n >= 1 && n <= models.len() {
-            let chosen = models[n - 1].id.clone()
+            let chosen_info = models[n - 1].clone()
+            let chosen = chosen_info.id.clone()
             state.options.model = chosen.clone()
-            if bloodharness.config.find_model(pname, chosen) is .Some(info) {
-                state.options.context_window = info.context_window
-            }
+            state.options.context_window = chosen_info.context_window
             state.options.system_prompt = system_prompt_for(cfg, chosen, pname, state.options.enabled_tools)
             let _ = try { bloodharness.session.append_model_change(mut state.session, pname, chosen)?; true } catch {
                 std.sys.IoError { .. } => false,
@@ -742,7 +765,13 @@ fn handle_slash(move state: bloodharness.agent.AgentState, name: str, args: str,
         let arg = args.trim()
         if arg.is_empty() {
             let current = if state.options.reasoning_effort.is_empty() { "(default)" } else { state.options.reasoning_effort.clone() }
-            let _ = write_out("reasoning: ${current}\n")
+            let pname = bloodharness.types.provider_name(state.options.provider)
+            let levels = model_reasoning_levels(pname, state.options.model, cfg.base_url)
+            if levels.is_empty() {
+                let _ = write_out("reasoning: ${current}\n")
+            } else {
+                let _ = write_out("reasoning: ${current} (supported: ${std.text.join(levels, ", ")})\n")
+            }
             return SlashResult { state: state, quit: false }
         }
         if bloodharness.config.valid_reasoning_effort(arg) {

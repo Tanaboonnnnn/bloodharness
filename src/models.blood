@@ -1,0 +1,477 @@
+// Live model discovery: fetch /models from the provider (OpenAI-compatible, Anthropic, or
+// ChatGPT Codex), parse each provider's shape into config.ModelInfo, cache the list in
+// <config_dir>/models-cache.json with a 24h TTL keyed by provider + base_url, and fall back
+// to the cache then the static catalog on any failure.
+
+namespace bloodharness.models
+
+pub const CACHE_TTL_MS: u64 = 24 * 60 * 60 * 1000
+pub const FETCH_TIMEOUT_MS: u64 = 5_000
+pub const CACHE_FILE_NAME: str = "models-cache.json"
+pub const ANTHROPIC_VERSION: str = "2023-06-01"
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct CacheEntry {
+    pub provider: str,
+    pub base_url: str,
+    pub fetched_at_ms: u64,
+    pub models: Vec<bloodharness.config.ModelInfo>,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ModelsCache {
+    pub entries: Vec<CacheEntry> = [],
+}
+
+pub struct ModelsResult {
+    pub models: Vec<bloodharness.config.ModelInfo>,
+    pub source: str,
+    pub error: str,
+}
+
+fn trim_slash(s: str) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == '/' {
+        end -= 1
+    }
+    s[..end].clone()
+}
+
+pub fn effective_base_url(provider: bloodharness.types.ProviderKind, base_url: str) -> str {
+    let trimmed = trim_slash(base_url.trim())
+    if !trimmed.is_empty() {
+        return trimmed
+    }
+    match provider {
+        .OpenAi => bloodharness.wire_openai.DEFAULT_BASE_URL.clone(),
+        .Anthropic => bloodharness.wire_anthropic.DEFAULT_BASE_URL.clone(),
+        .OpenAiCodex => bloodharness.wire_codex.DEFAULT_BASE_URL.clone(),
+    }
+}
+
+pub fn models_url(provider: bloodharness.types.ProviderKind, base_url: str) -> str {
+    let base = effective_base_url(provider, base_url)
+    match provider {
+        .OpenAi => {
+            if base.ends_with("/models") {
+                base
+            } else {
+                "${base}/models"
+            }
+        },
+        .Anthropic => {
+            if base.ends_with("/models") {
+                base
+            } else if base.ends_with("/v1") {
+                "${base}/models"
+            } else {
+                "${base}/v1/models"
+            }
+        },
+        .OpenAiCodex => {
+            let stem = if base.ends_with("/models") {
+                base
+            } else {
+                "${base}/models"
+            }
+            "${stem}?client_version=${bloodharness.types.VERSION}"
+        },
+    }
+}
+
+fn parse_json(text: str) -> Option<std.json.Value> {
+    try { .Some(std.json.Value.parse(text)?) } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+fn json_field(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    try { .Some(v.get(key)?) } catch {
+        std.NotFound { .. } => .None,
+    }
+}
+
+fn json_str(v: std.json.Value, key: str) -> str {
+    if json_field(v, key) is .Some(f) {
+        return f.as_str() ?? ""
+    }
+    ""
+}
+
+fn json_u64(v: std.json.Value, key: str) -> Option<u64> {
+    if json_field(v, key) is .Some(f) {
+        return f.as_u64()
+    }
+    .None
+}
+
+fn json_list(v: std.json.Value, key: str) -> Option<Vec<std.json.Value>> {
+    if json_field(v, key) is .Some(f) {
+        if f is .List { items } {
+            let out = Vec.new<std.json.Value>()
+            let i: u64 = 0
+            while i < items.len() {
+                out.push(items[i].clone())
+                i += 1
+            }
+            return .Some(out)
+        }
+    }
+    .None
+}
+
+fn model_info(provider: str, id: str, display_name: str, description: str, levels: Vec<str>, ctx: Option<u64>, max_out: Option<u64>) -> bloodharness.config.ModelInfo {
+    let catalog_ctx: u64 = bloodharness.config.DEFAULT_CONTEXT_WINDOW
+    let catalog_max: u64 = bloodharness.config.DEFAULT_MAX_TOKENS
+    let catalog_reasoning = false
+    if bloodharness.config.find_model(provider, id) is .Some(m) {
+        catalog_ctx = m.context_window
+        catalog_max = m.max_output
+        catalog_reasoning = m.reasoning
+    }
+    let has_levels = !levels.is_empty()
+    bloodharness.config.ModelInfo {
+        id: id.clone(),
+        provider: provider.clone(),
+        context_window: ctx ?? catalog_ctx,
+        max_output: max_out ?? catalog_max,
+        reasoning: has_levels || catalog_reasoning,
+        display_name: display_name.clone(),
+        description: description.clone(),
+        reasoning_levels: levels.clone(),
+    }
+}
+
+pub fn parse_openai_models(body: str) -> Result<Vec<bloodharness.config.ModelInfo>, bloodharness.types.ProviderError> {
+    let root = parse_json(body)
+    let .Some(v) = root else {
+        return .Err(bloodharness.types.ProviderError.Protocol { message: "models response is not valid JSON" })
+    }
+    let list_opt = json_list(v, "data")
+    let .Some(list) = list_opt else {
+        return .Err(bloodharness.types.ProviderError.Protocol { message: "models response is missing data[]" })
+    }
+    let out = Vec.new<bloodharness.config.ModelInfo>()
+    let i: u64 = 0
+    while i < list.len() {
+        let item = list[i].clone()
+        let id = json_str(item, "id")
+        if !id.is_empty() {
+            out.push(model_info("openai", id, "", "", Vec.new(), .None, .None))
+        }
+        i += 1
+    }
+    .Ok(out)
+}
+
+pub fn parse_anthropic_models(body: str) -> Result<Vec<bloodharness.config.ModelInfo>, bloodharness.types.ProviderError> {
+    let root = parse_json(body)
+    let .Some(v) = root else {
+        return .Err(bloodharness.types.ProviderError.Protocol { message: "models response is not valid JSON" })
+    }
+    let list_opt = json_list(v, "data")
+    let .Some(list) = list_opt else {
+        return .Err(bloodharness.types.ProviderError.Protocol { message: "models response is missing data[]" })
+    }
+    let out = Vec.new<bloodharness.config.ModelInfo>()
+    let i: u64 = 0
+    while i < list.len() {
+        let item = list[i].clone()
+        let id = json_str(item, "id")
+        if !id.is_empty() {
+            let display_name = json_str(item, "display_name")
+            out.push(model_info("anthropic", id, display_name, "", Vec.new(), .None, .None))
+        }
+        i += 1
+    }
+    .Ok(out)
+}
+
+fn parse_reasoning_levels(item: std.json.Value) -> Vec<str> {
+    let out = Vec.new<str>()
+    let field = json_field(item, "supported_reasoning_levels")
+    let .Some(v) = field else {
+        return out
+    }
+    if v is .List { items } {
+        let i: u64 = 0
+        while i < items.len() {
+            let entry = items[i].clone()
+            let level = if entry.as_str() is .Some(s) {
+                s.clone()
+            } else {
+                json_str(entry, "effort")
+            }
+            if !level.is_empty() && !out.contains(level.clone()) {
+                out.push(level)
+            }
+            i += 1
+        }
+    }
+    out
+}
+
+pub fn parse_codex_models(body: str) -> Result<Vec<bloodharness.config.ModelInfo>, bloodharness.types.ProviderError> {
+    let root = parse_json(body)
+    let .Some(v) = root else {
+        return .Err(bloodharness.types.ProviderError.Protocol { message: "models response is not valid JSON" })
+    }
+    let list: Vec<std.json.Value> = match json_list(v, "models") {
+        .Some(l) => l,
+        .None => match json_list(v, "data") {
+            .Some(l) => l,
+            .None => return .Err(bloodharness.types.ProviderError.Protocol { message: "models response is missing models[]" }),
+        },
+    }
+    let out = Vec.new<bloodharness.config.ModelInfo>()
+    let i: u64 = 0
+    while i < list.len() {
+        let item = list[i].clone()
+        i += 1
+        let visibility = json_str(item, "visibility")
+        if !visibility.is_empty() && visibility != "list" && visibility != "visible" {
+            continue
+        }
+        let slug = json_str(item, "slug")
+        let id = if !slug.is_empty() { slug } else { json_str(item, "id") }
+        if id.is_empty() {
+            continue
+        }
+        let display_name = json_str(item, "display_name")
+        let description = json_str(item, "description")
+        let levels = parse_reasoning_levels(item)
+        let ctx = json_u64(item, "context_window")
+        let max_out = json_u64(item, "max_output_tokens")
+        out.push(model_info("openai-codex", id, display_name, description, levels, ctx, max_out))
+    }
+    .Ok(out)
+}
+
+fn snippet(text: str) -> str {
+    let t = text.trim()
+    if t.len() > 400 {
+        t[..t.floor_char_boundary(400)].clone()
+    } else {
+        t.clone()
+    }
+}
+
+fn get_text(url: str, headers: Vec<(str, str)>) -> Result<str, bloodharness.types.ProviderError> needs { http.Client } {
+    let r = http.ClientRequest.get(url)
+    for h in headers {
+        let next: Option<http.ClientRequest> = try { .Some(r.with_header(h.0, h.1)?) } catch {
+            http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => .None,
+        }
+        let .Some(nr) = next else {
+            return .Err(bloodharness.types.ProviderError.Protocol { message: "invalid HTTP header: ${h.0}" })
+        }
+        r = nr
+    }
+    let timeout = http.ClientTimeout { connect_ms: FETCH_TIMEOUT_MS, headers_ms: FETCH_TIMEOUT_MS, total_ms: FETCH_TIMEOUT_MS, idle_ms: FETCH_TIMEOUT_MS }
+    let req = r.with_timeout(timeout)
+    let resp: http.ClientResponse = try {
+        http.Client.execute(req)?
+    } catch {
+        e => return .Err(bloodharness.types.ProviderError.Network { message: http.ClientError.describe(e) }),
+    }
+    let text: str = try {
+        resp.text()?
+    } catch {
+        e => return .Err(bloodharness.types.ProviderError.Network { message: http.ClientError.describe(e) }),
+    }
+    if resp.status < 200 || resp.status >= 300 {
+        return .Err(bloodharness.types.ProviderError.Http { status: resp.status.to_u64(), message: snippet(text), retryable: false })
+    }
+    .Ok(text)
+}
+
+pub fn fetch_models(provider: bloodharness.types.ProviderKind, base_url: str, auth: bloodharness.types.ProviderAuth) -> Result<Vec<bloodharness.config.ModelInfo>, bloodharness.types.ProviderError> needs { http.Client } {
+    let url = models_url(provider, base_url)
+    let headers = Vec.new<(str, str)>()
+    match provider {
+        .OpenAi => {
+            let key = auth.bearer()
+            if key.is_empty() {
+                return .Err(bloodharness.types.ProviderError.Auth { message: "no OpenAI API key" })
+            }
+            headers.push(("Authorization", "Bearer ${key}"))
+        },
+        .Anthropic => {
+            let key = if !auth.api_key.is_empty() { auth.api_key.clone() } else { auth.bearer() }
+            if key.is_empty() {
+                return .Err(bloodharness.types.ProviderError.Auth { message: "no Anthropic API key" })
+            }
+            headers.push(("x-api-key", key))
+            headers.push(("anthropic-version", ANTHROPIC_VERSION.clone()))
+        },
+        .OpenAiCodex => {
+            let token = auth.bearer()
+            if token.is_empty() {
+                return .Err(bloodharness.types.ProviderError.Auth { message: "not logged in: run bloodharness login openai" })
+            }
+            headers.push(("Authorization", "Bearer ${token}"))
+            if !auth.account_id.is_empty() {
+                headers.push(("chatgpt-account-id", auth.account_id.clone()))
+            }
+        },
+    }
+    let body = get_text(url, headers)?
+    match provider {
+        .OpenAi => parse_openai_models(body),
+        .Anthropic => parse_anthropic_models(body),
+        .OpenAiCodex => parse_codex_models(body),
+    }
+}
+
+pub fn cache_path() -> str needs { std.sys.Env } {
+    let dir = bloodharness.config.paths().config_dir
+    bloodharness.platform.join_path(bloodharness.platform.host_os(), dir, CACHE_FILE_NAME)
+}
+
+pub fn read_cache(path: str) -> ModelsCache needs { std.sys.Fs } {
+    let text: Option<str> = try { .Some(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    let .Some(t) = text else {
+        return ModelsCache {}
+    }
+    let parsed: Option<ModelsCache> = try { .Some(std.json.decode<ModelsCache>(t)?) } catch {
+        std.json.Bad { .. } => .None,
+    }
+    parsed ?? ModelsCache {}
+}
+
+pub fn write_cache(path: str, cache: ModelsCache) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir: Option<str> = try { .Some(bloodharness.platform.parent_path(bloodharness.platform.host_os(), path)?) } catch {
+        std.NotFound { .. } => .None,
+    }
+    if dir is .Some(d) {
+        let exists = try { std.sys.Fs.exists(d)? } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !exists {
+            std.sys.Fs.make_dir_all(d)?
+        }
+    }
+    let text = std.json.encode(cache)
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(text))?
+}
+
+pub fn cache_get(cache: ModelsCache, provider: str, base_url: str, now_ms: u64, ttl_ms: u64) -> Option<Vec<bloodharness.config.ModelInfo>> {
+    let i: u64 = 0
+    while i < cache.entries.len() {
+        let e = cache.entries[i].clone()
+        if e.provider == provider && e.base_url == base_url {
+            let age = now_ms.saturating_sub(e.fetched_at_ms)
+            if age <= ttl_ms {
+                return .Some(e.models.clone())
+            }
+            return .None
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn cache_get_any(cache: ModelsCache, provider: str, base_url: str) -> Option<Vec<bloodharness.config.ModelInfo>> {
+    let i: u64 = 0
+    while i < cache.entries.len() {
+        let e = cache.entries[i].clone()
+        if e.provider == provider && e.base_url == base_url {
+            return .Some(e.models.clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn cache_put(cache: ModelsCache, provider: str, base_url: str, now_ms: u64, models: Vec<bloodharness.config.ModelInfo>) -> ModelsCache {
+    let out = Vec.new<CacheEntry>()
+    let replaced = false
+    let i: u64 = 0
+    while i < cache.entries.len() {
+        let e = cache.entries[i].clone()
+        if e.provider == provider && e.base_url == base_url {
+            out.push(CacheEntry { provider: provider.clone(), base_url: base_url.clone(), fetched_at_ms: now_ms, models: models.clone() })
+            replaced = true
+        } else {
+            out.push(e)
+        }
+        i += 1
+    }
+    if !replaced {
+        out.push(CacheEntry { provider: provider.clone(), base_url: base_url.clone(), fetched_at_ms: now_ms, models: models.clone() })
+    }
+    ModelsCache { entries: out }
+}
+
+fn now_ms() -> u64 needs { std.sys.Clock } {
+    let ns = std.time.wall_ns()
+    if ns <= 0 {
+        0
+    } else {
+        ns.to_u64() / 1_000_000
+    }
+}
+
+pub fn list_models(provider: bloodharness.types.ProviderKind, base_url: str, refresh: bool) -> ModelsResult needs { std.sys.Fs, std.sys.Env, std.sys.Clock, http.Client } {
+    let pname = bloodharness.types.provider_name(provider)
+    let effective = effective_base_url(provider, base_url)
+    let path = cache_path()
+    let cache = read_cache(path)
+    let now = now_ms()
+    let opts = bloodharness.types.ProviderOptions.for_base_url(base_url, "")
+    let auth_res: Result<bloodharness.types.ProviderAuth, bloodharness.types.ProviderError> = try {
+        .Ok(bloodharness.auth.resolve(provider, opts)?)
+    } catch {
+        e => .Err(e),
+    }
+    let auth = match auth_res {
+        .Ok(a) => a,
+        .Err(e) => {
+            return ModelsResult { models: bloodharness.config.models_for(pname), source: "static", error: bloodharness.types.ProviderError.message(e) }
+        },
+    }
+    if !refresh {
+        if cache_get(cache, pname, effective, now, CACHE_TTL_MS) is .Some(models) {
+            if !models.is_empty() {
+                return ModelsResult { models: models, source: "cache", error: "" }
+            }
+        }
+    }
+    let fetched: Result<Vec<bloodharness.config.ModelInfo>, bloodharness.types.ProviderError> = try {
+        .Ok(fetch_models(provider, base_url, auth)?)
+    } catch {
+        e => .Err(e),
+    }
+    match fetched {
+        .Ok(models) => {
+            if !models.is_empty() {
+                let updated = cache_put(cache, pname, effective, now, models)
+                let _ = try { write_cache(path, updated)?; true } catch {
+                    std.sys.IoError { .. } => false,
+                }
+                return ModelsResult { models: models, source: "live", error: "" }
+            }
+            let msg = "provider returned no models"
+            if cache_get_any(cache, pname, effective) is .Some(cached) {
+                if !cached.is_empty() {
+                    return ModelsResult { models: cached, source: "cache", error: msg }
+                }
+            }
+            ModelsResult { models: bloodharness.config.models_for(pname), source: "static", error: msg }
+        },
+        .Err(e) => {
+            let msg = bloodharness.types.ProviderError.message(e)
+            if cache_get_any(cache, pname, effective) is .Some(cached) {
+                if !cached.is_empty() {
+                    return ModelsResult { models: cached, source: "cache", error: msg }
+                }
+            }
+            ModelsResult { models: bloodharness.config.models_for(pname), source: "static", error: msg }
+        },
+    }
+}
