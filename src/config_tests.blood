@@ -25,7 +25,9 @@ test "parse args commands" {
     let s = bloodharness.config.parse_args(["stats", "--json"])
     assert s.command is .Stats { json: true }
     let m = bloodharness.config.parse_args(["models", "--json"])
-    assert m.command is .Models { json: true }
+    assert m.command is .Models { json: true, refresh: false }
+    let mr = bloodharness.config.parse_args(["models", "--refresh"])
+    assert mr.command is .Models { json: false, refresh: true }
     let bad = bloodharness.config.parse_args(["--bogus"])
     assert bad.command is .Invalid { .. }
 }

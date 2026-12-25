@@ -155,8 +155,9 @@ priv fn tool_replies() -> Vec<bloodharness.provider.StubReply> {
 }
 
 test "models json lists the provider catalog" {
-    provide { std.sys.Stdio.Capture } {
-        let code = bloodharness.cli.cmd_models(cfg(), true)
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, http.Client.Stub(.empty()) } {
+        set_env()
+        let code = bloodharness.cli.cmd_models(cfg(), true, false)
         assert code == 0
         let out = std.sys.Stdio.Capture.stdout_text()?
         assert out.contains("\"id\":\"gpt-5.2\"")

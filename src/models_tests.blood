@@ -1,0 +1,300 @@
+// Offline tests for bloodharness.models: URL builders, per-provider parsing, cache TTL,
+// HTTP fetch headers/errors via http.Client.Stub, fallback to cache/static, CLI and REPL wiring.
+
+namespace bloodharness.models_tests
+
+priv fn set_env() needs { std.sys.Env.TestControl } {
+    std.sys.Env.Test.set("HOME", "/home/tester")
+    std.sys.Env.Test.set("XDG_CONFIG_HOME", "/cfg")
+    std.sys.Env.Test.set("XDG_DATA_HOME", "/data")
+    std.sys.Env.Test.unset("OPENAI_API_KEY")
+    std.sys.Env.Test.unset("ANTHROPIC_API_KEY")
+}
+
+priv fn cli_cfg(args: [str]) -> bloodharness.config.Config {
+    let paths = bloodharness.config.Paths {
+        config_dir: "/cfg/bloodharness",
+        config_file: "/cfg/bloodharness/config.json",
+        auth_file: "/cfg/bloodharness/auth.json",
+        data_dir: "/data/bloodharness",
+        sessions_dir: "/data/bloodharness/sessions",
+    }
+    bloodharness.config.resolve(bloodharness.config.parse_args(args), bloodharness.config.FileConfig.empty(), paths, "/work")
+}
+
+test "models urls per provider" {
+    assert bloodharness.models.models_url(.OpenAi, "") == "https://api.openai.com/v1/models"
+    assert bloodharness.models.models_url(.OpenAi, "https://api.openai.com/v1/") == "https://api.openai.com/v1/models"
+    assert bloodharness.models.models_url(.OpenAi, "http://127.0.0.1:4000/v1") == "http://127.0.0.1:4000/v1/models"
+    assert bloodharness.models.models_url(.Anthropic, "") == "https://api.anthropic.com/v1/models"
+    assert bloodharness.models.models_url(.Anthropic, "https://api.anthropic.com/v1") == "https://api.anthropic.com/v1/models"
+    assert bloodharness.models.models_url(.Anthropic, "http://127.0.0.1:4000") == "http://127.0.0.1:4000/v1/models"
+    let codex = bloodharness.models.models_url(.OpenAiCodex, "")
+    assert codex == "https://chatgpt.com/backend-api/codex/models?client_version=${bloodharness.types.VERSION}"
+    assert bloodharness.models.models_url(.OpenAiCodex, "https://chatgpt.com/backend-api/codex/") == codex
+}
+
+test "parse openai models data ids" {
+    let body = "{\"object\":\"list\",\"data\":[{\"id\":\"gpt-5.2\",\"object\":\"model\"},{\"id\":\"gpt-4o-mini\",\"object\":\"model\"},{\"id\":\"brand-new\",\"object\":\"model\"}]}"
+    let models = bloodharness.models.parse_openai_models(body)?
+    assert models.len() == 3
+    assert models[0].id == "gpt-5.2"
+    assert models[0].provider == "openai"
+    assert models[0].context_window == 128000
+    assert models[0].max_output == 32768
+    assert models[0].reasoning
+    assert models[0].reasoning_levels.is_empty()
+    assert models[2].id == "brand-new"
+    assert models[2].context_window == 128000
+    assert models[2].max_output == 8192
+    assert !models[2].reasoning
+}
+
+test "parse anthropic models ids and display names" {
+    let body = "{\"data\":[{\"type\":\"model\",\"id\":\"claude-sonnet-4-5\",\"display_name\":\"Claude Sonnet 4.5\"},{\"type\":\"model\",\"id\":\"claude-new\",\"display_name\":\"Claude New\"}],\"has_more\":false}"
+    let models = bloodharness.models.parse_anthropic_models(body)?
+    assert models.len() == 2
+    assert models[0].id == "claude-sonnet-4-5"
+    assert models[0].display_name == "Claude Sonnet 4.5"
+    assert models[0].provider == "anthropic"
+    assert models[0].context_window == 200000
+    assert models[0].max_output == 64000
+    assert models[0].reasoning
+    assert models[1].id == "claude-new"
+    assert models[1].display_name == "Claude New"
+}
+
+test "parse codex models levels visibility and metadata" {
+    let body = "{\"models\":[{\"slug\":\"gpt-5.3-codex\",\"display_name\":\"GPT-5.3 Codex\",\"description\":\"Flagship\",\"visibility\":\"list\",\"supported_reasoning_levels\":[{\"effort\":\"low\",\"description\":\"fast\"},{\"effort\":\"high\",\"description\":\"deep\"}],\"context_window\":272000,\"max_output_tokens\":128000},{\"slug\":\"gpt-5.2-codex\",\"display_name\":\"GPT-5.2 Codex\",\"visibility\":\"visible\",\"supported_reasoning_levels\":[\"minimal\",\"medium\",\"medium\"],\"context_window\":200000,\"max_output_tokens\":64000},{\"slug\":\"hidden-model\",\"display_name\":\"Hidden\",\"visibility\":\"hide\"},{\"slug\":\"no-vis\",\"supported_reasoning_levels\":[]}]}"
+    let models = bloodharness.models.parse_codex_models(body)?
+    assert models.len() == 3
+    assert models[0].id == "gpt-5.3-codex"
+    assert models[0].provider == "openai-codex"
+    assert models[0].display_name == "GPT-5.3 Codex"
+    assert models[0].description == "Flagship"
+    assert models[0].context_window == 272000
+    assert models[0].max_output == 128000
+    assert models[0].reasoning_levels.len() == 2
+    assert models[0].reasoning_levels[0] == "low"
+    assert models[0].reasoning_levels[1] == "high"
+    assert models[0].reasoning
+    assert models[1].id == "gpt-5.2-codex"
+    assert models[1].reasoning_levels.len() == 2
+    assert models[1].reasoning_levels[0] == "minimal"
+    assert models[1].reasoning_levels[1] == "medium"
+    assert models[2].id == "no-vis"
+    assert models[2].reasoning_levels.is_empty()
+    assert models[2].context_window == 128000
+}
+
+test "parse codex accepts data array" {
+    let body = "{\"data\":[{\"slug\":\"gpt-5-codex\",\"visibility\":\"list\"}]}"
+    let models = bloodharness.models.parse_codex_models(body)?
+    assert models.len() == 1
+    assert models[0].id == "gpt-5-codex"
+    assert models[0].context_window == 272000
+}
+
+test "models cache write read and ttl" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        set_env()
+        let path = bloodharness.models.cache_path()
+        assert path == "/cfg/bloodharness/models-cache.json"
+        let models = bloodharness.models.parse_openai_models("{\"data\":[{\"id\":\"gpt-5.2\"}]}")?
+        let cache = bloodharness.models.ModelsCache {}
+        let updated = bloodharness.models.cache_put(cache, "openai", "https://api.openai.com/v1", 1000, models)
+        bloodharness.models.write_cache(path, updated)?
+        let loaded = bloodharness.models.read_cache(path)
+        assert loaded.entries.len() == 1
+        assert loaded.entries[0].provider == "openai"
+        assert loaded.entries[0].base_url == "https://api.openai.com/v1"
+        assert loaded.entries[0].fetched_at_ms == 1000
+        assert loaded.entries[0].models.len() == 1
+        assert loaded.entries[0].models[0].id == "gpt-5.2"
+        let fresh = bloodharness.models.cache_get(loaded, "openai", "https://api.openai.com/v1", 1000 + bloodharness.models.CACHE_TTL_MS, bloodharness.models.CACHE_TTL_MS)
+        assert fresh is .Some(xs) && xs.len() == 1
+        let expired = bloodharness.models.cache_get(loaded, "openai", "https://api.openai.com/v1", 1000 + bloodharness.models.CACHE_TTL_MS + 1, bloodharness.models.CACHE_TTL_MS)
+        assert expired is .None
+        let other = bloodharness.models.cache_get(loaded, "anthropic", "https://api.anthropic.com", 1000, bloodharness.models.CACHE_TTL_MS)
+        assert other is .None
+        let any = bloodharness.models.cache_get_any(loaded, "openai", "https://api.openai.com/v1")
+        assert any is .Some(xs) && xs.len() == 1
+        let replaced = bloodharness.models.cache_put(loaded, "openai", "https://api.openai.com/v1", 5000, Vec.new())
+        assert replaced.entries.len() == 1
+        assert replaced.entries[0].fetched_at_ms == 5000
+        let added = bloodharness.models.cache_put(replaced, "anthropic", "https://api.anthropic.com", 6000, Vec.new())
+        assert added.entries.len() == 2
+    }
+}
+
+test "fetch models sends provider headers" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/v1/models", 200, "{\"data\":[{\"id\":\"gpt-5.2\"}]}")
+        let auth = bloodharness.types.ProviderAuth.api_key("sk-test")
+        let models = bloodharness.models.fetch_models(.OpenAi, "", auth)?
+        assert models.len() == 1
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1
+        assert reqs[0].method == http.Method.Get
+        assert reqs[0].headers.get("Authorization") == .Some("Bearer sk-test")
+    }
+}
+
+test "fetch anthropic models sends api key and version" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/v1/models", 200, "{\"data\":[{\"id\":\"claude-sonnet-4-5\",\"display_name\":\"Claude Sonnet 4.5\"}]}")
+        let auth = bloodharness.types.ProviderAuth.api_key("sk-ant")
+        let models = bloodharness.models.fetch_models(.Anthropic, "", auth)?
+        assert models.len() == 1
+        assert models[0].display_name == "Claude Sonnet 4.5"
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs[0].headers.get("x-api-key") == .Some("sk-ant")
+        assert reqs[0].headers.get("anthropic-version") == .Some("2023-06-01")
+    }
+}
+
+test "fetch codex models sends bearer and account id" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/backend-api/codex/models", 200, "{\"models\":[{\"slug\":\"gpt-5.3-codex\",\"visibility\":\"list\",\"supported_reasoning_levels\":[{\"effort\":\"high\"}]}]}")
+        let auth = bloodharness.types.ProviderAuth { kind: "oauth", api_key: "", access_token: "at-1", refresh_token: "rt-1", expires_at_ms: 0, account_id: "acct_1", client_id: "c", base_url: "" }
+        let models = bloodharness.models.fetch_models(.OpenAiCodex, "", auth)?
+        assert models.len() == 1
+        assert models[0].reasoning_levels.len() == 1
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs[0].headers.get("Authorization") == .Some("Bearer at-1")
+        assert reqs[0].headers.get("chatgpt-account-id") == .Some("acct_1")
+        assert reqs[0].url.contains("client_version=${bloodharness.types.VERSION}")
+    }
+}
+
+test "fetch models maps http and protocol errors" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/v1/models", 401, "{\"error\":\"bad key\"}")
+        let auth = bloodharness.types.ProviderAuth.api_key("sk-bad")
+        let http_err = false
+        try {
+            let _ = bloodharness.models.fetch_models(.OpenAi, "", auth)?;
+        } catch {
+            bloodharness.types.ProviderError.Http { status, .. } => {
+                assert status == 401
+                http_err = true
+            },
+            _ => {
+                assert false
+            },
+        }
+        assert http_err
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_get("/v1/models", 200, "not json")
+        let proto = false
+        try {
+            let _ = bloodharness.models.fetch_models(.OpenAi, "", auth)?;
+        } catch {
+            bloodharness.types.ProviderError.Protocol { .. } => { proto = true },
+            _ => {
+                assert false
+            },
+        }
+        assert proto
+    }
+}
+
+test "list models falls back to static without credentials" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
+        set_env()
+        let res = bloodharness.models.list_models(.OpenAi, "", false)
+        assert res.source == "static"
+        assert res.models.len() == 5
+        assert res.models[0].id == "gpt-5.2"
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "list models fetches caches and refreshes" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
+        set_env()
+        std.sys.Env.Test.set("OPENAI_API_KEY", "sk-test")
+        http.ClientStubCtrl.on_get("/v1/models", 200, "{\"data\":[{\"id\":\"gpt-5.2-live\"},{\"id\":\"gpt-5.2\"}]}")
+        let first = bloodharness.models.list_models(.OpenAi, "", false)
+        assert first.source == "live"
+        assert first.models.len() == 2
+        assert first.models[0].id == "gpt-5.2-live"
+        assert http.ClientStubCtrl.request_count() == 1
+        let second = bloodharness.models.list_models(.OpenAi, "", false)
+        assert second.source == "cache"
+        assert second.models[0].id == "gpt-5.2-live"
+        assert http.ClientStubCtrl.request_count() == 1
+        let third = bloodharness.models.list_models(.OpenAi, "", true)
+        assert third.source == "live"
+        assert http.ClientStubCtrl.request_count() == 2
+    }
+}
+
+test "list models falls back to stale cache then static on failure" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
+        set_env()
+        std.sys.Env.Test.set("OPENAI_API_KEY", "sk-test")
+        let path = bloodharness.models.cache_path()
+        let models = bloodharness.models.parse_openai_models("{\"data\":[{\"id\":\"cached-model\"}]}")?
+        let cache = bloodharness.models.cache_put(bloodharness.models.ModelsCache {}, "openai", "https://api.openai.com/v1", 0, models)
+        bloodharness.models.write_cache(path, cache)?
+        http.ClientStubCtrl.on_get("/v1/models", 500, "boom")
+        let res = bloodharness.models.list_models(.OpenAi, "", true)
+        assert res.source == "cache"
+        assert res.models[0].id == "cached-model"
+        assert res.error.contains("500")
+        std.sys.Env.Test.set("ANTHROPIC_API_KEY", "sk-ant")
+        let res2 = bloodharness.models.list_models(.Anthropic, "", true)
+        assert res2.source == "static"
+        assert res2.models[0].id == "claude-sonnet-4-5"
+    }
+}
+
+test "cli models json uses live list when credentials exist" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, http.Client.Stub(.empty()) } {
+        set_env()
+        std.sys.Env.Test.set("OPENAI_API_KEY", "sk-test")
+        http.ClientStubCtrl.on_get("/v1/models", 200, "{\"data\":[{\"id\":\"gpt-5.2-live\"}]}")
+        let code = bloodharness.cli.cmd_models(cli_cfg(["models", "--json"]), true, false)
+        assert code == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("\"id\":\"gpt-5.2-live\"")
+        assert out.contains("\"provider\":\"openai\"")
+        assert out.contains("\"reasoningLevels\":[]")
+    }
+}
+
+test "cli models prints reasoning levels when known" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, http.Client.Stub(.empty()) } {
+        set_env()
+        bloodharness.auth.set_credential(.OpenAiCodex, bloodharness.auth.StoredCredential.oauth("at-1", "rt-1", 9_999_999_999_999, "acct_1", "client"))?
+        http.ClientStubCtrl.on_get("/backend-api/codex/models", 200, "{\"models\":[{\"slug\":\"gpt-5.3-codex\",\"visibility\":\"list\",\"supported_reasoning_levels\":[{\"effort\":\"low\"},{\"effort\":\"high\"}],\"context_window\":272000,\"max_output_tokens\":128000}]}")
+        let code = bloodharness.cli.cmd_models(cli_cfg(["models", "--provider", "openai-codex"]), false, false)
+        assert code == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("gpt-5.3-codex  (openai-codex, context 272000, max output 128000)  reasoning: low, high")
+    }
+}
+
+test "repl models refresh and reasoning supported levels" {
+    provide { bloodharness.provider.StubProvider(bloodharness.provider.StubReply.text("x")), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+        set_env()
+        bloodharness.auth.set_credential(.OpenAiCodex, bloodharness.auth.StoredCredential.oauth("at-1", "rt-1", 9_999_999_999_999, "acct_1", "client"))?
+        http.ClientStubCtrl.on_get("/backend-api/codex/models", 200, "{\"models\":[{\"slug\":\"gpt-5.3-codex\",\"visibility\":\"list\",\"supported_reasoning_levels\":[{\"effort\":\"low\"},{\"effort\":\"medium\"},{\"effort\":\"high\"}]},{\"slug\":\"gpt-5.2-codex\",\"visibility\":\"list\",\"supported_reasoning_levels\":[\"low\",\"high\"]}]}")
+        std.sys.Stdio.Capture.feed_text("/models\n/models refresh\n/reasoning\n/reasoning low\n/reasoning\n/reasoning max\n/reasoning\n/models 2\n/models\n/quit\n")
+        let code = bloodharness.repl.run(cli_cfg(["--provider", "openai-codex", "--no-context-files"]))
+        assert code == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("models (openai-codex):")
+        assert out.contains("1. gpt-5.3-codex")
+        assert out.contains("reasoning: low, medium, high")
+        assert out.contains("reasoning: (default) (supported: low, medium, high)")
+        assert out.contains("reasoning set to low")
+        assert out.contains("reasoning: low (supported: low, medium, high)")
+        assert out.contains("reasoning set to max")
+        assert out.contains("reasoning: max (supported: low, medium, high)")
+        assert out.contains("model set to gpt-5.2-codex")
+        assert out.contains("* 2. gpt-5.2-codex")
+        assert http.ClientStubCtrl.request_count() == 2
+    }
+}

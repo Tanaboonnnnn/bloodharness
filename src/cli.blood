@@ -32,7 +32,7 @@ pub fn run(cfg: bloodharness.config.Config) -> u8 needs { bloodharness.provider.
         .Exec { prompt, json } => cmd_exec(cfg, prompt, json),
         .Login { provider, device } => cmd_login(cfg, provider, device),
         .Logout { provider } => cmd_logout(cfg, provider),
-        .Models { json } => cmd_models(cfg, json),
+        .Models { json, refresh } => cmd_models(cfg, json, refresh),
         .McpList { json } => cmd_mcp_list(cfg, json),
         .McpTest { name } => cmd_mcp_test(cfg, name),
         .SessionList { json, all } => cmd_session_list(cfg, json, all),
@@ -143,13 +143,22 @@ pub fn cmd_mcp_test(cfg: bloodharness.config.Config, name: str) -> u8 needs { st
     }
 }
 
-pub fn cmd_models(cfg: bloodharness.config.Config, json: bool) -> u8 needs { std.sys.Stdio } {
-    let models = bloodharness.config.models_for(cfg.provider)
+pub fn cmd_models(cfg: bloodharness.config.Config, json: bool, refresh: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, http.Client } {
+    let models = if bloodharness.types.provider_from_name(cfg.provider) is .Some(kind) {
+        bloodharness.models.list_models(kind, cfg.base_url, refresh).models
+    } else {
+        bloodharness.config.models_for(cfg.provider)
+    }
     if json {
         write_line(std.json.encode(models))
     } else {
         for m in models {
-            write_line("${m.id}  (${m.provider}, context ${m.context_window}, max output ${m.max_output})")
+            let line = "${m.id}  (${m.provider}, context ${m.context_window}, max output ${m.max_output})"
+            if m.reasoning_levels.is_empty() {
+                write_line(line)
+            } else {
+                write_line("${line}  reasoning: ${std.text.join(m.reasoning_levels, ", ")}")
+            }
         }
     }
     0
