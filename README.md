@@ -33,8 +33,22 @@ It is built to be **small in every dimension that costs you**: ~644 tokens of ha
 instead of thousands, a few-millisecond start-up, 5.5 MB of RSS, and a frozen prompt prefix so
 your input stays in the provider's prompt cache.
 
+## Screenshot
+
+![bloodharness REPL running against the scripted mock LLM server](docs/shots/repl.png)
+
+*The interactive REPL on Linux against the scripted mock LLM server (no real API key): the
+Caphar capybara banner, streaming reply, `read` / `write` / `bash` tool lines, the unified
+diff for the written note, the usage footer and `/context`.*
+
+![bloodharness headless exec running against the scripted mock LLM server](docs/shots/exec.png)
+
+*Headless `exec "read README.md"` against the same mock: the four-step tool loop and final
+answer, plain output as scripts see it.*
+
 ## Table of contents
 
+- [Screenshot](#screenshot)
 - [What it is](#what-it-is)
 - [Token efficiency & footprint](#token-efficiency--footprint)
 - [Features](#features)
