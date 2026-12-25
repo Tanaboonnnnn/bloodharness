@@ -199,7 +199,7 @@ pub fn resolve(provider: bloodharness.types.ProviderKind, opts: bloodharness.typ
                 fail bloodharness.types.ProviderError.Auth { message: "stored openai-codex credential has no access token: run bloodharness login openai" }
             }
             if expires > 0 && now_ms().saturating_add(REFRESH_MARGIN_MS) >= expires && !refresh.is_empty() {
-                let lock_path = std.path.join(bloodharness.config.paths().config_dir, LOCK_FILE_NAME)
+                let lock_path = bloodharness.platform.join_path(bloodharness.platform.host_os(), bloodharness.config.paths().config_dir, LOCK_FILE_NAME)
                 let outcome: Result<bloodharness.types.ProviderAuth, bloodharness.types.ProviderError> = try {
                     std.sys.Fs.with_lock(lock_path, std.os.FlockMode.Exclusive, || -> Result<bloodharness.types.ProviderAuth, bloodharness.types.ProviderError> {
                         let cred2 = get_credential(.OpenAiCodex)

@@ -108,7 +108,7 @@ pub fn valid_id(id: str) -> bool {
 }
 
 pub fn session_path(id: str) -> str needs { std.sys.Env } {
-    std.path.join(bloodharness.config.paths().sessions_dir, "${id}.jsonl")
+    bloodharness.platform.join_path(bloodharness.platform.host_os(), bloodharness.config.paths().sessions_dir, "${id}.jsonl")
 }
 
 pub fn empty_entry(kind: str, id: str, parent_id: Option<str>, timestamp: str) -> SessionEntry {
@@ -511,7 +511,7 @@ pub fn list_sessions() -> Vec<SessionSummary> needs { std.sys.Fs, std.sys.Env } 
         if !item.name.ends_with(".jsonl") {
             continue
         }
-        let path = std.path.join(dir, item.name.clone())
+        let path = bloodharness.platform.join_path(bloodharness.platform.host_os(), dir, item.name.clone())
         if read_header(path) is .Some(h) {
             let text: Option<str> = try { .Some(std.sys.Fs.read_text(path)?) } catch {
                 std.sys.IoError { .. } => .None,
