@@ -753,3 +753,36 @@ test "resume picker in non-interactive mode prints list and exits 1" {
         assert err.contains("continue")
     }
 }
+
+test "print ignores thinking and exec json emits thinking_delta" {
+    let reply = bloodharness.provider.StubReply.text("answer")
+    reply.thinking = "secret thought"
+    provide { bloodharness.provider.StubProvider(reply), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks } {
+        set_env()
+        let code = bloodharness.cli.cmd_print(base_cfg(["--no-context-files"]), "hi")
+        assert code == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert out == "answer\n"
+        assert err == ""
+    }
+    provide { bloodharness.provider.StubProvider(reply), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks } {
+        set_env()
+        let code = bloodharness.cli.cmd_exec(base_cfg(["--no-context-files"]), "hi", true)
+        assert code == 0
+        let lines = json_lines(std.sys.Stdio.Capture.stdout_text()?)
+        assert type_at(lines, 0) == "turn_start"
+        assert type_at(lines, 1) == "thinking_delta"
+        assert field_str(lines[1], "text") == "secret thought"
+        assert type_at(lines, 2) == "text_delta"
+        assert field_str(lines[2], "text") == "answer"
+    }
+    provide { bloodharness.provider.StubProvider(reply), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks } {
+        set_env()
+        let code = bloodharness.cli.cmd_exec(base_cfg(["--no-context-files"]), "hi", false)
+        assert code == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("answer")
+        assert !out.contains("secret thought")
+    }
+}

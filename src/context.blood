@@ -127,6 +127,7 @@ pub fn summarize(provider: bloodharness.types.ProviderKind, model: str, options:
             temperature: .None,
             session_id: options.session_id.clone(),
             allow_insecure_http: options.allow_insecure_http,
+            reasoning_effort: "",
         },
     }
     let result = bloodharness.provider.Provider.stream(req, .None, { _ev => () })?

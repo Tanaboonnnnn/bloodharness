@@ -19,6 +19,7 @@ pub struct AgentOptions {
     pub context_window: u64,
     pub max_tokens: u64,
     pub temperature: Option<f64>,
+    pub reasoning_effort: str,
     pub enabled_tools: Vec<str>,
     pub system_prompt: str,
     pub tool_specs: Vec<bloodharness.types.ToolSpec>,
@@ -94,6 +95,7 @@ pub fn provider_options(state: AgentState) -> bloodharness.types.ProviderOptions
         temperature: state.options.temperature,
         session_id: state.options.session_id.clone(),
         allow_insecure_http: state.options.allow_insecure_http,
+        reasoning_effort: state.options.reasoning_effort.clone(),
     }
 }
 
@@ -880,6 +882,7 @@ fn run_subagent_call(mut state: AgentState, call: bloodharness.types.ToolCall, c
         context_window: child_window,
         max_tokens: state.options.max_tokens,
         temperature: state.options.temperature,
+        reasoning_effort: state.options.reasoning_effort.clone(),
         enabled_tools: child_entries.clone(),
         system_prompt: agent.system_prompt.clone(),
         tool_specs: bloodharness.tools.specs(child_entries),

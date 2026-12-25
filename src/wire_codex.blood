@@ -536,6 +536,14 @@ pub fn build_request(req: bloodharness.types.ChatRequest, auth: bloodharness.typ
     if req.options.temperature is .Some(t) {
         w.field_f64("temperature", t)
     }
+    if !req.options.reasoning_effort.is_empty() && req.options.reasoning_effort != "none" {
+        let effort = if req.options.reasoning_effort == "max" { "high" } else { req.options.reasoning_effort.clone() }
+        w.key("reasoning")
+        w.begin_object()
+        w.field_str("effort", effort)
+        w.field_str("summary", "auto")
+        w.end_object()
+    }
     w.end_object()
     let body = w.finish()
     let headers = Vec.new<(str, str)>()

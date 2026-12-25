@@ -413,3 +413,37 @@ test "anthropic ping invalid json and type fallback dispatch" {
     assert e3[0] is .Error { retryable, .. } && !retryable
     assert s2.error is .Some(.Protocol { .. })
 }
+
+test "anthropic request maps reasoning effort to thinking budget and bumps max_tokens" {
+    let req = sample_req()
+    let auth = bloodharness.types.ProviderAuth.api_key("sk-ant-api")
+    let v0 = std.json.Value.parse(bloodharness.wire_anthropic.build_request(req, auth).body)?
+    assert !has_key(v0, "thinking")
+    assert ju64(v0, "max_tokens") == 2048
+    req.options.reasoning_effort = "low"
+    let v1 = std.json.Value.parse(bloodharness.wire_anthropic.build_request(req, auth).body)?
+    let t1 = jobj(v1, "thinking")
+    assert jstr(t1, "type") == "enabled"
+    assert ju64(t1, "budget_tokens") == 1024
+    assert ju64(v1, "max_tokens") == 2048
+    req.options.reasoning_effort = "medium"
+    let v2 = std.json.Value.parse(bloodharness.wire_anthropic.build_request(req, auth).body)?
+    assert ju64(jobj(v2, "thinking"), "budget_tokens") == 4096
+    assert ju64(v2, "max_tokens") == 5120
+    req.options.reasoning_effort = "high"
+    let v3 = std.json.Value.parse(bloodharness.wire_anthropic.build_request(req, auth).body)?
+    assert ju64(jobj(v3, "thinking"), "budget_tokens") == 8192
+    assert ju64(v3, "max_tokens") == 9216
+    req.options.reasoning_effort = "max"
+    let v4 = std.json.Value.parse(bloodharness.wire_anthropic.build_request(req, auth).body)?
+    assert ju64(jobj(v4, "thinking"), "budget_tokens") == 16384
+    assert ju64(v4, "max_tokens") == 17408
+    req.options.reasoning_effort = "none"
+    let v5 = std.json.Value.parse(bloodharness.wire_anthropic.build_request(req, auth).body)?
+    assert !has_key(v5, "thinking")
+    assert ju64(v5, "max_tokens") == 2048
+    req.options.reasoning_effort = "low"
+    req.options.max_tokens = 8192
+    let v6 = std.json.Value.parse(bloodharness.wire_anthropic.build_request(req, auth).body)?
+    assert ju64(v6, "max_tokens") == 8192
+}

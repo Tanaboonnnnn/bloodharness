@@ -13,6 +13,7 @@ priv fn options() -> bloodharness.agent.AgentOptions {
         context_window: 128000,
         max_tokens: 4096,
         temperature: .None,
+        reasoning_effort: "",
         enabled_tools: {
             let ts = bloodharness.tools.default_tools()
             ts.push("subagent")

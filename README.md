@@ -408,6 +408,7 @@ options (before or after the command):
   --no-mcp                                       --no-skills
   --no-commands                                  --no-hooks
   --base-url <url>                               --theme <blood|plain>
+  --reasoning <none|low|medium|high|max>         --hide-thinking
   --continue, -c                                 --resume [id]
   --session <id>                                 --fork <id>
   --all                                          (with session list)
@@ -456,6 +457,8 @@ closes each turn. Ctrl-C clears the line or aborts the running turn; Ctrl-D exit
 | `/model [id]` | show or change the model (rebuilds the prompt, records a `model_change`) |
 | `/models [n]` | list models for the provider, or select one by number |
 | `/provider [name]` | show or change the provider |
+| `/reasoning [level]` | show or set reasoning effort (`none\|low\|medium\|high\|max`); sent as `reasoning_effort` (OpenAI), `thinking.budget_tokens` (Anthropic) or `reasoning.effort` (Codex) |
+| `/thinking [on\|off]` | show or hide streamed model thinking (dim by default; hidden thinking stays in history) |
 | `/new` | start a new session |
 | `/sessions [n\|--all]` | list sessions for this folder (newest first: number, id, updated, messages, cwd, preview) or resume one by number; `--all` lists every folder |
 | `/resume <id\|n>` | resume a session by id or list number (cross-folder ids print a note) |
@@ -514,7 +517,8 @@ On Windows, when `XDG_CONFIG_HOME`/`XDG_DATA_HOME` are unset, config and `auth.j
 under `%APPDATA%\bloodharness` and sessions under `%LOCALAPPDATA%\bloodharness`.
 
 `config.json` accepts camelCase fields matching the flags: `provider`, `model`, `maxTurns`,
-`tools`, `baseUrl`, `theme`, `contextWindow`, `maxTokens`, `temperature`, `yolo`, `readonly`,
+`tools`, `baseUrl`, `theme`, `contextWindow`, `maxTokens`, `temperature`, `reasoningEffort`,
+`showThinking`, `yolo`, `readonly`,
 `noContextFiles`, `noSkills`, `noCommands`, `noHooks`, plus the `mcp`, `hooks` and `agents`
 objects described below. Provider selection is top-level (`provider`, `model`, `baseUrl`);
 credentials live in `auth.json` or the environment. A missing or malformed file falls back to

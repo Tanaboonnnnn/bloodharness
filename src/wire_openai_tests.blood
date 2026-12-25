@@ -332,3 +332,25 @@ test "openai invalid json and error events map to provider errors" {
     }
     assert s3.error is .Some(.Auth { .. })
 }
+
+test "openai request maps reasoning effort and omits none or unset" {
+    let req = sample_req()
+    let auth = bloodharness.types.ProviderAuth.api_key("sk-test")
+    let v0 = std.json.Value.parse(bloodharness.wire_openai.build_request(req, auth).body)?
+    assert !has_key(v0, "reasoning_effort")
+    req.options.reasoning_effort = "low"
+    let v1 = std.json.Value.parse(bloodharness.wire_openai.build_request(req, auth).body)?
+    assert jstr(v1, "reasoning_effort") == "low"
+    req.options.reasoning_effort = "medium"
+    let v2 = std.json.Value.parse(bloodharness.wire_openai.build_request(req, auth).body)?
+    assert jstr(v2, "reasoning_effort") == "medium"
+    req.options.reasoning_effort = "high"
+    let v3 = std.json.Value.parse(bloodharness.wire_openai.build_request(req, auth).body)?
+    assert jstr(v3, "reasoning_effort") == "high"
+    req.options.reasoning_effort = "max"
+    let v4 = std.json.Value.parse(bloodharness.wire_openai.build_request(req, auth).body)?
+    assert jstr(v4, "reasoning_effort") == "high"
+    req.options.reasoning_effort = "none"
+    let v5 = std.json.Value.parse(bloodharness.wire_openai.build_request(req, auth).body)?
+    assert !has_key(v5, "reasoning_effort")
+}

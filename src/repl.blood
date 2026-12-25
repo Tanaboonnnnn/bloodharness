@@ -267,6 +267,7 @@ pub fn build_options(cfg: bloodharness.config.Config, session_id: str) -> bloodh
         context_window: cfg.context_window,
         max_tokens: cfg.max_tokens,
         temperature: cfg.temperature,
+        reasoning_effort: cfg.reasoning_effort.clone(),
         enabled_tools: tools,
         system_prompt: system_prompt,
         tool_specs: specs,
@@ -590,6 +591,8 @@ fn help_text(custom: Vec<bloodharness.commands.Command>) -> str {
     lines.push("  /model [id]              show or set the model")
     lines.push("  /models [n]              list models for the provider or select one by number")
     lines.push("  /provider [name]         show or set the provider")
+    lines.push("  /reasoning [level]       show or set reasoning effort (none|low|medium|high|max)")
+    lines.push("  /thinking [on|off]       show or hide model thinking in the REPL")
     lines.push("  /new                     start a new session")
     lines.push("  /sessions [n|--all]      list sessions for this folder or resume one by number")
     lines.push("  /resume <id|n>           resume a session by id or list number")
@@ -630,9 +633,10 @@ struct SlashResult {
     submit: str = "",
     inject: str = "",
     theme_mode: str = "",
+    thinking_mode: str = "",
 }
 
-fn handle_slash(move state: bloodharness.agent.AgentState, name: str, args: str, cfg: bloodharness.config.Config, t: bloodharness.theme.Theme, theme_mode: str) -> SlashResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, bloodharness.provider.Provider } {
+fn handle_slash(move state: bloodharness.agent.AgentState, name: str, args: str, cfg: bloodharness.config.Config, t: bloodharness.theme.Theme, theme_mode: str, show_thinking: bool) -> SlashResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, bloodharness.provider.Provider } {
     if !cfg.no_commands {
         if bloodharness.commands.resolve_command(cfg.cwd, name) is .Some(cmd) {
             if !cmd.model.is_empty() && cmd.model != state.options.model {
@@ -734,6 +738,35 @@ fn handle_slash(move state: bloodharness.agent.AgentState, name: str, args: str,
                 let _ = write_err("${bloodharness.theme.error_line(t, "unknown provider: ${args} (use openai, anthropic, or openai-codex)")}\n")
             }
         }
+        return SlashResult { state: state, quit: false }
+    }
+    if name == "reasoning" {
+        let arg = args.trim()
+        if arg.is_empty() {
+            let current = if state.options.reasoning_effort.is_empty() { "(default)" } else { state.options.reasoning_effort.clone() }
+            let _ = write_out("reasoning: ${current}\n")
+            return SlashResult { state: state, quit: false }
+        }
+        if bloodharness.config.valid_reasoning_effort(arg) {
+            state.options.reasoning_effort = arg.clone()
+            let _ = write_out("reasoning set to ${arg}\n")
+        } else {
+            let _ = write_err("${bloodharness.theme.error_line(t, "unknown reasoning effort: ${arg} (use none, low, medium, high, max)")}\n")
+        }
+        return SlashResult { state: state, quit: false }
+    }
+    if name == "thinking" {
+        let arg = std.text.lower(args.trim())
+        if arg.is_empty() {
+            let status = if show_thinking { "on" } else { "off" }
+            let _ = write_out("thinking: ${status}\n")
+            return SlashResult { state: state, quit: false }
+        }
+        if arg == "on" || arg == "off" {
+            let _ = write_out("thinking ${arg}\n")
+            return SlashResult { state: state, quit: false, thinking_mode: arg.clone() }
+        }
+        let _ = write_err("${bloodharness.theme.error_line(t, "usage: /thinking [on|off]")}\n")
         return SlashResult { state: state, quit: false }
     }
     if name == "new" {
@@ -1240,6 +1273,7 @@ pub fn run(cfg: bloodharness.config.Config) -> u8 needs { bloodharness.provider.
     }
     let width = terminal_width()
     let theme_mode = cfg.theme.clone()
+    let show_thinking = cfg.show_thinking
     let box_w = bloodharness.theme.box_width(width)
     let _ = write_out("${bloodharness.theme.welcome(t, state.options.model, cfg.provider, cfg.cwd, state.session.header.id)}\n")
     let running = true
@@ -1282,11 +1316,14 @@ pub fn run(cfg: bloodharness.config.Config) -> u8 needs { bloodharness.provider.
                 if is_slash(trimmed) {
                     let name = slash_name(trimmed)
                     let args = slash_args(trimmed)
-                    let slash = handle_slash(move state, name, args, cfg, t, theme_mode.clone())
+                    let slash = handle_slash(move state, name, args, cfg, t, theme_mode.clone(), show_thinking)
                     state = slash.state
                     if !slash.theme_mode.is_empty() {
                         theme_mode = slash.theme_mode.clone()
                         t = bloodharness.theme.make(theme_mode.clone(), std.sys.Stdio.is_tty(1), true)
+                    }
+                    if !slash.thinking_mode.is_empty() {
+                        show_thinking = slash.thinking_mode == "on"
                     }
                     if slash.quit {
                         running = false
@@ -1330,8 +1367,10 @@ pub fn run(cfg: bloodharness.config.Config) -> u8 needs { bloodharness.provider.
                                 }
                             },
                             .ThinkingDelta { text: think } => {
-                                let _ = write_out(bloodharness.theme.dim(t, think.clone()))
-                                at_line_start = think.ends_with("\n")
+                                if show_thinking {
+                                    let _ = write_out(bloodharness.theme.dim(t, think.clone()))
+                                    at_line_start = think.ends_with("\n")
+                                }
                             },
                             .ToolCall { name: tool_name, arguments: tool_args, .. } => {
                                 turn_tools += 1
