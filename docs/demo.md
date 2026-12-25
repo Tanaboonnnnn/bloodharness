@@ -61,7 +61,7 @@ Recorded 2026-12-25 with `run_demo.sh ./bloodharness` against the scripted mock 
 
 ```text
 # bloodharness demo transcript
-# date: 2026-12-25T01:01:29Z
+# date: 2026-12-25T14:07:37Z
 # binary: /home/tian-proxy/blood-harness/bloodharness
 # mock: http://127.0.0.1:8765 (scripted: read README.md -> write .blood/mock-demo.md -> bash wc -l -> final text)
 
@@ -70,7 +70,7 @@ $ /home/tian-proxy/blood-harness/bloodharness --version
 bloodharness 0.1.0
 [exit 0]
 $ /home/tian-proxy/blood-harness/bloodharness stats --json
-{"overhead_tokens":644,"prompt_bytes":784,"prompt_tokens":196,"tools_bytes":1791,"tools_tokens":448,"tool_count":4,"estimate":"chars/4"}
+{"overhead_tokens":859,"prompt_bytes":1159,"prompt_tokens":290,"tools_bytes":2273,"tools_tokens":569,"tool_count":5,"mcp_tools_bytes":0,"mcp_tools_tokens":0,"mcp_tool_count":0,"skills_bytes":0,"skills_tokens":0,"skill_count":0,"estimate":"chars/4"}
 [exit 0]
 
 == 2. OpenAI-compatible provider (POST /v1/chat/completions) ==
@@ -101,7 +101,7 @@ $ /home/tian-proxy/blood-harness/bloodharness --provider openai --model mock-mod
 {"type":"text_delta","text":"ME.md to see w"}
 {"type":"text_delta","text":"hat this proje"}
 {"type":"text_delta","text":"ct does."}
-{"type":"usage","input":300,"output":46,"cache_read":512,"cache_write":0,"total":858,"context_tokens":653}
+{"type":"usage","input":300,"output":46,"cache_read":512,"cache_write":0,"total":858,"context_tokens":868}
 {"type":"tool_call","id":"call_mock_5","name":"read","arguments":"{\"path\":\"README.md\"}"}
 {"type":"tool_result","id":"call_mock_5","name":"read","content":"1\t# bloodharness demo\n2\t\n3\tA small README fixture for the headless demo. The scripted mock LLM server asks the agent to:\n4\t\n5\t1. read this file with the `read` tool,\n6\t2. write a short note to `.blood/mock-demo.md` with the `write` tool,\n7\t3. verify the note with `wc -l .blood/mock-demo.md` through the `bash` tool,\n8\t4. answer with a final message.","is_error":false,"diff":""}
 {"type":"turn_start","turn":2}
@@ -111,7 +111,7 @@ $ /home/tian-proxy/blood-harness/bloodharness --provider openai --model mock-mod
 {"type":"text_delta","text":"gent harness. "}
 {"type":"text_delta","text":"I will save a "}
 {"type":"text_delta","text":"short note."}
-{"type":"usage","input":270,"output":52,"cache_read":900,"cache_write":0,"total":1222,"context_tokens":780}
+{"type":"usage","input":270,"output":52,"cache_read":900,"cache_write":0,"total":1222,"context_tokens":995}
 {"type":"tool_call","id":"call_mock_6","name":"write","arguments":"{\"path\":\".blood/mock-demo.md\",\"content\":\"# bloodharness demo note\\n\\n- pure-Blood coding-agent harness\\n- turn 1: read README.md\\n- turn 2: wrote this note\\n\"}"}
 {"type":"tool_result","id":"call_mock_6","name":"write","content":"Successfully wrote to .blood/mock-demo.md (111 bytes)","is_error":false,"diff":""}
 {"type":"turn_start","turn":3}
@@ -119,7 +119,7 @@ $ /home/tian-proxy/blood-harness/bloodharness --provider openai --model mock-mod
 {"type":"text_delta","text":"ify the note w"}
 {"type":"text_delta","text":"ith a shell co"}
 {"type":"text_delta","text":"mmand."}
-{"type":"usage","input":240,"output":44,"cache_read":1000,"cache_write":0,"total":1284,"context_tokens":875}
+{"type":"usage","input":240,"output":44,"cache_read":1000,"cache_write":0,"total":1284,"context_tokens":1090}
 {"type":"tool_call","id":"call_mock_7","name":"bash","arguments":"{\"command\":\"wc -l .blood/mock-demo.md\"}"}
 {"type":"tool_result","id":"call_mock_7","name":"bash","content":"5 .blood/mock-demo.md\n","is_error":false,"diff":""}
 {"type":"turn_start","turn":4}
@@ -130,7 +130,7 @@ $ /home/tian-proxy/blood-harness/bloodharness --provider openai --model mock-mod
 {"type":"text_delta","text":"k-demo.md, and"}
 {"type":"text_delta","text":" verified it w"}
 {"type":"text_delta","text":"ith bash."}
-{"type":"usage","input":196,"output":38,"cache_read":1100,"cache_write":0,"total":1334,"context_tokens":921}
+{"type":"usage","input":196,"output":38,"cache_read":1100,"cache_write":0,"total":1334,"context_tokens":1136}
 {"type":"turn_end","stop":"stop"}
 {"type":"done","stop":"stop"}
 [exit 0]
@@ -176,17 +176,19 @@ Done. I read README.md, wrote a short note to .blood/mock-demo.md, and verified 
 
 == 6. interactive REPL over stdin (turn, /context, /compact, /quit) ==
 $ /home/tian-proxy/blood-harness/bloodharness --provider openai --model mock-model --base-url http://127.0.0.1:8765/v1 --yolo --no-context-files --theme plain --session demo-interactive < repl-input.txt
-        .-~~~-.       bloodharness  v0.1.0
-      .'  . .  '.     Caphar the capybara · arterial coding agent
-     /  (o   o)  \    
-    |  .-------.  |   type /help for commands, /quit to exit
-    | (  .---.  ) |   
-     \ '-------' /    
-      '-._____.-'     
-        _|   |_       
+   ▄█▄█▄   ██   ██       bloodharness  v0.1.0
+    ▀█▀  ███████████     Caphar the capybara · arterial coding agent
+         ████  ██  █     
+  ████████████████████▄  type /help for commands, /quit to exit
+███████████████████████  
+▀▀████████████████████▀  
+  ██████████████▄▄       
+  ████████████████       
+   ██  ██  ██  ██        
+   ██  ██  ██  ██        
 
   model:   mock-model (openai)
-  cwd:     /tmp/bloodharness-demo-LNUjCf
+  cwd:     /tmp/bloodharness-demo-fl2vH8
   session: demo-interactive
 > I will start by reading README.md to see what this project does.
   ● read README.md
@@ -198,14 +200,14 @@ Now I will verify the note with a shell command.
   ● bash wc -l .blood/mock-demo.md
   ✓ bash 5 .blood/mock-demo.md
 Done. I read README.md, wrote a short note to .blood/mock-demo.md, and verified it with bash.
-in 196 · out 38 · cache 1100 · ctx 921/128000 · 3 tools
-> context: 949 / 128000 tokens (0%) · 8 messages · session demo-interactive
+in 196 · out 38 · cache 1100 · ctx █░░░░░░░░░░░░░░░░░░░ 0% 1,136/128,000 · 3 tools
+> context: 1164 / 128000 tokens (0%) · 8 messages · session demo-interactive
 > error: nothing to compact
 > [exit 0]
 
 == 7. measurements ==
 $ python3 measure_startup.py /home/tian-proxy/blood-harness/bloodharness
-startup_ms median=1.32 min=1.24 max=1.36 runs=5 binary_bytes=4549744 binary_kb=4443 version='bloodharness 0.1.0'
+startup_ms median=1.26 min=1.22 max=1.35 runs=5 binary_bytes=5063088 binary_kb=4944 version='bloodharness 0.1.0'
 goal<=50ms OK
 [exit 0]
 $ bash measure_rss.sh /home/tian-proxy/blood-harness/bloodharness
@@ -227,11 +229,11 @@ Now I will verify the note with a shell command.
   ● bash wc -l .blood/mock-demo.md
   ✓ bash 5 .blood/mock-demo.md
 Done. I read README.md, wrote a short note to .blood/mock-demo.md, and verified it with bash.
-exit=0 peak_rss_mb=5.5
+exit=0 peak_rss_mb=6.0
 [exit 0]
 
 == 8. mock server log ==
-24 requests logged in /tmp/bloodharness-demo-LNUjCf/requests.jsonl
+24 requests logged in /tmp/bloodharness-demo-fl2vH8/requests.jsonl
 #1 POST /v1/chat/completions provider=openai step=0 tool=read text='I will start by reading README.md to see what th'
 #2 POST /v1/chat/completions provider=openai step=1 tool=write text='The README describes a pure-Blood coding-agent h'
 #3 POST /v1/chat/completions provider=openai step=2 tool=bash text='Now I will verify the note with a shell command.'
@@ -274,6 +276,6 @@ exit=0 peak_rss_mb=5.5
 - **The interactive REPL** shows the blood-red banner, streams the turn, then `/context`
   (token usage) and `/compact` (nothing to compact in a short session, or the compaction
   confirmation) before `/quit` exits 0.
-- **Footprint measurements** — the transcript ends with `stats --json` (overhead 644 tokens
-  default / 1,066 with all tools), the median `--version` startup (a few ms), and the peak RSS
-  of a headless `exec` run (~5.5 MB).
+- **Footprint measurements** — the transcript ends with `stats --json` (overhead 859 tokens
+  default: 290 prompt + 569 tools, 5 tools including `subagent`), the median `--version`
+  startup (a few ms), and the peak RSS of a headless `exec` run (~6 MB).
