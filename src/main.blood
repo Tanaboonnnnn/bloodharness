@@ -55,7 +55,14 @@ pub fn cmd_stats(cfg: bloodharness.config.Config, json: bool) -> u8 needs { std.
         effective.push("subagent")
     }
     let agents = bloodharness.agents.discover_with(cfg.cwd, cfg.agents.agents)
-    let prompt = bloodharness.prompt.base_prompt_with_agents(cfg.model, cfg.provider, cfg.cwd, effective, catalog, agents)
+    let prompt_tools = Vec.new<str>()
+    for t in effective {
+        prompt_tools.push(t.clone())
+    }
+    for e in mcp_entries {
+        prompt_tools.push(e.clone())
+    }
+    let prompt = bloodharness.prompt.base_prompt_with_agents(cfg.model, cfg.provider, cfg.cwd, prompt_tools, catalog, agents)
     let specs = bloodharness.tools.specs(effective)
     let mcp_specs = bloodharness.tools.specs(mcp_entries)
     let s = bloodharness.stats.compute_with_features(prompt, specs, mcp_specs, catalog, skill_count)
