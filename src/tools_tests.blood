@@ -431,3 +431,15 @@ test "execute dispatches read, write, edit, grep, glob, ls and bash" {
         assert denied.is_error && denied.content.contains("read-only")
     }
 }
+
+test "mcp tools are known and gated like bash" {
+    assert bloodharness.tools.is_known("mcp__mock__echo")
+    assert !bloodharness.tools.is_builtin("mcp__mock__echo")
+    assert !bloodharness.tools.is_read_only("mcp__mock__echo")
+    assert bloodharness.tools.requires_approval("mcp__mock__echo")
+    assert bloodharness.tools.validate_tool_list(bloodharness.tools.default_tools()) is .None
+    let mcp_list = Vec.new<str>()
+    mcp_list.push("mcp__mock__echo")
+    assert bloodharness.tools.validate_tool_list(mcp_list) is .Some(_)
+    assert bloodharness.tools.validate_args("mcp__mock__echo", std.json.Value.parse("{\"text\":\"hi\"}")?) is .None
+}

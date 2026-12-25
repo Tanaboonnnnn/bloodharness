@@ -38,3 +38,34 @@ test "version and help text" {
     assert bloodharness.config.version_text() == "bloodharness 0.1.0"
     assert bloodharness.config.help_text().contains("usage: bloodharness")
 }
+
+test "stats json splits mcp tool tokens" {
+    provide { std.sys.Stdio.Capture } {
+        let c = cfg()
+        let schema = std.json.Value.parse("{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"}}}")?
+        let tool = bloodharness.mcp.McpTool {
+            server: "mock",
+            server_norm: "mock",
+            name: "echo",
+            blood_name: "mcp__mock__echo",
+            description: "Echo text",
+            input_schema: schema,
+        }
+        c.tools.push(bloodharness.mcp.tool_entry(tool))
+        c.tools.push(bloodharness.mcp.instructions_entry("mock", "Use echo."))
+        let code = bloodharness.cmd_stats(c, true)
+        assert code == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        let v = std.json.Value.parse(out)?
+        assert v.get("tool_count")?.as_u64() is .Some(4)
+        assert v.get("mcp_tool_count")?.as_u64() is .Some(1)
+        let mcp_bytes = v.get("mcp_tools_bytes")?.as_u64() ?? 0
+        let mcp_tokens = v.get("mcp_tools_tokens")?.as_u64() ?? 0
+        assert mcp_bytes > 0
+        assert mcp_tokens == (mcp_bytes + 3) / 4
+        let overhead = v.get("overhead_tokens")?.as_u64() ?? 0
+        let prompt_tokens = v.get("prompt_tokens")?.as_u64() ?? 0
+        let tools_tokens = v.get("tools_tokens")?.as_u64() ?? 0
+        assert overhead == prompt_tokens + tools_tokens + mcp_tokens
+    }
+}

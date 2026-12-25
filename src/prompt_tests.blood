@@ -57,3 +57,15 @@ test "discover context files finds AGENTS.md in cwd" {
         assert none.len() == 0
     }
 }
+
+test "mcp instructions section only when configured" {
+    let plain = bloodharness.prompt.base_prompt("gpt-5.2", "openai", "/work", bloodharness.tools.default_tools())
+    assert !plain.contains("<mcp_instructions>")
+    let enabled = Vec.new<str>()
+    enabled.push("read")
+    enabled.push(bloodharness.mcp.instructions_entry("mock", "Use echo."))
+    let p = bloodharness.prompt.build("gpt-5.2", "openai", "/work", enabled, "")
+    assert p.contains("<mcp_instructions>")
+    assert p.contains("<server name=\"mock\">")
+    assert p.contains("Use echo.")
+}
