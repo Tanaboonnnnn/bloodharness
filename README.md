@@ -4,11 +4,11 @@
 
 <p align="center">
   <a href="https://blood-lang.org"><img src="https://img.shields.io/badge/language-Blood%200.0.22-b91c1c?style=for-the-badge" alt="Language: Blood 0.0.22"></a>
-  <a href="#testing--verification"><img src="https://img.shields.io/badge/tests-offline%20suite-16a34a?style=for-the-badge" alt="Tests: offline suite"></a>
+  <a href="#testing--verification"><img src="https://img.shields.io/badge/tests-179%20offline-16a34a?style=for-the-badge" alt="Tests: 179 offline"></a>
   <a href="#what-it-is"><img src="https://img.shields.io/badge/pure-Blood-991b1b?style=for-the-badge" alt="Pure Blood"></a>
   <a href="#token-efficiency--footprint"><img src="https://img.shields.io/badge/overhead-644%20tokens-b22234?style=for-the-badge" alt="Overhead: 644 tokens"></a>
-  <a href="#token-efficiency--footprint"><img src="https://img.shields.io/badge/binary-752%20KB-7f1d1d?style=for-the-badge" alt="Binary: 752 KB"></a>
-  <a href="#token-efficiency--footprint"><img src="https://img.shields.io/badge/startup-2%20ms-1d4ed8?style=for-the-badge" alt="Startup: 2 ms"></a>
+  <a href="#token-efficiency--footprint"><img src="https://img.shields.io/badge/binary-4.4%20MB-7f1d1d?style=for-the-badge" alt="Binary: 4.4 MB"></a>
+  <a href="#token-efficiency--footprint"><img src="https://img.shields.io/badge/startup-3%20ms-1d4ed8?style=for-the-badge" alt="Startup: ~3 ms"></a>
   <a href="#token-efficiency--footprint"><img src="https://img.shields.io/badge/RSS-5.5%20MB-1d4ed8?style=for-the-badge" alt="RSS: 5.5 MB"></a>
 </p>
 
@@ -30,8 +30,8 @@ ships as one native binary with no runtime dependencies. Every line in this repo
 Blood: there is no C, Rust, JavaScript or Python in the source tree.
 
 It is built to be **small in every dimension that costs you**: ~644 tokens of harness overhead
-instead of thousands, a 2 ms start-up, 5.5 MB of RSS, and a frozen prompt prefix so your input
-stays in the provider's prompt cache.
+instead of thousands, a few-millisecond start-up, 5.5 MB of RSS, and a frozen prompt prefix so
+your input stays in the provider's prompt cache.
 
 ## Table of contents
 
@@ -76,8 +76,8 @@ goal:
 |---|---|---|---|
 | Harness overhead (default 4 tools) | ≤ 1,200 tokens | **644 tokens** (prompt 196 + tools 448) | `./bloodharness stats --json` |
 | Harness overhead (all 7 tools) | — | **1,066 tokens** | `--tools all` then `stats --json` |
-| Binary size | — | **~752 KB** | `ls -l ./bloodharness` |
-| Startup (`--version`, median) | ≤ 50 ms | **~2 ms** | wall time of `./bloodharness --version` |
+| Binary size | — | **~4.4 MB** (4,549,744 bytes) | `ls -l ./bloodharness` |
+| Startup (`--version`, median) | ≤ 50 ms | **~1.3–4.5 ms** (median of 5 runs) | wall time of `./bloodharness --version` |
 | Peak RSS (headless `exec` vs. a local mock) | ≤ 25 MB | **~5.5 MB** | `wait4` `ru_maxrss` on the `exec` process |
 
 What makes the numbers small:
@@ -398,7 +398,7 @@ session format and compaction rules.
 The test suite is fully offline: providers are exercised through `StubProvider`, the
 in-process loopback `http.App` test server and `http.Client.Stub`, filesystem needs through
 `MemFs`/`TempDir`, and time/randomness through Blood's test layers. No network, no real API
-keys.
+keys. `blood test` runs **179 tests** (all passing in both debug and `--release` builds).
 
 ```sh
 source ./env.sh

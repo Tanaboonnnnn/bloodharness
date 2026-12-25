@@ -9,7 +9,8 @@ for Codex OAuth) and answers every request deterministically:
 |---|---|
 | tools enabled, 0 tool results | short text + `read {"path":"README.md"}` |
 | tools enabled, 1 tool result | short text + `write {"path":".blood/mock-demo.md", …}` |
-| tools enabled, ≥2 tool results | final text + usage (`prompt_tokens`, `completion_tokens`, cached tokens) |
+| tools enabled, 2 tool results | short text + `bash {"command":"wc -l .blood/mock-demo.md"}` |
+| tools enabled, ≥3 tool results | final text + usage (`prompt_tokens`, `completion_tokens`, cached tokens) |
 | no tools (`-p`, compaction summary) | one direct text reply |
 
 The demo runs in a throw-away sandbox with its own README fixture, `XDG_CONFIG_HOME` and
@@ -56,30 +57,223 @@ with `expires` more than five minutes ahead so no refresh hits `auth.openai.com`
 ## Transcript
 
 <!-- DEMO-TRANSCRIPT-START -->
-**Pending.** Paste the recorded transcript of the demo run here. The S6 handoff includes a
-`run_demo.sh` driver that produces exactly this sequence (version, `stats --json`, OpenAI
-`exec`, `exec --json`, Anthropic, Codex, `-p`, interactive REPL, startup/RSS measurements,
-and the mock request log summary):
+Recorded 2026-12-25 with `run_demo.sh ./bloodharness` against the scripted mock server:
 
-```sh
-./run_demo.sh /path/to/bloodharness > demo-transcript.txt 2>&1
+```text
+# bloodharness demo transcript
+# date: 2026-12-25T01:01:29Z
+# binary: /home/tian-proxy/blood-harness/bloodharness
+# mock: http://127.0.0.1:8765 (scripted: read README.md -> write .blood/mock-demo.md -> bash wc -l -> final text)
+
+== 1. version and harness overhead ==
+$ /home/tian-proxy/blood-harness/bloodharness --version
+bloodharness 0.1.0
+[exit 0]
+$ /home/tian-proxy/blood-harness/bloodharness stats --json
+{"overhead_tokens":644,"prompt_bytes":784,"prompt_tokens":196,"tools_bytes":1791,"tools_tokens":448,"tool_count":4,"estimate":"chars/4"}
+[exit 0]
+
+== 2. OpenAI-compatible provider (POST /v1/chat/completions) ==
+$ /home/tian-proxy/blood-harness/bloodharness --provider openai --model mock-model --base-url http://127.0.0.1:8765/v1 --yolo --no-context-files exec read README.md
+I will start by reading README.md to see what this project does.
+  ● read README.md
+  ✓ read 1	# bloodharness demo
+The README describes a pure-Blood coding-agent harness. I will save a short note.
+  ● write .blood/mock-demo.md
+  ✓ write Successfully wrote to .blood/mock-demo.md (111 bytes)
+--- .blood/mock-demo.md
++++ .blood/mock-demo.md
+@@ -0,0 +1,5 @@
++# bloodharness demo note
++
++- pure-Blood coding-agent harness
++- turn 1: read README.md
++- turn 2: wrote this note
+Now I will verify the note with a shell command.
+  ● bash wc -l .blood/mock-demo.md
+  ✓ bash 5 .blood/mock-demo.md
+Done. I read README.md, wrote a short note to .blood/mock-demo.md, and verified it with bash.
+[exit 0]
+$ /home/tian-proxy/blood-harness/bloodharness --provider openai --model mock-model --base-url http://127.0.0.1:8765/v1 --yolo --no-context-files exec read README.md --json
+{"type":"turn_start","turn":1}
+{"type":"text_delta","text":"I will start b"}
+{"type":"text_delta","text":"y reading READ"}
+{"type":"text_delta","text":"ME.md to see w"}
+{"type":"text_delta","text":"hat this proje"}
+{"type":"text_delta","text":"ct does."}
+{"type":"usage","input":300,"output":46,"cache_read":512,"cache_write":0,"total":858,"context_tokens":653}
+{"type":"tool_call","id":"call_mock_5","name":"read","arguments":"{\"path\":\"README.md\"}"}
+{"type":"tool_result","id":"call_mock_5","name":"read","content":"1\t# bloodharness demo\n2\t\n3\tA small README fixture for the headless demo. The scripted mock LLM server asks the agent to:\n4\t\n5\t1. read this file with the `read` tool,\n6\t2. write a short note to `.blood/mock-demo.md` with the `write` tool,\n7\t3. verify the note with `wc -l .blood/mock-demo.md` through the `bash` tool,\n8\t4. answer with a final message.","is_error":false,"diff":""}
+{"type":"turn_start","turn":2}
+{"type":"text_delta","text":"The README des"}
+{"type":"text_delta","text":"cribes a pure-"}
+{"type":"text_delta","text":"Blood coding-a"}
+{"type":"text_delta","text":"gent harness. "}
+{"type":"text_delta","text":"I will save a "}
+{"type":"text_delta","text":"short note."}
+{"type":"usage","input":270,"output":52,"cache_read":900,"cache_write":0,"total":1222,"context_tokens":780}
+{"type":"tool_call","id":"call_mock_6","name":"write","arguments":"{\"path\":\".blood/mock-demo.md\",\"content\":\"# bloodharness demo note\\n\\n- pure-Blood coding-agent harness\\n- turn 1: read README.md\\n- turn 2: wrote this note\\n\"}"}
+{"type":"tool_result","id":"call_mock_6","name":"write","content":"Successfully wrote to .blood/mock-demo.md (111 bytes)","is_error":false,"diff":""}
+{"type":"turn_start","turn":3}
+{"type":"text_delta","text":"Now I will ver"}
+{"type":"text_delta","text":"ify the note w"}
+{"type":"text_delta","text":"ith a shell co"}
+{"type":"text_delta","text":"mmand."}
+{"type":"usage","input":240,"output":44,"cache_read":1000,"cache_write":0,"total":1284,"context_tokens":875}
+{"type":"tool_call","id":"call_mock_7","name":"bash","arguments":"{\"command\":\"wc -l .blood/mock-demo.md\"}"}
+{"type":"tool_result","id":"call_mock_7","name":"bash","content":"5 .blood/mock-demo.md\n","is_error":false,"diff":""}
+{"type":"turn_start","turn":4}
+{"type":"text_delta","text":"Done. I read R"}
+{"type":"text_delta","text":"EADME.md, wrot"}
+{"type":"text_delta","text":"e a short note"}
+{"type":"text_delta","text":" to .blood/moc"}
+{"type":"text_delta","text":"k-demo.md, and"}
+{"type":"text_delta","text":" verified it w"}
+{"type":"text_delta","text":"ith bash."}
+{"type":"usage","input":196,"output":38,"cache_read":1100,"cache_write":0,"total":1334,"context_tokens":921}
+{"type":"turn_end","stop":"stop"}
+{"type":"done","stop":"stop"}
+[exit 0]
+
+== 3. Anthropic Messages provider (POST /v1/messages) ==
+$ /home/tian-proxy/blood-harness/bloodharness --provider anthropic --model mock-claude --base-url http://127.0.0.1:8765 --yolo --no-context-files exec read README.md
+I will start by reading README.md to see what this project does.
+  ● read README.md
+  ✓ read 1	# bloodharness demo
+The README describes a pure-Blood coding-agent harness. I will save a short note.
+  ● write .blood/mock-demo.md
+  ✓ write Successfully wrote to .blood/mock-demo.md (111 bytes)
+Now I will verify the note with a shell command.
+  ● bash wc -l .blood/mock-demo.md
+  ✓ bash 5 .blood/mock-demo.md
+Done. I read README.md, wrote a short note to .blood/mock-demo.md, and verified it with bash.
+[exit 0]
+
+== 4. OpenAI Codex provider via OAuth credential (POST /responses) ==
+$ /home/tian-proxy/blood-harness/bloodharness --provider openai-codex --model gpt-5.3-codex --base-url http://127.0.0.1:8765 --yolo --no-context-files exec read README.md
+I will start by reading README.md to see what this project does.
+  ● read README.md
+  ✓ read 1	# bloodharness demo
+The README describes a pure-Blood coding-agent harness. I will save a short note.
+  ● write .blood/mock-demo.md
+  ✓ write Successfully wrote to .blood/mock-demo.md (111 bytes)
+Now I will verify the note with a shell command.
+  ● bash wc -l .blood/mock-demo.md
+  ✓ bash 5 .blood/mock-demo.md
+Done. I read README.md, wrote a short note to .blood/mock-demo.md, and verified it with bash.
+[exit 0]
+
+== 5. -p/--print: final text only ==
+$ /home/tian-proxy/blood-harness/bloodharness --provider openai --model mock-model --base-url http://127.0.0.1:8765/v1 --yolo --no-context-files -p hello
+  ● read README.md
+  ✓ read 1	# bloodharness demo
+  ● write .blood/mock-demo.md
+  ✓ write Successfully wrote to .blood/mock-demo.md (111 bytes)
+  ● bash wc -l .blood/mock-demo.md
+  ✓ bash 5 .blood/mock-demo.md
+Done. I read README.md, wrote a short note to .blood/mock-demo.md, and verified it with bash.
+[exit 0]
+
+== 6. interactive REPL over stdin (turn, /context, /compact, /quit) ==
+$ /home/tian-proxy/blood-harness/bloodharness --provider openai --model mock-model --base-url http://127.0.0.1:8765/v1 --yolo --no-context-files --theme plain --session demo-interactive < repl-input.txt
+        .-~~~-.       bloodharness  v0.1.0
+      .'  . .  '.     Caphar the capybara · arterial coding agent
+     /  (o   o)  \    
+    |  .-------.  |   type /help for commands, /quit to exit
+    | (  .---.  ) |   
+     \ '-------' /    
+      '-._____.-'     
+        _|   |_       
+
+  model:   mock-model (openai)
+  cwd:     /tmp/bloodharness-demo-LNUjCf
+  session: demo-interactive
+> I will start by reading README.md to see what this project does.
+  ● read README.md
+  ✓ read 1	# bloodharness demo
+The README describes a pure-Blood coding-agent harness. I will save a short note.
+  ● write .blood/mock-demo.md
+  ✓ write Successfully wrote to .blood/mock-demo.md (111 bytes)
+Now I will verify the note with a shell command.
+  ● bash wc -l .blood/mock-demo.md
+  ✓ bash 5 .blood/mock-demo.md
+Done. I read README.md, wrote a short note to .blood/mock-demo.md, and verified it with bash.
+in 196 · out 38 · cache 1100 · ctx 921/128000 · 3 tools
+> context: 949 / 128000 tokens (0%) · 8 messages · session demo-interactive
+> error: nothing to compact
+> [exit 0]
+
+== 7. measurements ==
+$ python3 measure_startup.py /home/tian-proxy/blood-harness/bloodharness
+startup_ms median=1.32 min=1.24 max=1.36 runs=5 binary_bytes=4549744 binary_kb=4443 version='bloodharness 0.1.0'
+goal<=50ms OK
+[exit 0]
+$ bash measure_rss.sh /home/tian-proxy/blood-harness/bloodharness
+I will start by reading README.md to see what this project does.
+  ● read README.md
+  ✓ read 1	# bloodharness demo
+The README describes a pure-Blood coding-agent harness. I will save a short note.
+  ● write .blood/mock-demo.md
+  ✓ write Successfully wrote to .blood/mock-demo.md (111 bytes)
+--- .blood/mock-demo.md
++++ .blood/mock-demo.md
+@@ -0,0 +1,5 @@
++# bloodharness demo note
++
++- pure-Blood coding-agent harness
++- turn 1: read README.md
++- turn 2: wrote this note
+Now I will verify the note with a shell command.
+  ● bash wc -l .blood/mock-demo.md
+  ✓ bash 5 .blood/mock-demo.md
+Done. I read README.md, wrote a short note to .blood/mock-demo.md, and verified it with bash.
+exit=0 peak_rss_mb=5.5
+[exit 0]
+
+== 8. mock server log ==
+24 requests logged in /tmp/bloodharness-demo-LNUjCf/requests.jsonl
+#1 POST /v1/chat/completions provider=openai step=0 tool=read text='I will start by reading README.md to see what th'
+#2 POST /v1/chat/completions provider=openai step=1 tool=write text='The README describes a pure-Blood coding-agent h'
+#3 POST /v1/chat/completions provider=openai step=2 tool=bash text='Now I will verify the note with a shell command.'
+#4 POST /v1/chat/completions provider=openai step=3 tool=None text='Done. I read README.md, wrote a short note to .b'
+#5 POST /v1/chat/completions provider=openai step=0 tool=read text='I will start by reading README.md to see what th'
+#6 POST /v1/chat/completions provider=openai step=1 tool=write text='The README describes a pure-Blood coding-agent h'
+#7 POST /v1/chat/completions provider=openai step=2 tool=bash text='Now I will verify the note with a shell command.'
+#8 POST /v1/chat/completions provider=openai step=3 tool=None text='Done. I read README.md, wrote a short note to .b'
+#9 POST /v1/messages provider=anthropic step=0 tool=read text='I will start by reading README.md to see what th'
+#10 POST /v1/messages provider=anthropic step=1 tool=write text='The README describes a pure-Blood coding-agent h'
+#11 POST /v1/messages provider=anthropic step=2 tool=bash text='Now I will verify the note with a shell command.'
+#12 POST /v1/messages provider=anthropic step=3 tool=None text='Done. I read README.md, wrote a short note to .b'
+#13 POST /responses provider=codex step=0 tool=read text='I will start by reading README.md to see what th'
+#14 POST /responses provider=codex step=1 tool=write text='The README describes a pure-Blood coding-agent h'
+#15 POST /responses provider=codex step=2 tool=bash text='Now I will verify the note with a shell command.'
+#16 POST /responses provider=codex step=3 tool=None text='Done. I read README.md, wrote a short note to .b'
+#17 POST /v1/chat/completions provider=openai step=0 tool=read text='I will start by reading README.md to see what th'
+#18 POST /v1/chat/completions provider=openai step=1 tool=write text='The README describes a pure-Blood coding-agent h'
+#19 POST /v1/chat/completions provider=openai step=2 tool=bash text='Now I will verify the note with a shell command.'
+#20 POST /v1/chat/completions provider=openai step=3 tool=None text='Done. I read README.md, wrote a short note to .b'
+#21 POST /v1/chat/completions provider=openai step=0 tool=read text='I will start by reading README.md to see what th'
+#22 POST /v1/chat/completions provider=openai step=1 tool=write text='The README describes a pure-Blood coding-agent h'
+#23 POST /v1/chat/completions provider=openai step=2 tool=bash text='Now I will verify the note with a shell command.'
+#24 POST /v1/chat/completions provider=openai step=3 tool=None text='Done. I read README.md, wrote a short note to .b'
+
+# demo complete
 ```
 
-Replace this block with the contents of `demo-transcript.txt` after the integration build
-passes. If a step fails, paste the failure here instead and note what was fixed.
 <!-- DEMO-TRANSCRIPT-END -->
 
 ## What to look for
 
 - **Three providers, one flow.** Each of the three provider runs reads `README.md`, writes
-  `.blood/mock-demo.md` and ends with `Done. I read README.md …`. The mock logs one request
-  per model turn: three per provider run (tools → tool result → tool result).
+  `.blood/mock-demo.md`, verifies it with `bash` (`wc -l .blood/mock-demo.md`) and ends with
+  `Done. I read README.md …`. The mock logs one request per model turn: four per provider run
+  (read → write → bash → final text).
 - **`exec --json`** emits `turn_start`, `text_delta`, `tool_call`, `tool_result`, `usage`,
   `turn_end` and `done` — one JSON object per line, diagnostics on stderr.
-- **`-p`** prints only the final assistant text (no streaming, no tool lines).
+- **`-p`** prints only the final assistant text on stdout (tool lines go to stderr).
 - **The interactive REPL** shows the blood-red banner, streams the turn, then `/context`
   (token usage) and `/compact` (nothing to compact in a short session, or the compaction
   confirmation) before `/quit` exits 0.
 - **Footprint measurements** — the transcript ends with `stats --json` (overhead 644 tokens
-  default / 1,066 with all tools), the median `--version` startup (~2 ms), and the peak RSS of
-  a headless `exec` run (~5.5 MB).
+  default / 1,066 with all tools), the median `--version` startup (a few ms), and the peak RSS
+  of a headless `exec` run (~5.5 MB).
