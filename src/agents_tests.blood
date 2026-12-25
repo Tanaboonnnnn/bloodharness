@@ -1,0 +1,166 @@
+// Tests for bloodharness.agents: built-in agents, markdown frontmatter parsing,
+// discovery/override, tool permissions and child tool filtering.
+
+namespace bloodharness.agents_tests
+
+priv fn set_env() needs { std.sys.Env.TestControl } {
+    std.sys.Env.Test.set("HOME", "/home/tester")
+    std.sys.Env.Test.set("XDG_CONFIG_HOME", "/cfg")
+}
+
+priv fn write_mem(path: str, content: str) needs { std.sys.Fs } {
+    let dir: Option<str> = try { .Some(std.path.parent(path)?) } catch {
+        std.NotFound { .. } => .None,
+    }
+    if dir is .Some(d) {
+        let _ = try { std.sys.Fs.make_dir_all(d)?; true } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+    let _ = try { std.sys.Fs.write(path, std.bytes.of_str(content))?; true } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+test "builtin agents general and explore" {
+    let agents = bloodharness.agents.builtin_agents()
+    assert agents.len() == 2
+    let general = bloodharness.agents.find(agents, "general") ?? agents[0].clone()
+    assert general.mode == "subagent"
+    assert general.builtin
+    assert general.allow.is_empty()
+    assert bloodharness.agents.tool_allowed(general, "bash")
+    assert bloodharness.agents.tool_allowed(general, "mcp__mock__echo")
+    let explore = bloodharness.agents.find(agents, "explore") ?? agents[1].clone()
+    assert explore.mode == "subagent"
+    assert bloodharness.agents.tool_allowed(explore, "read")
+    assert bloodharness.agents.tool_allowed(explore, "grep")
+    assert !bloodharness.agents.tool_allowed(explore, "bash")
+    assert !bloodharness.agents.tool_allowed(explore, "write")
+    assert bloodharness.agents.subagent_agents(agents).len() == 2
+}
+
+test "parse agent frontmatter and permissions" {
+    let text = "---\nname: Reviewer\ndescription: Reviews diffs carefully\nmode: primary\nmodel: anthropic/claude-sonnet-4-5\nsteps: 7\npermissions: read, grep, !bash\n---\nYou review code.\n"
+    let a = bloodharness.agents.parse_agent("reviewer", "/p/reviewer.md", text, false)
+    assert a.name == "Reviewer"
+    assert a.description == "Reviews diffs carefully"
+    assert a.mode == "primary"
+    assert a.provider == "anthropic"
+    assert a.model == "claude-sonnet-4-5"
+    assert a.steps == 7
+    assert a.allow.len() == 2
+    assert a.allow[0] == "read"
+    assert a.allow[1] == "grep"
+    assert a.deny.len() == 1
+    assert a.deny[0] == "bash"
+    assert a.system_prompt == "You review code."
+    assert !a.builtin
+    let block = "---\ndescription: Block list\npermissions:\n  - read\n  - glob\n  - \"!write\"\n---\nBody"
+    let b = bloodharness.agents.parse_agent("block", "/p/block.md", block, false)
+    assert b.mode == "subagent"
+    assert b.allow.len() == 2
+    assert b.deny.len() == 1
+    assert b.deny[0] == "write"
+    let nested = "---\ndescription: Nested\npermissions:\n  allow: read, ls\n  deny: bash, mcp__*\n---\nBody"
+    let c = bloodharness.agents.parse_agent("nested", "/p/nested.md", nested, false)
+    assert c.allow.len() == 2
+    assert c.deny.len() == 2
+    assert !bloodharness.agents.tool_allowed(c, "bash")
+    assert !bloodharness.agents.tool_allowed(c, "mcp__mock__echo")
+    assert bloodharness.agents.tool_allowed(c, "read")
+    let inline = "---\ndescription: Inline\npermissions: [read, \"!edit\"]\n---\n"
+    let d = bloodharness.agents.parse_agent("inline", "/p/inline.md", inline, false)
+    assert d.allow.len() == 1 && d.allow[0] == "read"
+    assert d.deny.len() == 1 && d.deny[0] == "edit"
+    assert d.system_prompt.contains("inline subagent")
+}
+
+test "discover merges global project and builtins" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        set_env()
+        write_mem("/cfg/bloodharness/agents/reviewer.md", "---\ndescription: Global reviewer\n---\nGlobal prompt")
+        write_mem("/cfg/bloodharness/agents/general.md", "---\ndescription: Custom general\n---\nCustom general prompt")
+        write_mem("/work/.bloodharness/agents/reviewer.md", "---\ndescription: Project reviewer\nmodel: gpt-4o\n---\nProject prompt")
+        write_mem("/work/.bloodharness/agents/.hidden.md", "---\ndescription: Hidden\n---\nHidden")
+        write_mem("/work/.bloodharness/agents/notes.txt", "not an agent")
+        let agents = bloodharness.agents.discover("/work")
+        let names = Vec.new<str>()
+        for a in agents {
+            names.push(a.name.clone())
+        }
+        assert names.contains("explore")
+        assert names.contains("general")
+        assert names.contains("reviewer")
+        assert !names.contains(".hidden")
+        assert !names.contains("notes")
+        let reviewer = bloodharness.agents.find(agents, "reviewer") ?? agents[0].clone()
+        assert reviewer.description == "Project reviewer"
+        assert reviewer.model == "gpt-4o"
+        assert reviewer.system_prompt == "Project prompt"
+        let general = bloodharness.agents.find(agents, "general") ?? agents[0].clone()
+        assert general.description == "Custom general"
+        assert !general.builtin
+    }
+}
+
+test "filter_tools applies permissions and depth limit" {
+    let agents = bloodharness.agents.builtin_agents()
+    let general = bloodharness.agents.find(agents, "general") ?? agents[0].clone()
+    let explore = bloodharness.agents.find(agents, "explore") ?? agents[1].clone()
+    let parent = Vec.new<str>()
+    parent.push("read")
+    parent.push("bash")
+    parent.push("edit")
+    parent.push("write")
+    parent.push("subagent")
+    parent.push("customtool\u{1F}{\"name\":\"deploy\",\"description\":\"Deploy\",\"parameters\":{\"type\":\"object\",\"properties\":{}}}")
+    let g = bloodharness.agents.filter_tools(general, parent)
+    assert g.contains("read")
+    assert g.contains("bash")
+    assert g.contains("edit")
+    assert g.contains("write")
+    assert !g.contains("subagent")
+    assert g.len() == 5
+    let e = bloodharness.agents.filter_tools(explore, parent)
+    assert e.contains("read")
+    assert e.contains("grep")
+    assert e.contains("glob")
+    assert e.contains("ls")
+    assert !e.contains("bash")
+    assert !e.contains("edit")
+    assert !e.contains("write")
+    assert !e.contains("subagent")
+    assert !e.contains("deploy")
+    let custom = bloodharness.agents.parse_agent("custom", "/p/custom.md", "---\ndescription: Custom\npermissions: deny: bash\n---\nBody", false)
+    let c = bloodharness.agents.filter_tools(custom, parent)
+    assert c.contains("read")
+    assert c.contains("edit")
+    assert !c.contains("bash")
+    assert c.contains("customtool\u{1F}{\"name\":\"deploy\",\"description\":\"Deploy\",\"parameters\":{\"type\":\"object\",\"properties\":{}}}")
+}
+
+test "parse config agents and merge with discovery" {
+    let v = std.json.Value.parse("{\"reviewer\":{\"description\":\"Reviews\",\"mode\":\"subagent\",\"model\":\"anthropic/claude-sonnet-4-5\",\"permissions\":{\"allow\":[\"read\",\"grep\"],\"deny\":[\"bash\"]},\"steps\":4,\"prompt\":\"Review it.\"},\"bad\":5}")?
+    let cfg = bloodharness.agents.parse_config(.Some(v))
+    assert cfg.agents.len() == 1
+    assert cfg.errors.len() == 1
+    let a = cfg.agents[0].clone()
+    assert a.name == "reviewer"
+    assert a.provider == "anthropic"
+    assert a.model == "claude-sonnet-4-5"
+    assert a.allow.len() == 2
+    assert a.deny.len() == 1
+    assert a.steps == 4
+    assert a.system_prompt == "Review it."
+    assert !bloodharness.agents.tool_allowed(a, "bash")
+    assert bloodharness.agents.tool_allowed(a, "read")
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        set_env()
+        write_mem("/work/.bloodharness/agents/reviewer.md", "---\ndescription: File reviewer\n---\nFile prompt")
+        let merged = bloodharness.agents.discover_with("/work", cfg.agents)
+        let r = bloodharness.agents.find(merged, "reviewer") ?? merged[0].clone()
+        assert r.description == "File reviewer"
+        assert r.system_prompt == "File prompt"
+    }
+}

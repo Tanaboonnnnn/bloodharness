@@ -45,7 +45,17 @@ pub fn cmd_stats(cfg: bloodharness.config.Config, json: bool) -> u8 needs { std.
             effective.push("skill")
         }
     }
-    let prompt = bloodharness.prompt.base_prompt(cfg.model, cfg.provider, cfg.cwd, effective)
+    let has_subagent = false
+    for t in effective {
+        if t == "subagent" {
+            has_subagent = true
+        }
+    }
+    if !has_subagent {
+        effective.push("subagent")
+    }
+    let agents = bloodharness.agents.discover_with(cfg.cwd, cfg.agents.agents)
+    let prompt = bloodharness.prompt.base_prompt_with_agents(cfg.model, cfg.provider, cfg.cwd, effective, catalog, agents)
     let specs = bloodharness.tools.specs(effective)
     let mcp_specs = bloodharness.tools.specs(mcp_entries)
     let s = bloodharness.stats.compute_with_features(prompt, specs, mcp_specs, catalog, skill_count)
@@ -60,6 +70,15 @@ pub fn cmd_stats(cfg: bloodharness.config.Config, json: bool) -> u8 needs { std.
 pub fn run() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Signals, std.tasks.Tasks, http.Client, http.App, bloodharness.oauth.CallbackControl, bloodharness.provider.Provider } {
     let args = std.os.args()
     let cfg = bloodharness.config.load_config(args)
+    for err in cfg.hooks.errors {
+        std.sys.Stdio.eprintln("hooks config: ${err}")
+    }
+    for err in cfg.custom_tools.errors {
+        std.sys.Stdio.eprintln("tools config: ${err}")
+    }
+    for err in cfg.agents.errors {
+        std.sys.Stdio.eprintln("agents config: ${err}")
+    }
     let cmd = cfg.command.clone()
     let wants_mcp = match cmd {
         .Repl | .Print { .. } | .Exec { .. } | .Stats { .. } => true,

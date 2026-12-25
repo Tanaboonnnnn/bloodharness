@@ -479,3 +479,95 @@ test "skill tool executes and loads the body" {
         assert err.is_error && err.content.contains("unknown skill: nope")
     }
 }
+
+test "custom tools parse schema and reject collisions" {
+    let v = std.json.Value.parse("{\"deploy\":{\"description\":\"Deploy app\",\"parameters\":{\"type\":\"object\",\"properties\":{\"env\":{\"type\":\"string\"}},\"required\":[\"env\"]},\"command\":[\"bash\",\"-c\",\"echo hi\"],\"timeout_ms\":5000},\"bash\":{\"command\":[\"x\"]},\"bad name\":{\"command\":[\"x\"]},\"nocmd\":{\"description\":\"x\"}}")?
+    let cfg = bloodharness.tools.parse_custom_tools(.Some(v))
+    assert cfg.tools.len() == 1
+    assert cfg.tools[0].name == "deploy"
+    assert cfg.tools[0].description == "Deploy app"
+    assert cfg.tools[0].command.len() == 3
+    assert cfg.tools[0].timeout_ms == 5000
+    assert cfg.errors.len() == 3
+    let list = std.json.Value.parse("[\"read\",\"bash\"]")?
+    assert bloodharness.tools.parse_custom_tools(.Some(list)).tools.is_empty()
+    let entry = bloodharness.tools.custom_entry(cfg.tools[0])
+    assert bloodharness.tools.is_custom_entry(entry)
+    let spec = bloodharness.tools.parse_custom_entry(entry)
+    assert spec is .Some(s) && s.name == "deploy" && s.description == "Deploy app"
+    let enabled = Vec.new<str>()
+    enabled.push(entry.clone())
+    let specs = bloodharness.tools.specs(enabled)
+    assert specs.len() == 1 && specs[0].name == "deploy"
+    let tool_list = Vec.new<str>()
+    tool_list.push(entry.clone())
+    assert bloodharness.tools.validate_tool_list(tool_list) is .None
+}
+
+test "custom tool validation and permission" {
+    let v = std.json.Value.parse("{\"deploy\":{\"description\":\"Deploy app\",\"parameters\":{\"type\":\"object\",\"properties\":{\"env\":{\"type\":\"string\"},\"force\":{\"type\":\"boolean\"}},\"required\":[\"env\"]},\"command\":[\"bash\",\"-c\",\"cat\"]}}")?
+    let cfg = bloodharness.tools.parse_custom_tools(.Some(v))
+    let tools = cfg.tools.clone()
+    assert bloodharness.tools.is_custom_tool("deploy", tools)
+    assert !bloodharness.tools.is_custom_tool("nope", tools)
+    let missing = std.json.Value.parse("{}")?
+    assert bloodharness.tools.validate_args_with_custom("deploy", missing, tools) is .Some(_)
+    let wrong = std.json.Value.parse("{\"env\":\"prod\",\"force\":\"yes\"}")?
+    assert bloodharness.tools.validate_args_with_custom("deploy", wrong, tools) is .Some(_)
+    let ok = std.json.Value.parse("{\"env\":\"prod\",\"force\":true}")?
+    assert bloodharness.tools.validate_args_with_custom("deploy", ok, tools) is .None
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test } {
+        let call = bloodharness.types.ToolCall { id: "c1", name: "deploy", arguments: "{\"env\":\"prod\"}" }
+        let denied = bloodharness.tools.execute_with_custom(call, "/work", true, tools)
+        assert denied.is_error && denied.content.contains("read-only")
+        let bad = bloodharness.types.ToolCall { id: "c2", name: "deploy", arguments: "{}" }
+        let invalid = bloodharness.tools.execute_with_custom(bad, "/work", false, tools)
+        assert invalid.is_error && invalid.content.contains("missing required field: env")
+        let spawn = bloodharness.tools.execute_with_custom(call, "/work", false, tools)
+        assert spawn.is_error && spawn.content.contains("could not run deploy")
+    }
+}
+
+test "custom tool executes via process with args on stdin" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        std.sys.Env.Test.set("PATH", "/usr/bin:/bin")
+        let t = std.r#test.TempDir.with_prefix("bh-ctool")?
+        defer std.r#test.TempDir.close(move t)?
+        let dir = t.path()
+        let v = std.json.Value.parse("{\"echoargs\":{\"description\":\"Echo args\",\"parameters\":{\"type\":\"object\",\"properties\":{\"env\":{\"type\":\"string\"}},\"required\":[\"env\"]},\"command\":[\"bash\",\"-c\",\"cat\"]},\"fail\":{\"description\":\"Fail\",\"command\":[\"bash\",\"-c\",\"echo boom >&2; exit 3\"]},\"slow\":{\"description\":\"Slow\",\"command\":[\"bash\",\"-c\",\"sleep 5\"],\"timeout_ms\":100}}")?
+        let cfg = bloodharness.tools.parse_custom_tools(.Some(v))
+        let tools = cfg.tools.clone()
+        let call = bloodharness.types.ToolCall { id: "c1", name: "echoargs", arguments: "{\"env\":\"prod\"}" }
+        let out = bloodharness.tools.execute_with_custom(call, dir, false, tools)
+        assert !out.is_error
+        assert out.content.contains("\"env\":\"prod\"")
+        let fail_call = bloodharness.types.ToolCall { id: "c2", name: "fail", arguments: "{}" }
+        let failed = bloodharness.tools.execute_with_custom(fail_call, dir, false, tools)
+        assert failed.is_error
+        assert failed.content.contains("boom")
+        assert failed.content.contains("Command exited with code 3")
+        let slow_call = bloodharness.types.ToolCall { id: "c3", name: "slow", arguments: "{}" }
+        let timed = bloodharness.tools.execute_with_custom(slow_call, dir, false, tools)
+        assert timed.is_error
+        assert timed.content.contains("timed out")
+    }
+}
+
+test "subagent tool spec validation and direct execute guard" {
+    assert bloodharness.tools.is_known("subagent")
+    assert bloodharness.tools.is_builtin("subagent")
+    assert !bloodharness.tools.is_read_only("subagent")
+    assert bloodharness.tools.requires_approval("subagent")
+    let spec = bloodharness.tools.spec_for("subagent")
+    assert spec is .Some(s) && s.name == "subagent" && s.parameters.is_object()
+    let ok = std.json.Value.parse("{\"agent\":\"explore\",\"description\":\"find\",\"prompt\":\"look\"}")?
+    assert bloodharness.tools.validate_args("subagent", ok) is .None
+    let missing = std.json.Value.parse("{\"agent\":\"explore\"}")?
+    assert bloodharness.tools.validate_args("subagent", missing) is .Some(_)
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test } {
+        let call = bloodharness.types.ToolCall { id: "c1", name: "subagent", arguments: "{\"agent\":\"explore\",\"description\":\"find\",\"prompt\":\"look\"}" }
+        let out = bloodharness.tools.execute(call, "/work", false)
+        assert out.is_error && out.content.contains("agent loop")
+    }
+}

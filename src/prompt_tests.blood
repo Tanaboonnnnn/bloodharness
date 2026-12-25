@@ -80,3 +80,17 @@ test "skills catalog section present only when skills exist" {
     assert base.contains("<available_skills>")
     assert bloodharness.prompt.tool_snippet("skill") == "Load a skill's full instructions."
 }
+
+test "agents section present only with subagent tool" {
+    let agents = bloodharness.agents.builtin_agents()
+    let tools = Vec.new<str>()
+    tools.push("read")
+    tools.push("subagent")
+    let p = bloodharness.prompt.build_with_agents("gpt-5.2", "openai", "/work", tools, "", "", agents)
+    assert p.contains("<agents>")
+    assert p.contains("- general:")
+    assert p.contains("- explore:")
+    let p2 = bloodharness.prompt.build_with_agents("gpt-5.2", "openai", "/work", bloodharness.tools.default_tools(), "", "", agents)
+    assert !p2.contains("<agents>")
+    assert bloodharness.prompt.tool_snippet("subagent") == "Delegate a task to a subagent."
+}

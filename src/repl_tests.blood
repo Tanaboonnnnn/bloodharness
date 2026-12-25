@@ -699,3 +699,25 @@ test "repl mcp slash lists servers and reloads" {
         assert out.contains("MCP is disabled")
     }
 }
+
+test "repl agents lists and shows details" {
+    provide { bloodharness.provider.StubProvider(bloodharness.provider.StubReply.text("ok")), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+        set_env()
+        write_mem_file("/work/.bloodharness/agents/reviewer.md", "---\ndescription: Reviews diffs\nmodel: gpt-4o\npermissions: read, grep\n---\nReview carefully.")
+        std.sys.Stdio.Capture.feed_text("/agents\n/agents reviewer\n/agents nope\n/help\n/quit\n")
+        let code = bloodharness.repl.run(base_cfg(["--no-context-files"]))
+        assert code == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert out.contains("agents (3):")
+        assert out.contains("general  subagent")
+        assert out.contains("explore  subagent")
+        assert out.contains("reviewer  subagent  Reviews diffs")
+        assert out.contains("model=gpt-4o")
+        assert out.contains("agent: reviewer")
+        assert out.contains("allow: read, grep")
+        assert out.contains("Review carefully.")
+        assert err.contains("unknown agent: nope")
+        assert out.contains("/agents [name]")
+    }
+}

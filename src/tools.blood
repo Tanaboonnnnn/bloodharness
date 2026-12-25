@@ -20,6 +20,10 @@ pub const GREP_DESC: str = "Search file contents with a regular expression. Retu
 pub const GLOB_DESC: str = "Find files matching a glob pattern, respecting .gitignore. Returns relative paths, capped at 1000 results."
 pub const LS_DESC: str = "List directory entries alphabetically, with a trailing / for directories. Capped at 500 entries."
 pub const SKILL_DESC: str = "Load a skill's full instructions by id. Use when a task matches an available skill."
+pub const SUBAGENT_DESC: str = "Delegate a task to a subagent with its own fresh context and restricted tools. Returns the subagent's final result and usage."
+pub const CUSTOM_ENTRY_PREFIX: str = "customtool"
+pub const ENTRY_SEP: str = "\u{1F}"
+pub const CUSTOM_DEFAULT_TIMEOUT_MS: u64 = 120_000
 
 pub const READ_PARAMS: str = r#"{"type":"object","properties":{"path":{"type":"string","description":"File path, relative to cwd or absolute."},"offset":{"type":"integer","description":"1-based first line to read."},"limit":{"type":"integer","description":"Maximum number of lines to read."}},"required":["path"]}"#
 pub const BASH_PARAMS: str = r#"{"type":"object","properties":{"command":{"type":"string","description":"Shell command to run with bash -c."},"timeout":{"type":"integer","description":"Timeout in seconds."}},"required":["command"]}"#
@@ -29,6 +33,282 @@ pub const GREP_PARAMS: str = r#"{"type":"object","properties":{"pattern":{"type"
 pub const GLOB_PARAMS: str = r#"{"type":"object","properties":{"pattern":{"type":"string","description":"Glob pattern, e.g. src/**/*.blood."},"path":{"type":"string","description":"Directory to search (default cwd)."},"limit":{"type":"integer","description":"Maximum results (default 1000)."}},"required":["pattern"]}"#
 pub const LS_PARAMS: str = r#"{"type":"object","properties":{"path":{"type":"string","description":"Directory to list (default cwd)."},"limit":{"type":"integer","description":"Maximum entries (default 500)."}}}"#
 pub const SKILL_PARAMS: str = r#"{"type":"object","properties":{"id":{"type":"string","description":"Skill id to load (or @skill-id)."}},"required":["id"]}"#
+pub const SUBAGENT_PARAMS: str = r#"{"type":"object","properties":{"agent":{"type":"string","description":"Agent name to run (e.g. general, explore)."},"description":{"type":"string","description":"Short task description."},"prompt":{"type":"string","description":"Task prompt for the subagent."}},"required":["agent","description","prompt"]}"#
+
+pub struct CustomTool {
+    pub name: str,
+    pub description: str,
+    pub parameters: std.json.Value,
+    pub command: Vec<str>,
+    pub timeout_ms: u64,
+}
+
+pub struct CustomToolsConfig {
+    pub tools: Vec<CustomTool>,
+    pub errors: Vec<str>,
+}
+
+pub fn CustomToolsConfig.empty() -> CustomToolsConfig {
+    CustomToolsConfig { tools: Vec.new(), errors: Vec.new() }
+}
+
+@derive(std.Json)
+struct CustomEntry {
+    name: str,
+    description: str,
+    parameters: std.json.Value,
+}
+
+fn default_schema() -> std.json.Value {
+    try { std.json.Value.parse("{\"type\":\"object\",\"properties\":{}}")? } catch {
+        std.json.Bad { .. } => std.json.Value.Null,
+    }
+}
+
+fn json_field(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    try { .Some(v.get(key)?) } catch {
+        std.NotFound { .. } => .None,
+    }
+}
+
+fn json_str_field(v: std.json.Value, key: str) -> Option<str> {
+    if json_field(v, key) is .Some(x) {
+        return x.as_str()
+    }
+    .None
+}
+
+fn json_u64_field(v: std.json.Value, key: str) -> Option<u64> {
+    if json_field(v, key) is .Some(x) {
+        return x.as_u64()
+    }
+    .None
+}
+
+fn valid_custom_name(name: str) -> bool {
+    if name.is_empty() {
+        return false
+    }
+    let bytes: [u8] = name
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        let ok = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8 || b == 45u8 || b == 46u8
+        if !ok {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+fn parse_custom_command(v: std.json.Value, mut errors: Vec<str>, name: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    if v is .List { items } {
+        let i: u64 = 0
+        while i < items.len() {
+            if items[i].as_str() is .Some(part) {
+                out.push(part.clone())
+            } else {
+                errors.push("tools.${name}.command must be an array of strings")
+            }
+            i += 1
+        }
+    } else if v.as_str() is .Some(single) {
+        out.push(single.clone())
+    } else if !v.is_null() {
+        errors.push("tools.${name}.command must be an array of strings")
+    }
+    out
+}
+
+// Parses config `tools: { <name>: { description, parameters, command, timeout_ms? } }`.
+// An array value is the built-in tool list, not custom tools, so it yields an empty config.
+pub fn parse_custom_tools(value: Option<std.json.Value>) -> CustomToolsConfig {
+    let cfg = CustomToolsConfig.empty()
+    let .Some(v) = value else {
+        return cfg
+    }
+    if v.is_null() || !v.is_object() {
+        return cfg
+    }
+    let errors = Vec.new<str>()
+    if v is .Object { keys, values } {
+        let i: u64 = 0
+        while i < keys.len() {
+            let name = keys[i].trim().clone()
+            let val = values[i]
+            if !valid_custom_name(name) {
+                errors.push("invalid custom tool name: ${name}")
+                i += 1
+                continue
+            }
+            if is_builtin(name) || name == "subagent" || name.starts_with("mcp__") {
+                errors.push("custom tool name collides with a built-in tool: ${name}")
+                i += 1
+                continue
+            }
+            let dup = false
+            for t in cfg.tools {
+                if t.name == name {
+                    dup = true
+                }
+            }
+            if dup {
+                errors.push("duplicate custom tool: ${name}")
+                i += 1
+                continue
+            }
+            if !val.is_object() {
+                errors.push("tools.${name} must be an object")
+                i += 1
+                continue
+            }
+            let description = json_str_field(val, "description") ?? ""
+            let parameters = if json_field(val, "parameters") is .Some(p) && p.is_object() {
+                p.clone()
+            } else {
+                if json_field(val, "parameters") is .Some(p) && !p.is_null() {
+                    errors.push("tools.${name}.parameters must be a JSON schema object")
+                }
+                default_schema()
+            }
+            let command = if json_field(val, "command") is .Some(c) {
+                parse_custom_command(c, mut errors, name)
+            } else {
+                Vec.new<str>()
+            }
+            if command.is_empty() {
+                errors.push("tools.${name}.command is required")
+                i += 1
+                continue
+            }
+            let timeout_ms = json_u64_field(val, "timeout_ms") ?? 0
+            let timeout = if timeout_ms > 0 { timeout_ms } else { CUSTOM_DEFAULT_TIMEOUT_MS }
+            let desc = if description.trim().is_empty() {
+                "Run the ${name} custom tool.".clone()
+            } else {
+                description
+            }
+            cfg.tools.push(CustomTool {
+                name: name,
+                description: desc,
+                parameters: parameters,
+                command: command,
+                timeout_ms: timeout,
+            })
+            i += 1
+        }
+    }
+    cfg.errors = errors
+    cfg
+}
+
+pub fn custom_entry(tool: CustomTool) -> str {
+    let e = CustomEntry { name: tool.name.clone(), description: tool.description.clone(), parameters: tool.parameters.clone() }
+    "${CUSTOM_ENTRY_PREFIX}${ENTRY_SEP}${std.json.encode(e)}"
+}
+
+pub fn is_custom_entry(entry: str) -> bool {
+    entry.starts_with("${CUSTOM_ENTRY_PREFIX}${ENTRY_SEP}")
+}
+
+pub fn parse_custom_entry(entry: str) -> Option<bloodharness.types.ToolSpec> {
+    let prefix = "${CUSTOM_ENTRY_PREFIX}${ENTRY_SEP}"
+    if !entry.starts_with(prefix) {
+        return .None
+    }
+    let json = entry[prefix.len()..entry.len()].clone()
+    let decoded: Option<CustomEntry> = try { .Some(std.json.decode<CustomEntry>(json)?) } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(e) = decoded else {
+        return .None
+    }
+    let params = if e.parameters.is_object() { e.parameters.clone() } else { default_schema() }
+    .Some(bloodharness.types.ToolSpec { name: e.name.clone(), description: e.description.clone(), parameters: params })
+}
+
+pub fn is_custom_tool(name: str, custom_tools: Vec<CustomTool>) -> bool {
+    for t in custom_tools {
+        if t.name == name {
+            return true
+        }
+    }
+    false
+}
+
+pub fn custom_tool_for(name: str, custom_tools: Vec<CustomTool>) -> Option<CustomTool> {
+    for t in custom_tools {
+        if t.name == name {
+            return .Some(t.clone())
+        }
+    }
+    .None
+}
+
+pub fn validate_custom_args(tool: CustomTool, args: std.json.Value) -> Option<str> {
+    if !args.is_object() {
+        return .Some("arguments must be a JSON object")
+    }
+    let schema = tool.parameters
+    if !schema.is_object() {
+        return .None
+    }
+    if json_field(schema, "required") is .Some(req) {
+        if req is .List { items } {
+            let i: u64 = 0
+            while i < items.len() {
+                if items[i].as_str() is .Some(key) {
+                    if json_field(args, key) is .None {
+                        return .Some("invalid arguments for ${tool.name}: missing required field: ${key}")
+                    }
+                }
+                i += 1
+            }
+        }
+    }
+    if json_field(schema, "properties") is .Some(props) {
+        if props is .Object { keys, values } {
+            let i: u64 = 0
+            while i < keys.len() {
+                let key = keys[i].clone()
+                if json_field(args, key) is .Some(av) {
+                    let ty = json_str_field(values[i], "type") ?? ""
+                    if !ty.is_empty() {
+                        let ok = if ty == "string" {
+                            av.as_str() is .Some(_)
+                        } else if ty == "integer" {
+                            av.as_u64() is .Some(_) || av.as_i64() is .Some(_)
+                        } else if ty == "number" {
+                            av.is_number()
+                        } else if ty == "boolean" {
+                            av.as_bool() is .Some(_)
+                        } else if ty == "array" {
+                            av.is_array()
+                        } else if ty == "object" {
+                            av.is_object()
+                        } else {
+                            true
+                        }
+                        if !ok {
+                            return .Some("invalid arguments for ${tool.name}: ${key} must be a ${ty}")
+                        }
+                    }
+                }
+                i += 1
+            }
+        }
+    }
+    .None
+}
+
+pub fn validate_args_with_custom(name: str, args: std.json.Value, custom_tools: Vec<CustomTool>) -> Option<str> {
+    if custom_tool_for(name, custom_tools) is .Some(tool) {
+        return validate_custom_args(tool, args)
+    }
+    validate_args(name, args)
+}
 
 pub struct EditSpec {
     pub old_text: str,
@@ -77,7 +357,7 @@ pub fn all_tools() -> Vec<str> {
 }
 
 pub fn is_builtin(name: str) -> bool {
-    if name == "skill" {
+    if name == "skill" || name == "subagent" {
         return true
     }
     for t in all_tools() {
@@ -97,13 +377,16 @@ pub fn is_read_only(name: str) -> bool {
 }
 
 pub fn requires_approval(name: str) -> bool {
-    name == "bash" || name == "edit" || name == "write" || bloodharness.mcp.is_tool_name(name)
+    name == "bash" || name == "edit" || name == "write" || name == "subagent" || bloodharness.mcp.is_tool_name(name)
 }
 
 pub fn validate_tool_list(names: Vec<str>) -> Option<str> {
     for name in names {
+        if is_custom_entry(name) {
+            continue
+        }
         if !is_builtin(name) {
-            return .Some("unknown tool: ${name} (known: read, bash, edit, write, grep, glob, ls, skill)")
+            return .Some("unknown tool: ${name} (known: read, bash, edit, write, grep, glob, ls, skill, subagent)")
         }
     }
     .None
@@ -172,6 +455,9 @@ pub fn spec_for(name: str) -> Option<bloodharness.types.ToolSpec> {
     if name == "skill" {
         return .Some(bloodharness.types.ToolSpec { name: "skill", description: SKILL_DESC.clone(), parameters: schema(SKILL_PARAMS) })
     }
+    if name == "subagent" {
+        return .Some(bloodharness.types.ToolSpec { name: "subagent", description: SUBAGENT_DESC.clone(), parameters: schema(SUBAGENT_PARAMS) })
+    }
     .None
 }
 
@@ -181,6 +467,8 @@ pub fn specs(enabled: Vec<str>) -> Vec<bloodharness.types.ToolSpec> {
         if spec_for(name) is .Some(spec) {
             out.push(spec)
         } else if bloodharness.mcp.parse_tool_entry(name) is .Some(spec) {
+            out.push(spec)
+        } else if parse_custom_entry(name) is .Some(spec) {
             out.push(spec)
         }
     }
@@ -290,6 +578,12 @@ pub fn validate_args(name: str, args: std.json.Value) -> Option<str> {
         check_int(args, "limit")
     } else if name == "skill" {
         check_str(args, "id", true)
+    } else if name == "subagent" {
+        let e = check_str(args, "agent", true)
+        if e is .Some(_) { return e }
+        let e = check_str(args, "description", true)
+        if e is .Some(_) { return e }
+        check_str(args, "prompt", true)
     } else if name == "edit" {
         let path_err = check_str(args, "path", true)
         if path_err is .Some(_) {
@@ -395,6 +689,96 @@ fn escape_regex(s: str) -> str {
 }
 
 pub fn execute(call: bloodharness.types.ToolCall, cwd: str, readonly: bool) -> ToolCallOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    execute_with_custom(call, cwd, readonly, Vec.new())
+}
+
+fn trim_trailing_newlines(s: str) -> str {
+    let end = s.len()
+    while end > 0 {
+        let b = s.byte(end - 1)
+        if b == 10 || b == 13 {
+            end -= 1
+        } else {
+            break
+        }
+    }
+    s[..end].clone()
+}
+
+fn set_env_entry(mut entries: Vec<(str, str)>, key: str, value: str) {
+    let found = false
+    let i: u64 = 0
+    while i < entries.len() {
+        if entries[i].0 == key {
+            entries[i].1 = value.clone()
+            found = true
+        }
+        i += 1
+    }
+    if !found {
+        entries.push((key.clone(), value.clone()))
+    }
+}
+
+fn custom_tool_env(name: str, args_json: str) -> Vec<str> needs { std.sys.Env } {
+    let entries = Vec.new<(str, str)>()
+    for pair in std.sys.Env.vars() {
+        entries.push((pair.0.clone(), pair.1.clone()))
+    }
+    set_env_entry(mut entries, "BLOODTOOL_NAME", name)
+    set_env_entry(mut entries, "BLOODTOOL_ARGS", args_json)
+    let out = Vec.new<str>()
+    for pair in entries {
+        out.push("${pair.0}=${pair.1}")
+    }
+    out
+}
+
+pub fn execute_with_custom(call: bloodharness.types.ToolCall, cwd: str, readonly: bool, custom_tools: Vec<CustomTool>) -> ToolCallOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    if custom_tool_for(call.name, custom_tools) is .Some(tool) {
+        if readonly {
+            return ToolCallOutcome.err("read-only mode: ${call.name} is disabled")
+        }
+        let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(call.arguments)?) } catch {
+            std.json.Bad { .. } => .None,
+        }
+        let .Some(args) = parsed else {
+            return ToolCallOutcome.err("invalid arguments: could not parse JSON")
+        }
+        if !args.is_object() {
+            return ToolCallOutcome.err("invalid arguments: arguments must be a JSON object")
+        }
+        if validate_custom_args(tool, args) is .Some(msg) {
+            return ToolCallOutcome.err(msg)
+        }
+        let args_json = std.json.encode(args)
+        let env = custom_tool_env(tool.name, args_json)
+        let res = bloodharness.hooks.run_capture(tool.command, cwd, env, "${args_json}\n", tool.timeout_ms)
+        if !res.spawn_error.is_empty() {
+            return ToolCallOutcome.err("could not run ${tool.name}: ${res.spawn_error}")
+        }
+        if res.timed_out {
+            return ToolCallOutcome.err("${tool.name} timed out after ${tool.timeout_ms / 1000}s")
+        }
+        if res.exit_code != 0 {
+            let msg = trim_trailing_newlines(res.stderr)
+            if msg.is_empty() {
+                msg = trim_trailing_newlines(res.stdout)
+            }
+            if msg.is_empty() {
+                msg = "(no output)"
+            }
+            return ToolCallOutcome.err("${msg}\nCommand exited with code ${res.exit_code}")
+        }
+        let out = trim_trailing_newlines(res.stdout)
+        if out.is_empty() {
+            return ToolCallOutcome.ok("(no output)")
+        }
+        return ToolCallOutcome.ok(out)
+    }
+    if call.name == "subagent" {
+        return ToolCallOutcome.err("subagent tool must be invoked by the agent loop")
+    }
     if !is_known(call.name) {
         return ToolCallOutcome.err("unknown tool: ${call.name}")
     }

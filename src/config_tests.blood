@@ -139,3 +139,42 @@ test "parse no-skills and no-commands flags and config toggles" {
     assert h.contains("--no-skills")
     assert h.contains("--no-commands")
 }
+
+priv fn json_val(s: str) -> std.json.Value {
+    try { std.json.Value.parse(s)? } catch {
+        std.json.Bad { .. } => std.json.Value.Null,
+    }
+}
+
+test "resolve parses hooks custom tools and no-hooks" {
+    let file = bloodharness.config.FileConfig.empty()
+    file.hooks = .Some(json_val("{\"before_tool\":[{\"match\":\"bash\",\"command\":\"guard.sh\"}]}"))
+    file.tools = .Some(json_val("{\"deploy\":{\"description\":\"Deploy\",\"command\":[\"bash\",\"-c\",\"echo hi\"]}}"))
+    let cfg = bloodharness.config.resolve(bloodharness.config.parse_args([]), file, dummy_paths(), "/work")
+    assert cfg.hooks.before_tool.len() == 1
+    assert cfg.hooks.before_tool[0].command == "guard.sh"
+    assert cfg.custom_tools.tools.len() == 1
+    assert cfg.custom_tools.tools[0].name == "deploy"
+    assert cfg.tools.len() == 5
+    assert bloodharness.tools.is_custom_entry(cfg.tools[4])
+    assert cfg.command is .Repl
+    let cfg2 = bloodharness.config.resolve(bloodharness.config.parse_args(["--no-hooks"]), file, dummy_paths(), "/work")
+    assert cfg2.no_hooks
+    assert !bloodharness.hooks.has_hooks(cfg2.hooks)
+    let file2 = bloodharness.config.FileConfig.empty()
+    file2.tools = .Some(json_val("[\"read\",\"bash\",\"edit\",\"write\",\"grep\"]"))
+    let cfg3 = bloodharness.config.resolve(bloodharness.config.parse_args([]), file2, dummy_paths(), "/work")
+    assert cfg3.tools.len() == 5
+    assert cfg3.custom_tools.tools.is_empty()
+    assert bloodharness.config.help_text().contains("--no-hooks")
+}
+
+test "resolve parses config agents" {
+    let file = bloodharness.config.FileConfig.empty()
+    file.agents = .Some(json_val("{\"reviewer\":{\"description\":\"Reviews\",\"permissions\":[\"read\"],\"prompt\":\"Review.\"}}"))
+    let cfg = bloodharness.config.resolve(bloodharness.config.parse_args([]), file, dummy_paths(), "/work")
+    assert cfg.agents.agents.len() == 1
+    assert cfg.agents.agents[0].name == "reviewer"
+    assert cfg.agents.agents[0].allow.len() == 1
+    assert cfg.agents.agents[0].system_prompt == "Review."
+}

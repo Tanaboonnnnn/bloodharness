@@ -1,0 +1,216 @@
+// Tests for bloodharness.hooks: config parsing, tool matching, payloads, exit-code
+// semantics (0 pass, 2 block), timeout handling, env/stdin delivery and real bash hooks.
+
+namespace bloodharness.hooks_tests
+
+priv fn parse(json: str) -> bloodharness.hooks.HooksConfig {
+    let v: Option<std.json.Value> = try { .Some(std.json.Value.parse(json)?) } catch {
+        std.json.Bad { .. } => .None,
+    }
+    bloodharness.hooks.parse_config(v)
+}
+
+priv fn env_get(env: Vec<str>, key: str) -> str {
+    let prefix = "${key}="
+    for entry in env {
+        if entry.starts_with(prefix) {
+            return entry[prefix.len()..entry.len()].clone()
+        }
+    }
+    ""
+}
+
+priv fn set_env() needs { std.sys.Env.TestControl } {
+    std.sys.Env.Test.set("HOME", "/home/tester")
+    std.sys.Env.Test.set("XDG_CONFIG_HOME", "/cfg")
+    std.sys.Env.Test.set("PATH", "/usr/bin:/bin")
+}
+
+test "parse hooks config events defaults and errors" {
+    let cfg = parse("{\"before_tool\":[{\"match\":\"bash|write\",\"command\":\"guard.sh\"},{\"command\":\"all.sh\"}],\"after_tool\":{\"match\":\"bash\",\"command\":\"after.sh\",\"timeout_ms\":1000},\"before_prompt\":[\"prompt.sh\"],\"on_start\":[{\"command\":\"start.sh\",\"disabled\":true}],\"on_compaction\":[{\"match\":\"*\",\"command\":\"compact.sh\"}]}")
+    assert cfg.errors.is_empty()
+    assert cfg.before_tool.len() == 2
+    assert cfg.before_tool[0].pattern == "bash|write"
+    assert cfg.before_tool[0].command == "guard.sh"
+    assert cfg.before_tool[0].timeout_ms == 5000
+    assert cfg.before_tool[1].pattern == "*"
+    assert cfg.after_tool.len() == 1
+    assert cfg.after_tool[0].timeout_ms == 1000
+    assert cfg.before_prompt.len() == 1
+    assert cfg.before_prompt[0].command == "prompt.sh"
+    assert cfg.on_start.is_empty()
+    assert cfg.on_compaction.len() == 1
+    assert bloodharness.hooks.has_hooks(cfg)
+    let bad = parse("{\"before_tool\":[{\"match\":\"bash\"}],\"bogus\":[]}")
+    assert bad.errors.len() == 2
+    assert bad.before_tool.is_empty()
+    let empty = bloodharness.hooks.parse_config(.None)
+    assert !bloodharness.hooks.has_hooks(empty)
+    let not_obj = parse("[]")
+    assert not_obj.errors.len() == 1
+}
+
+test "match_tool supports regex and glob patterns" {
+    assert bloodharness.hooks.match_tool("bash|write|edit|mcp__*", "bash")
+    assert bloodharness.hooks.match_tool("bash|write|edit|mcp__*", "write")
+    assert bloodharness.hooks.match_tool("bash|write|edit|mcp__*", "mcp__mock__echo")
+    assert !bloodharness.hooks.match_tool("bash|write|edit|mcp__*", "read")
+    assert bloodharness.hooks.match_tool("^mcp__.*", "mcp__s__t")
+    assert !bloodharness.hooks.match_tool("^mcp__.*", "bash")
+    assert bloodharness.hooks.match_tool("*", "anything")
+    assert bloodharness.hooks.match_tool("", "anything")
+    assert bloodharness.hooks.match_tool("read", "read")
+    assert !bloodharness.hooks.match_tool("read", "write")
+    assert bloodharness.hooks.match_tool("mcp__*", "mcp__a__b")
+    assert !bloodharness.hooks.match_tool("mcp__*", "bash")
+}
+
+test "payloads are valid JSON with event tool and arguments" {
+    let p = bloodharness.hooks.tool_payload("before_tool", "bash", "{\"command\":\"ls\"}")
+    let v = std.json.Value.parse(p)?
+    assert v.get("event")?.as_str() is .Some("before_tool")
+    assert v.get("tool")?.as_str() is .Some("bash")
+    assert v.get("arguments")?.get("command")?.as_str() is .Some("ls")
+    let raw = bloodharness.hooks.tool_payload("after_tool", "bash", "not json")
+    let rv = std.json.Value.parse(raw)?
+    assert rv.get("arguments")?.as_str() is .Some("not json")
+    let sp = std.json.Value.parse(bloodharness.hooks.start_payload("/work"))?
+    assert sp.get("event")?.as_str() is .Some("on_start")
+    assert sp.get("cwd")?.as_str() is .Some("/work")
+    let pp = std.json.Value.parse(bloodharness.hooks.prompt_payload("hello"))?
+    assert pp.get("prompt")?.as_str() is .Some("hello")
+    let cp = std.json.Value.parse(bloodharness.hooks.compaction_payload(100, 20, "sum"))?
+    assert cp.get("tokens_before")?.as_u64() is .Some(100)
+    assert cp.get("tokens_after")?.as_u64() is .Some(20)
+    assert cp.get("summary")?.as_str() is .Some("sum")
+}
+
+test "before_tool hook passes blocks and receives env and stdin" {
+    provide { std.sys.Env.Test } {
+        set_env()
+        let cfg = parse("{\"before_tool\":[{\"match\":\"bash\",\"command\":\"guard.sh\"},{\"match\":\"write\",\"command\":\"deny.sh\"}]}")
+        let calls = Vec.new<(str, str, Vec<str>, str, u64)>()
+        let pass = bloodharness.hooks.run_before_tool_with(cfg, "bash", "{\"command\":\"ls\"}", "/work", { (c: str, wd: str, env: Vec<str>, input: str, t: u64) -> bloodharness.hooks.CaptureResult => {
+            calls.push((c.clone(), wd.clone(), env.clone(), input.clone(), t))
+            bloodharness.hooks.CaptureResult.code(0, "", "")
+        } })
+        assert !pass.blocked
+        assert calls.len() == 1
+        assert calls[0].0 == "guard.sh"
+        assert calls[0].1 == "/work"
+        assert calls[0].4 == 5000
+        assert env_get(calls[0].2, "BLOODHOOK_EVENT") == "before_tool"
+        assert env_get(calls[0].2, "BLOODHOOK_TOOL") == "bash"
+        assert env_get(calls[0].2, "BLOODHOOK_ARGS") == "{\"command\":\"ls\"}"
+        assert calls[0].3.contains("\"tool\":\"bash\"")
+        assert calls[0].3.ends_with("\n")
+        let blocked = bloodharness.hooks.run_before_tool_with(cfg, "write", "{\"path\":\"a\"}", "/work", { (_c: str, _wd: str, _env: Vec<str>, _input: str, _t: u64) -> bloodharness.hooks.CaptureResult => {
+            bloodharness.hooks.CaptureResult.code(2, "", "no writes allowed\n")
+        } })
+        assert blocked.blocked
+        assert blocked.message == "no writes allowed"
+        let unmatched = bloodharness.hooks.run_before_tool_with(cfg, "read", "{}", "/work", { (_c: str, _wd: str, _env: Vec<str>, _input: str, _t: u64) -> bloodharness.hooks.CaptureResult => {
+            bloodharness.hooks.CaptureResult.code(2, "", "should not run")
+        } })
+        assert !unmatched.blocked
+        let timed = bloodharness.hooks.run_before_tool_with(cfg, "bash", "{}", "/work", { (_c: str, _wd: str, _env: Vec<str>, _input: str, _t: u64) -> bloodharness.hooks.CaptureResult => {
+            bloodharness.hooks.CaptureResult { exit_code: -1, stdout: "", stderr: "", timed_out: true, spawn_error: "" }
+        } })
+        assert !timed.blocked
+        assert timed.timed_out
+    }
+}
+
+test "after_tool hook annotates and blocks" {
+    provide { std.sys.Env.Test } {
+        set_env()
+        let cfg = parse("{\"after_tool\":[{\"match\":\"bash\",\"command\":\"annotate.sh\"},{\"match\":\"write\",\"command\":\"block.sh\"}]}")
+        let ok = bloodharness.hooks.run_after_tool_with(cfg, "bash", "{}", "/work", { (_c: str, _wd: str, _env: Vec<str>, _input: str, _t: u64) -> bloodharness.hooks.CaptureResult => {
+            bloodharness.hooks.CaptureResult.code(0, "note one\n", "")
+        } })
+        assert !ok.blocked
+        assert ok.annotation == "note one"
+        let blocked = bloodharness.hooks.run_after_tool_with(cfg, "write", "{}", "/work", { (_c: str, _wd: str, _env: Vec<str>, _input: str, _t: u64) -> bloodharness.hooks.CaptureResult => {
+            bloodharness.hooks.CaptureResult.code(2, "", "result rejected")
+        } })
+        assert blocked.blocked
+        assert blocked.message == "result rejected"
+        let empty = bloodharness.hooks.run_after_tool_with(cfg, "bash", "{}", "/work", { (_c: str, _wd: str, _env: Vec<str>, _input: str, _t: u64) -> bloodharness.hooks.CaptureResult => {
+            bloodharness.hooks.CaptureResult.code(0, "", "")
+        } })
+        assert !empty.blocked
+        assert empty.annotation.is_empty()
+    }
+}
+
+test "event hooks deliver payload and block on exit 2" {
+    provide { std.sys.Env.Test } {
+        set_env()
+        let cfg = parse("{\"before_prompt\":[{\"command\":\"p.sh\"}],\"on_start\":[{\"command\":\"s.sh\"}],\"on_compaction\":[{\"command\":\"c.sh\"}]}")
+        let seen = Vec.new<(str, str, str)>()
+        let payload = bloodharness.hooks.prompt_payload("hello")
+        let out = bloodharness.hooks.run_event_with(cfg, "before_prompt", payload, "/work", { (c: str, _wd: str, env: Vec<str>, input: str, _t: u64) -> bloodharness.hooks.CaptureResult => {
+            seen.push((c.clone(), env_get(env, "BLOODHOOK_EVENT"), input.clone()))
+            bloodharness.hooks.CaptureResult.code(0, "context", "")
+        } })
+        assert !out.blocked
+        assert out.annotation == "context"
+        assert seen.len() == 1
+        assert seen[0].0 == "p.sh"
+        assert seen[0].1 == "before_prompt"
+        assert seen[0].2.contains("\"prompt\":\"hello\"")
+        let blocked = bloodharness.hooks.run_event_with(cfg, "on_start", bloodharness.hooks.start_payload("/work"), "/work", { (_c: str, _wd: str, _env: Vec<str>, _input: str, _t: u64) -> bloodharness.hooks.CaptureResult => {
+            bloodharness.hooks.CaptureResult.code(2, "", "startup refused")
+        } })
+        assert blocked.blocked
+        assert blocked.message == "startup refused"
+        let comp = bloodharness.hooks.run_event_with(cfg, "on_compaction", bloodharness.hooks.compaction_payload(10, 5, "s"), "/work", { (_c: str, _wd: str, _env: Vec<str>, _input: str, _t: u64) -> bloodharness.hooks.CaptureResult => {
+            bloodharness.hooks.CaptureResult.code(0, "", "")
+        } })
+        assert !comp.blocked
+    }
+}
+
+test "real bash hooks exit 0 2 timeout env and stdin" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test } {
+        set_env()
+        let t = std.r#test.TempDir.with_prefix("bh-hooks")?
+        defer std.r#test.TempDir.close(move t)?
+        let dir = t.path()
+        let cfg = parse("{\"before_tool\":[{\"match\":\"bash\",\"command\":\"cat > hook_in.txt; printf '%s|%s|%s' \\\"$$BLOODHOOK_EVENT\\\" \\\"$$BLOODHOOK_TOOL\\\" \\\"$$BLOODHOOK_ARGS\\\" > hook_env.txt\"}],\"after_tool\":[{\"match\":\"bash\",\"command\":\"echo annotated\"}]}")
+        let pass = bloodharness.hooks.run_before_tool(cfg, "bash", "{\"command\":\"ls\"}", dir)
+        assert !pass.blocked
+        let stdin_text = std.sys.Fs.read_text(std.path.join(dir, "hook_in.txt"))?
+        assert stdin_text.contains("\"tool\":\"bash\"")
+        assert stdin_text.contains("\"command\":\"ls\"")
+        let env_text = std.sys.Fs.read_text(std.path.join(dir, "hook_env.txt"))?
+        assert env_text.starts_with("before_tool|bash|{\"command\":\"ls\"}")
+        let after = bloodharness.hooks.run_after_tool(cfg, "bash", "{\"command\":\"ls\"}", dir)
+        assert !after.blocked
+        assert after.annotation == "annotated"
+        let deny_cfg = parse("{\"before_tool\":[{\"match\":\"bash\",\"command\":\"echo blocked >&2; exit 2\"}]}")
+        let blocked = bloodharness.hooks.run_before_tool(deny_cfg, "bash", "{}", dir)
+        assert blocked.blocked
+        assert blocked.message == "blocked"
+        let slow_cfg = parse("{\"before_tool\":[{\"match\":\"bash\",\"command\":\"sleep 5\",\"timeout_ms\":100}]}")
+        let timed = bloodharness.hooks.run_before_tool(slow_cfg, "bash", "{}", dir)
+        assert !timed.blocked
+        assert timed.timed_out
+        let deny_after = parse("{\"after_tool\":[{\"match\":\"bash\",\"command\":\"echo rejected >&2; exit 2\"}]}")
+        let blocked_after = bloodharness.hooks.run_after_tool(deny_after, "bash", "{}", dir)
+        assert blocked_after.blocked
+        assert blocked_after.message == "rejected"
+    }
+}
+
+test "hooks fail open under Process.Test" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test } {
+        set_env()
+        let cfg = parse("{\"before_tool\":[{\"match\":\"*\",\"command\":\"exit 2\"}],\"after_tool\":[{\"match\":\"*\",\"command\":\"echo hi\"}]}")
+        let pre = bloodharness.hooks.run_before_tool(cfg, "bash", "{}", "/work")
+        assert !pre.blocked
+        let post = bloodharness.hooks.run_after_tool(cfg, "bash", "{}", "/work")
+        assert !post.blocked
+        assert post.annotation.is_empty()
+    }
+}

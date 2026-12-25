@@ -27,6 +27,10 @@ pub struct AgentOptions {
     pub session_id: str,
     pub base_url: str,
     pub allow_insecure_http: bool,
+    pub hooks: bloodharness.hooks.HooksConfig,
+    pub custom_tools: Vec<bloodharness.tools.CustomTool>,
+    pub agents: Vec<bloodharness.agents.AgentDef>,
+    pub subagent_depth: u64,
 }
 
 pub enum AgentEvent {
@@ -96,12 +100,15 @@ pub fn provider_options(state: AgentState) -> bloodharness.types.ProviderOptions
 // Manual `/compact [instructions]`: same algorithm as auto compaction, ignoring the threshold.
 // Emits `Compaction` on success, `Error { message: "nothing to compact" }` when cut == 0, or
 // `Error { message: "compaction failed: ..." }` when the summary call fails.
-pub fn compact(move state: AgentState, instructions: str, on_event: AgentEvent -> ()) -> AgentState needs { bloodharness.provider.Provider, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+pub fn compact(move state: AgentState, instructions: str, on_event: AgentEvent -> ()) -> AgentState needs { bloodharness.provider.Provider, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Env } {
     let outcome = compact_in_place(mut state, instructions)
     if outcome.status == 0 {
         on_event(AgentEvent.Compaction { tokens_before: outcome.tokens_before, tokens_after: outcome.tokens_after, summary: outcome.summary.clone() })
         if !outcome.persist_error.is_empty() {
             on_event(AgentEvent.Error { message: outcome.persist_error.clone() })
+        }
+        if !outcome.hook_error.is_empty() {
+            on_event(AgentEvent.Error { message: outcome.hook_error.clone() })
         }
     } else if outcome.status == 1 {
         on_event(AgentEvent.Error { message: "nothing to compact" })
@@ -114,6 +121,12 @@ pub fn compact(move state: AgentState, instructions: str, on_event: AgentEvent -
 pub fn run_turn(move state: AgentState, user_text: str, on_event: AgentEvent -> (), approve: bloodharness.types.ToolCall -> Approval) -> AgentState needs { bloodharness.provider.Provider, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks } {
     if state.aborted {
         on_event(AgentEvent.Done { stop: .Aborted })
+        return state
+    }
+    let prompt_hook = bloodharness.hooks.run_event(state.options.hooks, "before_prompt", bloodharness.hooks.prompt_payload(user_text), state.options.cwd)
+    if prompt_hook.blocked {
+        on_event(AgentEvent.Error { message: prompt_hook.message.clone() })
+        on_event(AgentEvent.Done { stop: .Error })
         return state
     }
     state.overflow_retries = 0
@@ -147,6 +160,9 @@ pub fn run_turn(move state: AgentState, user_text: str, on_event: AgentEvent -> 
                 on_event(AgentEvent.Compaction { tokens_before: outcome.tokens_before, tokens_after: outcome.tokens_after, summary: outcome.summary.clone() })
                 if !outcome.persist_error.is_empty() {
                     on_event(AgentEvent.Error { message: outcome.persist_error.clone() })
+                }
+                if !outcome.hook_error.is_empty() {
+                    on_event(AgentEvent.Error { message: outcome.hook_error.clone() })
                 }
                 let new_ctx = bloodharness.stats.estimate_request(state.options.system_prompt, state.options.tool_specs, state.messages)
                 context_tokens = new_ctx
@@ -206,6 +222,9 @@ pub fn run_turn(move state: AgentState, user_text: str, on_event: AgentEvent -> 
                         on_event(AgentEvent.Compaction { tokens_before: outcome.tokens_before, tokens_after: outcome.tokens_after, summary: outcome.summary.clone() })
                         if !outcome.persist_error.is_empty() {
                             on_event(AgentEvent.Error { message: outcome.persist_error.clone() })
+                        }
+                        if !outcome.hook_error.is_empty() {
+                            on_event(AgentEvent.Error { message: outcome.hook_error.clone() })
                         }
                         let new_ctx = bloodharness.stats.estimate_request(state.options.system_prompt, state.options.tool_specs, state.messages)
                         context_tokens = new_ctx
@@ -304,13 +323,30 @@ pub fn run_turn(move state: AgentState, user_text: str, on_event: AgentEvent -> 
         let cwd = state.options.cwd.clone()
         let n = calls.len()
         let results = Vec.new<CallResult>()
+        let hooks_cfg = state.options.hooks.clone()
+        let custom_tools = state.options.custom_tools.clone()
+        let before_blocks = Vec.new<Option<str>>()
+        let i: u64 = 0
+        while i < n {
+            let c = calls.get_cloned(i) ?? bloodharness.types.ToolCall { id: "", name: "", arguments: "" }
+            let block: Option<str> = .None
+            if !state.aborted && validation_error(c, custom_tools, state.options.enabled_tools, state.options.subagent_depth) is .None {
+                let pre = bloodharness.hooks.run_before_tool(hooks_cfg, c.name, c.arguments, cwd)
+                if pre.blocked {
+                    block = .Some(pre.message.clone())
+                }
+            }
+            before_blocks.push(block)
+            i += 1
+        }
         let parallel_calls = Vec.new<bloodharness.types.ToolCall>()
         let parallel_flags = Vec.new<bool>()
         let i: u64 = 0
         while i < n {
             let c = calls.get_cloned(i) ?? bloodharness.types.ToolCall { id: "", name: "", arguments: "" }
             let flag = false
-            if !state.aborted && validation_error(c) is .None && (c.name == "read" || c.name == "ls") {
+            let blocked = before_blocks.get_cloned(i) ?? .None
+            if !state.aborted && validation_error(c, custom_tools, state.options.enabled_tools, state.options.subagent_depth) is .None && blocked is .None && (c.name == "read" || c.name == "ls") {
                 parallel_calls.push(c.clone())
                 flag = true
             }
@@ -323,34 +359,46 @@ pub fn run_turn(move state: AgentState, user_text: str, on_event: AgentEvent -> 
         while i < n {
             let c = calls.get_cloned(i) ?? bloodharness.types.ToolCall { id: "", name: "", arguments: "" }
             let flag = parallel_flags.get_cloned(i) ?? false
+            let blocked = before_blocks.get_cloned(i) ?? .None
             if flag {
-                let out = parallel_outs.get_cloned(p) ?? bloodharness.tools.ToolCallOutcome.err("missing parallel result")
+                let raw_out = parallel_outs.get_cloned(p) ?? bloodharness.tools.ToolCallOutcome.err("missing parallel result")
                 p += 1
+                let out = apply_after_hooks(hooks_cfg, c, raw_out, cwd)
                 results.push(CallResult.from_outcome(c, out))
             } else {
                 if poll_abort(mut state, watcher, source) {
                     results.push(CallResult.err(c, "aborted"))
-                } else if validation_error(c) is .Some(msg) {
+                } else if validation_error(c, custom_tools, state.options.enabled_tools, state.options.subagent_depth) is .Some(msg) {
                     results.push(CallResult.err(c, msg))
+                } else if blocked is .Some(msg) {
+                    results.push(CallResult.err(c, msg))
+                } else if c.name == "subagent" {
+                    let out = run_subagent_call(mut state, c, cwd, approve)
+                    let out2 = apply_after_hooks(hooks_cfg, c, out, cwd)
+                    results.push(CallResult.from_outcome(c, out2))
                 } else if bloodharness.tools.is_read_only(c.name) {
-                    let out = bloodharness.tools.execute(c, cwd, state.options.readonly)
-                    results.push(CallResult.from_outcome(c, out))
+                    let out = bloodharness.tools.execute_with_custom(c, cwd, state.options.readonly, custom_tools)
+                    let out2 = apply_after_hooks(hooks_cfg, c, out, cwd)
+                    results.push(CallResult.from_outcome(c, out2))
                 } else if state.options.readonly {
                     results.push(CallResult.err(c, "read-only mode: ${c.name} is disabled"))
                 } else if state.options.yolo {
-                    let out = bloodharness.tools.execute(c, cwd, state.options.readonly)
-                    results.push(CallResult.from_outcome(c, out))
+                    let out = bloodharness.tools.execute_with_custom(c, cwd, state.options.readonly, custom_tools)
+                    let out2 = apply_after_hooks(hooks_cfg, c, out, cwd)
+                    results.push(CallResult.from_outcome(c, out2))
                 } else {
                     let decision = approve(c)
                     match decision {
                         .Allow => {
-                            let out = bloodharness.tools.execute(c, cwd, state.options.readonly)
-                            results.push(CallResult.from_outcome(c, out))
+                            let out = bloodharness.tools.execute_with_custom(c, cwd, state.options.readonly, custom_tools)
+                            let out2 = apply_after_hooks(hooks_cfg, c, out, cwd)
+                            results.push(CallResult.from_outcome(c, out2))
                         },
                         .AllowAll => {
                             state.options.yolo = true
-                            let out = bloodharness.tools.execute(c, cwd, state.options.readonly)
-                            results.push(CallResult.from_outcome(c, out))
+                            let out = bloodharness.tools.execute_with_custom(c, cwd, state.options.readonly, custom_tools)
+                            let out2 = apply_after_hooks(hooks_cfg, c, out, cwd)
+                            results.push(CallResult.from_outcome(c, out2))
                         },
                         .Deny => {
                             results.push(CallResult.err(c, "user denied ${c.name}"))
@@ -507,13 +555,14 @@ struct CompactOutcome {
     tokens_after: u64,
     error: str,
     persist_error: str,
+    hook_error: str,
 }
 
-fn compact_in_place(mut state: AgentState, instructions: str) -> CompactOutcome needs { bloodharness.provider.Provider, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+fn compact_in_place(mut state: AgentState, instructions: str) -> CompactOutcome needs { bloodharness.provider.Provider, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Env } {
     let tokens_before = bloodharness.stats.estimate_request(state.options.system_prompt, state.options.tool_specs, state.messages)
     let cut = bloodharness.context.cut_index(state.messages, bloodharness.context.KEEP_RECENT_TOKENS)
     if cut == 0 {
-        return CompactOutcome { status: 1, summary: "", tokens_before: tokens_before, tokens_after: tokens_before, error: "", persist_error: "" }
+        return CompactOutcome { status: 1, summary: "", tokens_before: tokens_before, tokens_after: tokens_before, error: "", persist_error: "", hook_error: "" }
     }
     let to_summarize = state.messages.slice(0, cut)
     let summary: Option<str> = .None
@@ -531,11 +580,11 @@ fn compact_in_place(mut state: AgentState, instructions: str) -> CompactOutcome 
         summary = .Some(s)
     } catch {
         e => {
-            return CompactOutcome { status: 2, summary: "", tokens_before: tokens_before, tokens_after: tokens_before, error: bloodharness.types.ProviderError.message(e), persist_error: "" }
+            return CompactOutcome { status: 2, summary: "", tokens_before: tokens_before, tokens_after: tokens_before, error: bloodharness.types.ProviderError.message(e), persist_error: "", hook_error: "" }
         },
     }
     let .Some(sum) = summary else {
-        return CompactOutcome { status: 2, summary: "", tokens_before: tokens_before, tokens_after: tokens_before, error: "summary failed", persist_error: "" }
+        return CompactOutcome { status: 2, summary: "", tokens_before: tokens_before, tokens_after: tokens_before, error: "summary failed", persist_error: "", hook_error: "" }
     }
     let old_len = state.messages.len()
     let old_entry_ids = state.entry_ids.clone()
@@ -577,7 +626,9 @@ fn compact_in_place(mut state: AgentState, instructions: str) -> CompactOutcome 
     }
     state.last_summary = .Some(sum.clone())
     let tokens_after = bloodharness.stats.estimate_request(state.options.system_prompt, state.options.tool_specs, state.messages)
-    CompactOutcome { status: 0, summary: sum, tokens_before: tokens_before, tokens_after: tokens_after, error: "", persist_error: persist_error }
+    let hook = bloodharness.hooks.run_event(state.options.hooks, "on_compaction", bloodharness.hooks.compaction_payload(tokens_before, tokens_after, sum), state.options.cwd)
+    let hook_error = if hook.blocked { hook.message.clone() } else { "" }
+    CompactOutcome { status: 0, summary: sum, tokens_before: tokens_before, tokens_after: tokens_after, error: "", persist_error: persist_error, hook_error: hook_error }
 }
 
 fn persist_message(mut state: AgentState, msg: bloodharness.types.Message) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
@@ -698,9 +749,37 @@ fn parse_args(call: bloodharness.types.ToolCall) -> Option<std.json.Value> {
     parsed
 }
 
-fn validation_error(call: bloodharness.types.ToolCall) -> Option<str> {
-    if !bloodharness.tools.is_known(call.name) {
+fn tool_enabled(enabled: Vec<str>, name: str) -> bool {
+    for entry in enabled {
+        if entry == name {
+            return true
+        }
+        if bloodharness.mcp.is_tool_name(entry) {
+            let idx: Option<u64> = try { .Some(entry.find(bloodharness.mcp.ENTRY_SEP)?) } catch {
+                std.NotFound { .. } => .None,
+            }
+            if idx is .Some(i) && entry[..i] == name {
+                return true
+            }
+        }
+        if bloodharness.tools.is_custom_entry(entry) {
+            if bloodharness.tools.parse_custom_entry(entry) is .Some(spec) && spec.name == name {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn validation_error(call: bloodharness.types.ToolCall, custom_tools: Vec<bloodharness.tools.CustomTool>, enabled_tools: Vec<str>, depth: u64) -> Option<str> {
+    if !bloodharness.tools.is_known(call.name) && !bloodharness.tools.is_custom_tool(call.name, custom_tools) {
         return .Some("unknown tool: ${call.name}")
+    }
+    if call.name == "subagent" && depth >= 1 {
+        return .Some("subagent depth limit reached (1): a subagent cannot spawn subagents")
+    }
+    if !tool_enabled(enabled_tools, call.name) {
+        return .Some("tool not enabled: ${call.name}")
     }
     let .Some(args) = parse_args(call) else {
         return .Some("invalid arguments: could not parse JSON")
@@ -708,13 +787,136 @@ fn validation_error(call: bloodharness.types.ToolCall) -> Option<str> {
     if !args.is_object() {
         return .Some("invalid arguments: arguments must be a JSON object")
     }
-    if bloodharness.tools.validate_args(call.name, args) is .Some(msg) {
+    if bloodharness.tools.validate_args_with_custom(call.name, args, custom_tools) is .Some(msg) {
         if msg.starts_with("invalid arguments") {
             return .Some(msg.clone())
         }
         return .Some("invalid arguments: ${msg}")
     }
     .None
+}
+
+fn apply_after_hooks(hooks_cfg: bloodharness.hooks.HooksConfig, call: bloodharness.types.ToolCall, outcome: bloodharness.tools.ToolCallOutcome, cwd: str) -> bloodharness.tools.ToolCallOutcome needs { std.sys.Process, std.sys.Env } {
+    let after = bloodharness.hooks.run_after_tool(hooks_cfg, call.name, call.arguments, cwd)
+    if after.blocked {
+        let out = bloodharness.tools.ToolCallOutcome.err(after.message)
+        out.diff = outcome.diff.clone()
+        out.read_files = outcome.read_files.clone()
+        out.modified_files = outcome.modified_files.clone()
+        return out
+    }
+    if after.annotation.is_empty() {
+        return outcome.clone()
+    }
+    let out = outcome.clone()
+    if out.content.is_empty() {
+        out.content = after.annotation.clone()
+    } else {
+        out.content = "${out.content}\n${after.annotation}"
+    }
+    out
+}
+
+fn last_assistant_text(ms: Vec<bloodharness.types.Message>) -> str {
+    let i = ms.len()
+    while i > 0 {
+        i -= 1
+        if ms.get_cloned(i) is .Some(m) {
+            if m.role == bloodharness.types.Role.Assistant {
+                let t = m.text()
+                if !t.is_empty() {
+                    return t
+                }
+            }
+        }
+    }
+    ""
+}
+
+fn run_subagent_call(mut state: AgentState, call: bloodharness.types.ToolCall, cwd: str, approve: bloodharness.types.ToolCall -> Approval) -> bloodharness.tools.ToolCallOutcome needs { bloodharness.provider.Provider, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks } {
+    if state.options.subagent_depth >= 1 {
+        return bloodharness.tools.ToolCallOutcome.err("subagent depth limit reached (1): a subagent cannot spawn subagents")
+    }
+    let .Some(args) = parse_args(call) else {
+        return bloodharness.tools.ToolCallOutcome.err("invalid arguments: could not parse JSON")
+    }
+    let agent_name = arg_str(args, "agent") ?? ""
+    let prompt = arg_str(args, "prompt") ?? ""
+    let .Some(agent) = bloodharness.agents.find(state.options.agents, agent_name) else {
+        return bloodharness.tools.ToolCallOutcome.err("unknown agent: ${agent_name}")
+    }
+    if agent.mode != "subagent" {
+        return bloodharness.tools.ToolCallOutcome.err("agent ${agent_name} is primary-mode and cannot be launched as a subagent")
+    }
+    if state.options.readonly {
+        return bloodharness.tools.ToolCallOutcome.err("read-only mode: subagent is disabled")
+    }
+    if !state.options.yolo {
+        let decision = approve(call)
+        match decision {
+            .Allow => (),
+            .AllowAll => { state.options.yolo = true },
+            .Deny => return bloodharness.tools.ToolCallOutcome.err("user denied subagent"),
+        }
+    }
+    let child_entries = bloodharness.agents.filter_tools(agent, state.options.enabled_tools)
+    let child_provider = state.options.provider
+    if !agent.provider.is_empty() {
+        if bloodharness.types.provider_from_name(agent.provider) is .Some(k) {
+            child_provider = k
+        }
+    }
+    let child_model = if agent.model.is_empty() { state.options.model.clone() } else { agent.model.clone() }
+    let child_window = if agent.model.is_empty() {
+        state.options.context_window
+    } else {
+        bloodharness.config.context_window_for(bloodharness.types.provider_name(child_provider), child_model)
+    }
+    let child_opts = AgentOptions {
+        cwd: state.options.cwd.clone(),
+        max_turns: if agent.steps > 0 { agent.steps } else { state.options.max_turns },
+        yolo: state.options.yolo,
+        readonly: state.options.readonly,
+        context_window: child_window,
+        max_tokens: state.options.max_tokens,
+        temperature: state.options.temperature,
+        enabled_tools: child_entries.clone(),
+        system_prompt: agent.system_prompt.clone(),
+        tool_specs: bloodharness.tools.specs(child_entries),
+        provider: child_provider,
+        model: child_model.clone(),
+        session_id: state.options.session_id.clone(),
+        base_url: state.options.base_url.clone(),
+        allow_insecure_http: state.options.allow_insecure_http,
+        hooks: state.options.hooks.clone(),
+        custom_tools: state.options.custom_tools.clone(),
+        agents: state.options.agents.clone(),
+        subagent_depth: state.options.subagent_depth + 1,
+    }
+    let child_session = bloodharness.session.create_in_memory(cwd, bloodharness.types.provider_name(child_provider), child_model)
+    let child_state = bloodharness.agent.new_state(child_opts, child_session, Vec.new())
+    let child_stop: Option<bloodharness.types.StopReason> = .None
+    let child_state2 = run_turn(move child_state, prompt.clone(), { ev: AgentEvent => {
+        match ev {
+            .Done { stop } => { child_stop = .Some(stop) },
+            _ => (),
+        }
+    } }, approve)
+    let final_text = last_assistant_text(child_state2.messages)
+    let usage = child_state2.total_usage.clone()
+    let turns = child_state2.turn
+    let summary = "subagent ${agent.name}: ${turns} turns, ${usage.input} in / ${usage.output} out / ${usage.total} total tokens"
+    let content = if final_text.is_empty() {
+        "(no output)\n\n[${summary}]"
+    } else {
+        "${final_text}\n\n[${summary}]"
+    }
+    let is_error = match child_stop {
+        .Some(.Error) => true,
+        .Some(.Aborted) => true,
+        _ => false,
+    }
+    bloodharness.tools.ToolCallOutcome { content: content, is_error: is_error, diff: "", read_files: Vec.new(), modified_files: Vec.new() }
 }
 
 fn arg_str(args: std.json.Value, key: str) -> Option<str> {

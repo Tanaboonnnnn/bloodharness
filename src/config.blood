@@ -56,6 +56,7 @@ pub struct CliArgs {
     pub no_mcp: bool,
     pub no_skills: bool,
     pub no_commands: bool,
+    pub no_hooks: bool,
 }
 
 @derive(std.Json)
@@ -64,7 +65,7 @@ pub struct FileConfig {
     @std.Json(omit_empty: true) pub provider: Option<str>,
     @std.Json(omit_empty: true) pub model: Option<str>,
     @std.Json(omit_empty: true) pub max_turns: Option<u64>,
-    @std.Json(omit_empty: true) pub tools: Option<Vec<str>>,
+    @std.Json(omit_empty: true) pub tools: Option<std.json.Value>,
     @std.Json(omit_empty: true) pub base_url: Option<str>,
     @std.Json(omit_empty: true) pub theme: Option<str>,
     @std.Json(omit_empty: true) pub context_window: Option<u64>,
@@ -75,6 +76,9 @@ pub struct FileConfig {
     @std.Json(omit_empty: true) pub no_context_files: Option<bool>,
     @std.Json(omit_empty: true) pub no_skills: Option<bool>,
     @std.Json(omit_empty: true) pub no_commands: Option<bool>,
+    @std.Json(omit_empty: true) pub no_hooks: Option<bool>,
+    @std.Json(omit_empty: true) pub hooks: Option<std.json.Value>,
+    @std.Json(omit_empty: true) pub agents: Option<std.json.Value>,
     @std.Json(omit_empty: true) pub mcp: Option<std.json.Value>,
 }
 
@@ -83,7 +87,7 @@ pub fn FileConfig.empty() -> FileConfig {
         provider: .None, model: .None, max_turns: .None, tools: .None, base_url: .None,
         theme: .None, context_window: .None, max_tokens: .None, temperature: .None,
         yolo: .None, readonly: .None, no_context_files: .None, no_skills: .None,
-        no_commands: .None, mcp: .None,
+        no_commands: .None, no_hooks: .None, hooks: .None, agents: .None, mcp: .None,
     }
 }
 
@@ -110,6 +114,10 @@ pub struct Config {
     pub mcp: bloodharness.mcp.McpConfig,
     pub no_skills: bool,
     pub no_commands: bool,
+    pub no_hooks: bool,
+    pub hooks: bloodharness.hooks.HooksConfig,
+    pub custom_tools: bloodharness.tools.CustomToolsConfig,
+    pub agents: bloodharness.agents.AgentsConfig,
 }
 
 @derive(std.Json)
@@ -207,7 +215,7 @@ pub fn parse_args(args: [str]) -> CliArgs {
         yolo: false, readonly: false, tools: .None, no_context_files: false,
         base_url: .None, theme: .None, continue_session: false,
         resume: .None, session: .None, fork: .None, json: false, device: false, no_mcp: false,
-        no_skills: false, no_commands: false,
+        no_skills: false, no_commands: false, no_hooks: false,
     }
     let i: u64 = 0
     let n = args.len()
@@ -301,6 +309,11 @@ pub fn parse_args(args: [str]) -> CliArgs {
         }
         if a == "--no-commands" {
             cli.no_commands = true
+            i += 1
+            continue
+        }
+        if a == "--no-hooks" {
+            cli.no_hooks = true
             i += 1
             continue
         }
@@ -428,10 +441,35 @@ pub fn load_file(path: str) -> FileConfig needs { std.sys.Fs } {
     parsed ?? FileConfig.empty()
 }
 
+fn file_tool_list(v: Option<std.json.Value>) -> Option<Vec<str>> {
+    let .Some(val) = v else {
+        return .None
+    }
+    if val is .List { items } {
+        let out = Vec.new<str>()
+        let i: u64 = 0
+        while i < items.len() {
+            if items[i].as_str() is .Some(s) {
+                out.push(s.clone())
+            } else {
+                return .None
+            }
+            i += 1
+        }
+        return .Some(out)
+    }
+    .None
+}
+
 pub fn resolve(cli: CliArgs, file: FileConfig, p: Paths, cwd: str) -> Config {
     let provider = cli.provider.clone() ?? file.provider.clone() ?? DEFAULT_PROVIDER.clone()
     let model = cli.model.clone() ?? file.model.clone() ?? default_model(provider)
-    let tools = cli.tools.clone() ?? file.tools.clone() ?? bloodharness.tools.default_tools()
+    let file_tools = file_tool_list(file.tools)
+    let tools = cli.tools.clone() ?? file_tools ?? bloodharness.tools.default_tools()
+    let custom_tools = bloodharness.tools.parse_custom_tools(file.tools)
+    for t in custom_tools.tools {
+        tools.push(bloodharness.tools.custom_entry(t))
+    }
     let theme = cli.theme.clone() ?? file.theme.clone() ?? DEFAULT_THEME.clone()
     let max_turns = cli.max_turns ?? file.max_turns ?? DEFAULT_MAX_TURNS
     let yolo = cli.yolo || (file.yolo ?? false)
@@ -439,6 +477,13 @@ pub fn resolve(cli: CliArgs, file: FileConfig, p: Paths, cwd: str) -> Config {
     let no_context_files = cli.no_context_files || (file.no_context_files ?? false)
     let no_skills = cli.no_skills || (file.no_skills ?? false)
     let no_commands = cli.no_commands || (file.no_commands ?? false)
+    let no_hooks = cli.no_hooks || (file.no_hooks ?? false)
+    let hooks = if no_hooks {
+        bloodharness.hooks.HooksConfig.empty()
+    } else {
+        bloodharness.hooks.parse_config(file.hooks)
+    }
+    let agents = bloodharness.agents.parse_config(file.agents)
     let base_url = cli.base_url.clone() ?? file.base_url.clone() ?? ""
     let context_window = file.context_window ?? context_window_for(provider, model)
     let max_tokens = file.max_tokens ?? DEFAULT_MAX_TOKENS
@@ -474,6 +519,10 @@ pub fn resolve(cli: CliArgs, file: FileConfig, p: Paths, cwd: str) -> Config {
         mcp: mcp,
         no_skills: no_skills,
         no_commands: no_commands,
+        no_hooks: no_hooks,
+        hooks: hooks,
+        custom_tools: custom_tools,
+        agents: agents,
     }
     validate(mut cfg)
     cfg
@@ -539,13 +588,14 @@ pub fn help_text() -> str {
     out.push("  --model <id>              model id (default per provider)")
     out.push("  --cwd <dir>               working directory (default: current)")
     out.push("  --max-turns <n>           max model requests per prompt (default 50)")
-    out.push("  --yolo                    allow bash/edit/write/mcp tools without asking")
-    out.push("  --readonly                deny bash/edit/write/mcp tools")
+    out.push("  --yolo                    allow bash/edit/write/mcp/custom tools without asking")
+    out.push("  --readonly                deny bash/edit/write/mcp/custom tools")
     out.push("  --tools <list>            add opt-in tools: grep,glob,ls (or all)")
     out.push("  --no-context-files        skip AGENTS.md project context")
     out.push("  --no-mcp                  disable MCP servers for this run")
     out.push("  --no-skills               disable skills discovery and the skill tool")
     out.push("  --no-commands             disable custom markdown commands")
+    out.push("  --no-hooks                disable shell hooks for this run")
     out.push("  --base-url <url>          override the provider API base URL")
     out.push("  --theme <blood|plain>     terminal colour theme (default blood)")
     out.push("  --continue                resume the most recent session for this cwd")

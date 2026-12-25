@@ -13,7 +13,11 @@ priv fn options() -> bloodharness.agent.AgentOptions {
         context_window: 128000,
         max_tokens: 4096,
         temperature: .None,
-        enabled_tools: bloodharness.tools.default_tools(),
+        enabled_tools: {
+            let ts = bloodharness.tools.default_tools()
+            ts.push("subagent")
+            ts
+        },
         system_prompt: "sys",
         tool_specs: Vec.new(),
         provider: .OpenAi,
@@ -21,6 +25,10 @@ priv fn options() -> bloodharness.agent.AgentOptions {
         session_id: "s1",
         base_url: "http://127.0.0.1:8765",
         allow_insecure_http: true,
+        hooks: bloodharness.hooks.HooksConfig.empty(),
+        custom_tools: Vec.new(),
+        agents: bloodharness.agents.builtin_agents(),
+        subagent_depth: 0,
     }
 }
 
@@ -727,5 +735,264 @@ test "compaction passes read and modified files to the summary prompt" {
         assert st2.last_summary is .Some(sum3) && sum3.contains("Extra instructions: focus on tests")
         assert st2.read_files.len() == 1
         assert st2.modified_files.len() == 1
+    }
+}
+
+priv fn emit_reply(reply: bloodharness.provider.StubReply, req: bloodharness.types.ChatRequest, on_event: bloodharness.types.StreamEvent -> ()) -> bloodharness.types.ChatResult fails { bloodharness.types.ProviderError } {
+    if reply.fail_with is .Some(e) {
+        fail e.clone()
+    }
+    on_event(bloodharness.types.StreamEvent.Start { model: req.model.clone() })
+    let blocks = Vec.new<bloodharness.types.Block>()
+    if !reply.thinking.is_empty() {
+        on_event(bloodharness.types.StreamEvent.ThinkingDelta { text: reply.thinking.clone() })
+        blocks.push(bloodharness.types.Block.Thinking { text: reply.thinking.clone() })
+    }
+    if !reply.text.is_empty() {
+        on_event(bloodharness.types.StreamEvent.TextDelta { text: reply.text.clone() })
+        blocks.push(bloodharness.types.Block.Text { text: reply.text.clone() })
+    }
+    let idx: u64 = 0
+    for c in reply.tool_calls {
+        on_event(bloodharness.types.StreamEvent.ToolCallStart { index: idx, id: c.id.clone(), name: c.name.clone() })
+        on_event(bloodharness.types.StreamEvent.ToolCallDelta { index: idx, arguments: c.arguments.clone() })
+        on_event(bloodharness.types.StreamEvent.ToolCallEnd { index: idx })
+        blocks.push(bloodharness.types.Block.ToolCall { id: c.id.clone(), name: c.name.clone(), arguments: c.arguments.clone() })
+        idx += 1
+    }
+    on_event(bloodharness.types.StreamEvent.Usage { usage: reply.usage.clone() })
+    let stop: bloodharness.types.StopReason = if reply.error is .Some(_) { .Error } else { reply.stop }
+    if reply.error is .Some(e) {
+        on_event(bloodharness.types.StreamEvent.Error { message: bloodharness.types.ProviderError.message(e), retryable: bloodharness.types.ProviderError.is_retryable(e), overflow: bloodharness.types.ProviderError.is_overflow(e) })
+    }
+    on_event(bloodharness.types.StreamEvent.Done { stop: stop })
+    bloodharness.types.ChatResult {
+        message: bloodharness.types.Message { role: .Assistant, content: blocks },
+        usage: reply.usage.clone(),
+        stop: stop,
+        response_id: "subagent-test",
+        error: reply.error.clone(),
+    }
+}
+
+priv fn tool_names(specs: Vec<bloodharness.types.ToolSpec>) -> str {
+    let names = Vec.new<str>()
+    for s in specs {
+        names.push(s.name.clone())
+    }
+    std.text.join(names, ",")
+}
+
+priv fn last_tool_result(ms: Vec<bloodharness.types.Message>) -> str {
+    let i = ms.len()
+    while i > 0 {
+        i -= 1
+        if ms.get_cloned(i) is .Some(m) {
+            if m.role == bloodharness.types.Role.Tool {
+                for r in m.tool_results() {
+                    return r.content.clone()
+                }
+            }
+        }
+    }
+    ""
+}
+
+priv layer SubagentProvider(parent_args: str, child_mode: str): bloodharness.provider.Provider {
+    let parent_index: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    let child_index: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    fn stream(req: bloodharness.types.ChatRequest, cancel: Option<std.tasks.CancelToken>, on_event: bloodharness.types.StreamEvent -> ()) -> bloodharness.types.ChatResult fails { bloodharness.types.ProviderError } {
+        let reply: bloodharness.provider.StubReply = if req.system == "sys" {
+            let i = parent_index.fetch_add(1u64, std.sync.Ordering.AcqRel)
+            if i == 0 {
+                bloodharness.provider.StubReply.tool_call("c1", "subagent", parent_args)
+            } else {
+                bloodharness.provider.StubReply.text("parent done")
+            }
+        } else {
+            let ci = child_index.fetch_add(1u64, std.sync.Ordering.AcqRel)
+            if child_mode == "spawn" && ci == 0 {
+                bloodharness.provider.StubReply.tool_call("cc1", "subagent", "{\"agent\":\"explore\",\"description\":\"nested\",\"prompt\":\"nested\"}")
+            } else if child_mode == "write" && ci == 0 {
+                bloodharness.provider.StubReply.tool_call("cw1", "write", "{\"path\":\"x.txt\",\"content\":\"nope\"}")
+            } else {
+                let names = tool_names(req.tools)
+                let last = last_tool_result(req.messages)
+                bloodharness.provider.StubReply.text("child:model=${req.model};tools=${names};last=${last}")
+            }
+        }
+        emit_reply(reply, req, on_event)?
+    }
+}
+
+priv fn parse_hooks(json: str) -> bloodharness.hooks.HooksConfig {
+    let v: Option<std.json.Value> = try { .Some(std.json.Value.parse(json)?) } catch {
+        std.json.Bad { .. } => .None,
+    }
+    bloodharness.hooks.parse_config(v)
+}
+
+test "subagent explore runs child loop with restricted tools" {
+    let args = "{\"agent\":\"explore\",\"description\":\"find x\",\"prompt\":\"find x\"}"
+    provide { SubagentProvider(args, "normal"), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks } {
+        let st = mem_state(options())
+        let events = Vec.new<bloodharness.agent.AgentEvent>()
+        let st2 = bloodharness.agent.run_turn(move st, "hi", { ev => events.push(ev.clone()) }, { _c => bloodharness.agent.Approval.Allow })
+        assert has_done(events, .Stop)
+        let r = first_tool_result(events) ?? ("", true)
+        assert !r.1
+        assert r.0.contains("child:model=mock;tools=read,grep,glob,ls")
+        assert r.0.contains("subagent explore:")
+        assert r.0.contains("turns")
+        assert st2.messages.len() == 4
+        assert st2.messages[3].text() == "parent done"
+    }
+}
+
+test "subagent depth limit blocks nested subagent" {
+    let args = "{\"agent\":\"explore\",\"description\":\"find x\",\"prompt\":\"find x\"}"
+    provide { SubagentProvider(args, "spawn"), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks } {
+        let st = mem_state(options())
+        let events = Vec.new<bloodharness.agent.AgentEvent>()
+        let _st2 = bloodharness.agent.run_turn(move st, "hi", { ev => events.push(ev.clone()) }, { _c => bloodharness.agent.Approval.Allow })
+        assert has_done(events, .Stop)
+        let r = first_tool_result(events) ?? ("", true)
+        assert !r.1
+        assert r.0.contains("subagent depth limit reached")
+        assert r.0.contains("child:model=mock")
+    }
+    let args2 = "{\"agent\":\"explore\",\"description\":\"find x\",\"prompt\":\"find x\"}"
+    provide { SubagentProvider(args2, "normal"), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks } {
+        let o = options()
+        o.subagent_depth = 1
+        let st = mem_state(o)
+        let events = Vec.new<bloodharness.agent.AgentEvent>()
+        let _st2 = bloodharness.agent.run_turn(move st, "hi", { ev => events.push(ev.clone()) }, { _c => bloodharness.agent.Approval.Allow })
+        let r = first_tool_result(events) ?? ("", false)
+        assert r.1
+        assert r.0.contains("subagent depth limit reached")
+    }
+}
+
+test "subagent model override custom agent permissions and errors" {
+    let reviewer = bloodharness.agents.parse_agent("reviewer", "/p/reviewer.md", "---\ndescription: Reviewer\nmodel: claude-sonnet-4-5\npermissions: read, grep\n---\nCustom reviewer prompt", false)
+    let args = "{\"agent\":\"reviewer\",\"description\":\"review\",\"prompt\":\"review it\"}"
+    provide { SubagentProvider(args, "normal"), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks } {
+        let o = options()
+        o.agents.push(reviewer.clone())
+        let st = mem_state(o)
+        let events = Vec.new<bloodharness.agent.AgentEvent>()
+        let _st2 = bloodharness.agent.run_turn(move st, "hi", { ev => events.push(ev.clone()) }, { _c => bloodharness.agent.Approval.Allow })
+        let r = first_tool_result(events) ?? ("", true)
+        assert !r.1
+        assert r.0.contains("child:model=claude-sonnet-4-5;tools=read,grep")
+        assert r.0.contains("subagent reviewer:")
+    }
+    let unknown = "{\"agent\":\"nope\",\"description\":\"x\",\"prompt\":\"y\"}"
+    provide { SubagentProvider(unknown, "normal"), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks } {
+        let st = mem_state(options())
+        let events = Vec.new<bloodharness.agent.AgentEvent>()
+        let _st2 = bloodharness.agent.run_turn(move st, "hi", { ev => events.push(ev.clone()) }, { _c => bloodharness.agent.Approval.Allow })
+        let r = first_tool_result(events) ?? ("", false)
+        assert r.1 && r.0.contains("unknown agent: nope")
+    }
+    let primary = bloodharness.agents.parse_agent("main", "/p/main.md", "---\ndescription: Main\nmode: primary\n---\nMain prompt", false)
+    let pargs = "{\"agent\":\"main\",\"description\":\"x\",\"prompt\":\"y\"}"
+    provide { SubagentProvider(pargs, "normal"), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks } {
+        let o = options()
+        o.agents.push(primary.clone())
+        let st = mem_state(o)
+        let events = Vec.new<bloodharness.agent.AgentEvent>()
+        let _st2 = bloodharness.agent.run_turn(move st, "hi", { ev => events.push(ev.clone()) }, { _c => bloodharness.agent.Approval.Allow })
+        let r = first_tool_result(events) ?? ("", false)
+        assert r.1 && r.0.contains("primary-mode")
+    }
+}
+
+test "subagent approval deny returns error without running child" {
+    let args = "{\"agent\":\"explore\",\"description\":\"find x\",\"prompt\":\"find x\"}"
+    provide { SubagentProvider(args, "normal"), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks } {
+        let st = mem_state(options())
+        let events = Vec.new<bloodharness.agent.AgentEvent>()
+        let approvals: u64 = 0
+        let _st2 = bloodharness.agent.run_turn(move st, "hi", { ev => events.push(ev.clone()) }, { _c => { approvals += 1; bloodharness.agent.Approval.Deny } })
+        assert approvals == 1
+        let r = first_tool_result(events) ?? ("", false)
+        assert r.1 && r.0 == "user denied subagent"
+    }
+}
+
+test "agent before_tool and after_tool hooks with real bash" {
+    let replies = Vec.new<bloodharness.provider.StubReply>()
+    replies.push(bloodharness.provider.StubReply.tool_call("c1", "read", "{\"path\":\"a.txt\"}"))
+    replies.push(bloodharness.provider.StubReply.tool_call("c2", "bash", "{\"command\":\"echo hi\"}"))
+    replies.push(bloodharness.provider.StubReply.text("done"))
+    provide { ScriptedProvider(replies, ""), std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        std.sys.Env.Test.set("PATH", "/usr/bin:/bin")
+        let t = std.r#test.TempDir.with_prefix("bh-agent-hooks")?
+        defer std.r#test.TempDir.close(move t)?
+        let dir = t.path()
+        std.sys.Fs.write(std.path.join(dir, "a.txt"), std.bytes.of_str("alpha\n"))?
+        let o = options()
+        o.cwd = dir.clone()
+        o.hooks = parse_hooks("{\"before_tool\":[{\"match\":\"bash\",\"command\":\"echo blocked >&2; exit 2\"}],\"after_tool\":[{\"match\":\"read\",\"command\":\"echo annotated\"}]}")
+        let st = mem_state(o)
+        let events = Vec.new<bloodharness.agent.AgentEvent>()
+        let _st2 = bloodharness.agent.run_turn(move st, "hi", { ev => events.push(ev.clone()) }, { _c => bloodharness.agent.Approval.Allow })
+        assert has_done(events, .Stop)
+        let r0 = tool_result_at(events, 0) ?? ("", true)
+        let r1 = tool_result_at(events, 1) ?? ("", false)
+        assert !r0.1
+        assert r0.0.contains("1\talpha")
+        assert r0.0.contains("annotated")
+        assert r1.1
+        assert r1.0 == "blocked"
+    }
+}
+
+test "before_prompt and on_compaction hooks run in agent" {
+    provide { ScriptedProvider(Vec.new(), "## Goal\nsummary"), std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        std.sys.Env.Test.set("PATH", "/usr/bin:/bin")
+        let t = std.r#test.TempDir.with_prefix("bh-agent-hooks2")?
+        defer std.r#test.TempDir.close(move t)?
+        let dir = t.path()
+        let o = options()
+        o.cwd = dir.clone()
+        o.hooks = parse_hooks("{\"before_prompt\":[{\"command\":\"echo nope >&2; exit 2\"}]}")
+        let st = mem_state(o)
+        let events = Vec.new<bloodharness.agent.AgentEvent>()
+        let st2 = bloodharness.agent.run_turn(move st, "hi", { ev => events.push(ev.clone()) }, { _c => bloodharness.agent.Approval.Allow })
+        assert has_done(events, .Error)
+        assert count_events(events, "error") == 1
+        assert st2.messages.len() == 0
+        let o2 = options()
+        o2.cwd = dir.clone()
+        o2.hooks = parse_hooks("{\"on_compaction\":[{\"command\":\"echo compacted >&2; exit 2\"}]}")
+        let s = bloodharness.session.create_in_memory(dir, "openai", "mock")
+        let st3 = bloodharness.agent.new_state(o2, s, long_messages())
+        let events2 = Vec.new<bloodharness.agent.AgentEvent>()
+        let _st4 = bloodharness.agent.compact(move st3, "", { ev => events2.push(ev.clone()) })
+        assert count_events(events2, "compaction") == 1
+        assert count_events(events2, "error") == 1
+    }
+}
+
+
+test "subagent restricted tools reject disallowed tool calls" {
+    let args = "{\"agent\":\"explore\",\"description\":\"find x\",\"prompt\":\"find x\"}"
+    provide { SubagentProvider(args, "write"), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks } {
+        let st = mem_state(options())
+        let events = Vec.new<bloodharness.agent.AgentEvent>()
+        let _st2 = bloodharness.agent.run_turn(move st, "hi", { ev => events.push(ev.clone()) }, { _c => bloodharness.agent.Approval.Allow })
+        assert has_done(events, .Stop)
+        let r = first_tool_result(events) ?? ("", true)
+        assert !r.1
+        assert r.0.contains("tool not enabled: write")
+        let exists = try { std.sys.Fs.exists("/work/x.txt")? } catch {
+            std.sys.IoError { .. } => false,
+        }
+        assert !exists
     }
 }

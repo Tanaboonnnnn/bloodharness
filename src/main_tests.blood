@@ -20,7 +20,7 @@ test "stats json reports overhead under 1200 tokens" {
         let out = std.sys.Stdio.Capture.stdout_text()?
         let v = std.json.Value.parse(out)?
         assert v.get("estimate")?.as_str() is .Some("chars/4")
-        assert v.get("tool_count")?.as_u64() is .Some(4)
+        assert v.get("tool_count")?.as_u64() is .Some(5)
         let overhead = v.get("overhead_tokens")?.as_u64() ?? 99999
         assert overhead > 0
         assert overhead <= 1200
@@ -57,7 +57,7 @@ test "stats json splits mcp tool tokens" {
         assert code == 0
         let out = std.sys.Stdio.Capture.stdout_text()?
         let v = std.json.Value.parse(out)?
-        assert v.get("tool_count")?.as_u64() is .Some(4)
+        assert v.get("tool_count")?.as_u64() is .Some(5)
         assert v.get("mcp_tool_count")?.as_u64() is .Some(1)
         let mcp_bytes = v.get("mcp_tools_bytes")?.as_u64() ?? 0
         let mcp_tokens = v.get("mcp_tools_tokens")?.as_u64() ?? 0
@@ -85,7 +85,7 @@ test "stats json splits skills catalog tokens" {
         let out = std.sys.Stdio.Capture.stdout_text()?
         let v = std.json.Value.parse(out)?
         assert v.get("skill_count")?.as_u64() is .Some(1)
-        assert v.get("tool_count")?.as_u64() is .Some(5)
+        assert v.get("tool_count")?.as_u64() is .Some(6)
         let skills_bytes = v.get("skills_bytes")?.as_u64() ?? 0
         let skills_tokens = v.get("skills_tokens")?.as_u64() ?? 0
         assert skills_bytes > 0
@@ -116,6 +116,47 @@ test "stats json with no-skills reports zero skills" {
         assert v.get("skill_count")?.as_u64() is .Some(0)
         assert v.get("skills_bytes")?.as_u64() is .Some(0)
         assert v.get("skills_tokens")?.as_u64() is .Some(0)
-        assert v.get("tool_count")?.as_u64() is .Some(4)
+        assert v.get("tool_count")?.as_u64() is .Some(5)
+    }
+}
+
+priv fn main_paths() -> bloodharness.config.Paths {
+    bloodharness.config.Paths {
+        config_dir: "/tmp/bh",
+        config_file: "/tmp/bh/config.json",
+        auth_file: "/tmp/bh/auth.json",
+        data_dir: "/tmp/bh-data",
+        sessions_dir: "/tmp/bh-data/sessions",
+    }
+}
+
+test "stats includes custom tools in tools and agents in prompt" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/cfg")
+        let _ = bloodharness.cmd_stats(cfg(), true)
+        let base = std.json.Value.parse(std.sys.Stdio.Capture.stdout_text()?)?
+        let base_tools = base.get("tools_bytes")?.as_u64() ?? 0
+        let base_prompt = base.get("prompt_bytes")?.as_u64() ?? 0
+        let file = bloodharness.config.FileConfig.empty()
+        file.tools = .Some(std.json.Value.parse("{\"deploy\":{\"description\":\"Deploy the app\",\"parameters\":{\"type\":\"object\",\"properties\":{\"env\":{\"type\":\"string\"}}},\"command\":[\"bash\",\"-c\",\"echo hi\"]}}")?)
+        let c = bloodharness.config.resolve(bloodharness.config.parse_args([]), file, main_paths(), "/work")
+        std.sys.Stdio.Capture.clear_stdout()
+        let _ = bloodharness.cmd_stats(c, true)
+        let with_tool = std.json.Value.parse(std.sys.Stdio.Capture.stdout_text()?)?
+        assert with_tool.get("tool_count")?.as_u64() is .Some(6)
+        let tool_bytes = with_tool.get("tools_bytes")?.as_u64() ?? 0
+        assert tool_bytes > base_tools
+        let _ = try { std.sys.Fs.make_dir_all("/work/.bloodharness/agents")?; true } catch {
+            std.sys.IoError { .. } => false,
+        }
+        let _ = try { std.sys.Fs.write("/work/.bloodharness/agents/reviewer.md", std.bytes.of_str("---\ndescription: Reviews diffs carefully\n---\nReview."))?; true } catch {
+            std.sys.IoError { .. } => false,
+        }
+        std.sys.Stdio.Capture.clear_stdout()
+        let _ = bloodharness.cmd_stats(cfg(), true)
+        let with_agent = std.json.Value.parse(std.sys.Stdio.Capture.stdout_text()?)?
+        let prompt_bytes = with_agent.get("prompt_bytes")?.as_u64() ?? 0
+        assert prompt_bytes > base_prompt
     }
 }

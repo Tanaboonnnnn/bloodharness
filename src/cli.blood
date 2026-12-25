@@ -287,6 +287,11 @@ pub fn cmd_print(cfg: bloodharness.config.Config, prompt: str) -> u8 needs { blo
     let options = bloodharness.repl.build_options(cfg, session.header.id)
     let messages = bloodharness.session.model_messages(session)
     let state = bloodharness.agent.new_state(options, session, messages)
+    let start_hook = bloodharness.hooks.run_event(cfg.hooks, "on_start", bloodharness.hooks.start_payload(cfg.cwd), cfg.cwd)
+    if start_hook.blocked {
+        std.sys.Stdio.eprintln("error: ${start_hook.message}")
+        return 1
+    }
     let plain = bloodharness.theme.plain()
     let final_text = ""
     let stop: Option<bloodharness.types.StopReason> = .None
@@ -333,6 +338,11 @@ pub fn cmd_exec(cfg: bloodharness.config.Config, prompt: str, json: bool) -> u8 
     let options = bloodharness.repl.build_options(cfg, session.header.id)
     let messages = bloodharness.session.model_messages(session)
     let state = bloodharness.agent.new_state(options, session, messages)
+    let start_hook = bloodharness.hooks.run_event(cfg.hooks, "on_start", bloodharness.hooks.start_payload(cfg.cwd), cfg.cwd)
+    if start_hook.blocked {
+        std.sys.Stdio.eprintln("error: ${start_hook.message}")
+        return 1
+    }
     let plain = bloodharness.theme.plain()
     let stop: Option<bloodharness.types.StopReason> = .None
     let wrote_text = false

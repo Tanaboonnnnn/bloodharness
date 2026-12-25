@@ -14,6 +14,7 @@ pub struct PromptParts {
     pub rules: str,
     pub mcp_instructions: str,
     pub skills: str,
+    pub agents: str,
     pub project_context: str,
     pub model: str,
     pub cwd: str,
@@ -56,6 +57,9 @@ pub fn tool_snippet(name: str) -> str {
     }
     if name == "skill" {
         return "Load a skill's full instructions."
+    }
+    if name == "subagent" {
+        return "Delegate a task to a subagent."
     }
     ""
 }
@@ -106,6 +110,9 @@ pub fn rules_section(enabled: Vec<str>) -> str {
     if has_tool(enabled, "ls") {
         lines.push("- ls lists a directory; use it to explore before reading.")
     }
+    if has_tool(enabled, "subagent") {
+        lines.push("- Use subagent to delegate a focused task; it returns one result.")
+    }
     lines.push("- Be concise. Show file paths clearly when working with files.")
     lines.push("</rules>")
     std.text.join(lines, "\n")
@@ -139,6 +146,46 @@ pub fn mcp_instructions_section(enabled: Vec<str>) -> str {
     std.text.join(lines, "\n")
 }
 
+fn cap_agent_description(desc: str) -> str {
+    let flat = std.text.replace(desc, "\n", " ")
+    let flat2 = std.text.replace(flat, "\r", " ")
+    let t = flat2.trim()
+    if t.len() <= 200 {
+        return t.clone()
+    }
+    let cut = t.floor_char_boundary(200)
+    "${t[..cut]}…"
+}
+
+pub fn agents_section(enabled: Vec<str>, agents: Vec<bloodharness.agents.AgentDef>) -> str {
+    if !has_tool(enabled, "subagent") {
+        return ""
+    }
+    let lines = Vec.new<str>()
+    let count: u64 = 0
+    for a in agents {
+        if a.mode != "subagent" {
+            continue
+        }
+        if count == 0 {
+            lines.push("<agents>")
+            lines.push("Use the subagent tool to delegate a task to one of these agents (pass agent, description, prompt):")
+        }
+        let desc = cap_agent_description(a.description)
+        if desc.is_empty() {
+            lines.push("- ${a.name}")
+        } else {
+            lines.push("- ${a.name}: ${desc}")
+        }
+        count += 1
+    }
+    if count == 0 {
+        return ""
+    }
+    lines.push("</agents>")
+    std.text.join(lines, "\n")
+}
+
 pub fn model_section(model: str, provider: str) -> str {
     "<model>\nYou are powered by the model ${model} (provider: ${provider}).\n</model>"
 }
@@ -147,17 +194,22 @@ pub fn cwd_section(cwd: str) -> str {
     "<cwd>\nCurrent working directory: ${cwd}\n</cwd>"
 }
 
-pub fn build_parts_with_skills(model: str, provider: str, cwd: str, enabled_tools: Vec<str>, project_context: str, skills_catalog: str) -> PromptParts {
+pub fn build_parts_with_agents(model: str, provider: str, cwd: str, enabled_tools: Vec<str>, project_context: str, skills_catalog: str, agents: Vec<bloodharness.agents.AgentDef>) -> PromptParts {
     PromptParts {
         preamble: PREAMBLE.clone(),
         tools: tools_section(enabled_tools),
         rules: rules_section(enabled_tools),
         mcp_instructions: mcp_instructions_section(enabled_tools),
         skills: skills_catalog.clone(),
+        agents: agents_section(enabled_tools, agents),
         project_context: project_context.clone(),
         model: model_section(model, provider),
         cwd: cwd_section(cwd),
     }
+}
+
+pub fn build_parts_with_skills(model: str, provider: str, cwd: str, enabled_tools: Vec<str>, project_context: str, skills_catalog: str) -> PromptParts {
+    build_parts_with_agents(model, provider, cwd, enabled_tools, project_context, skills_catalog, Vec.new())
 }
 
 pub fn build_parts(model: str, provider: str, cwd: str, enabled_tools: Vec<str>, project_context: str) -> PromptParts {
@@ -181,6 +233,9 @@ pub fn render(parts: PromptParts) -> str {
     if !parts.skills.is_empty() {
         out.push(parts.skills.clone())
     }
+    if !parts.agents.is_empty() {
+        out.push(parts.agents.clone())
+    }
     if !parts.project_context.is_empty() {
         out.push(parts.project_context.clone())
     }
@@ -193,12 +248,20 @@ pub fn render(parts: PromptParts) -> str {
     std.text.join(out, "\n\n")
 }
 
+pub fn build_with_agents(model: str, provider: str, cwd: str, enabled_tools: Vec<str>, project_context: str, skills_catalog: str, agents: Vec<bloodharness.agents.AgentDef>) -> str {
+    render(build_parts_with_agents(model, provider, cwd, enabled_tools, project_context, skills_catalog, agents))
+}
+
 pub fn build_with_skills(model: str, provider: str, cwd: str, enabled_tools: Vec<str>, project_context: str, skills_catalog: str) -> str {
-    render(build_parts_with_skills(model, provider, cwd, enabled_tools, project_context, skills_catalog))
+    build_with_agents(model, provider, cwd, enabled_tools, project_context, skills_catalog, Vec.new())
 }
 
 pub fn build(model: str, provider: str, cwd: str, enabled_tools: Vec<str>, project_context: str) -> str {
     build_with_skills(model, provider, cwd, enabled_tools, project_context, "")
+}
+
+pub fn base_prompt_with_agents(model: str, provider: str, cwd: str, enabled_tools: Vec<str>, skills_catalog: str, agents: Vec<bloodharness.agents.AgentDef>) -> str {
+    build_with_agents(model, provider, cwd, enabled_tools, "", skills_catalog, agents)
 }
 
 pub fn base_prompt_with_skills(model: str, provider: str, cwd: str, enabled_tools: Vec<str>, skills_catalog: str) -> str {

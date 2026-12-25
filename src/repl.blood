@@ -125,7 +125,8 @@ fn skill_catalog(cfg: bloodharness.config.Config) -> str needs { std.sys.Fs, std
     bloodharness.skills.catalog_section(skills)
 }
 
-// Adds the `skill` tool when at least one skill is advertised to the model.
+// Adds the `skill` tool when at least one skill is advertised to the model, and the
+// `subagent` tool (built-in general/explore agents are always available).
 fn effective_tools(cfg: bloodharness.config.Config, tools: Vec<str>) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
     let out = Vec.new<str>()
     for t in tools {
@@ -137,13 +138,17 @@ fn effective_tools(cfg: bloodharness.config.Config, tools: Vec<str>) -> Vec<str>
             out.push("skill")
         }
     }
+    if !contains_str(out, "subagent") {
+        out.push("subagent")
+    }
     out
 }
 
 fn system_prompt_for(cfg: bloodharness.config.Config, model: str, provider: str, tools: Vec<str>) -> str needs { std.sys.Fs, std.sys.Env } {
     let context = bloodharness.prompt.load_project_context(cfg.cwd, cfg.no_context_files)
     let catalog = skill_catalog(cfg)
-    bloodharness.prompt.build_with_skills(model, provider, cfg.cwd, tools, context, catalog)
+    let agents = bloodharness.agents.discover_with(cfg.cwd, cfg.agents.agents)
+    bloodharness.prompt.build_with_agents(model, provider, cfg.cwd, tools, context, catalog, agents)
 }
 
 // System prompt + tool specs are built once at startup and kept in AgentOptions (prefix
@@ -152,7 +157,8 @@ pub fn build_options(cfg: bloodharness.config.Config, session_id: str) -> bloodh
     let tools = effective_tools(cfg, cfg.tools)
     let context = bloodharness.prompt.load_project_context(cfg.cwd, cfg.no_context_files)
     let catalog = skill_catalog(cfg)
-    let system_prompt = bloodharness.prompt.build_with_skills(cfg.model, cfg.provider, cfg.cwd, tools, context, catalog)
+    let agents = bloodharness.agents.discover_with(cfg.cwd, cfg.agents.agents)
+    let system_prompt = bloodharness.prompt.build_with_agents(cfg.model, cfg.provider, cfg.cwd, tools, context, catalog, agents)
     let specs = bloodharness.tools.specs(tools)
     let kind = bloodharness.types.provider_from_name(cfg.provider) ?? .OpenAi
     let insecure = cfg.base_url.starts_with("http://") || cfg.base_url.contains("127.0.0.1") || cfg.base_url.contains("localhost")
@@ -172,6 +178,10 @@ pub fn build_options(cfg: bloodharness.config.Config, session_id: str) -> bloodh
         session_id: session_id.clone(),
         base_url: cfg.base_url.clone(),
         allow_insecure_http: insecure,
+        hooks: cfg.hooks.clone(),
+        custom_tools: cfg.custom_tools.tools.clone(),
+        agents: agents,
+        subagent_depth: 0,
     }
 }
 
@@ -393,6 +403,7 @@ fn help_text(custom: Vec<bloodharness.commands.Command>) -> str {
     lines.push("  /export [path]           export the session JSONL")
     lines.push("  /skills [id]             list skills or load a skill into the next prompt")
     lines.push("  /mcp [reload]            list MCP servers or reload them")
+    lines.push("  /agents [name]           list agents or show one agent's details")
     lines.push("  /init                    analyze the repo and write AGENTS.md")
     lines.push("  /review                  review the current git diff")
     lines.push("  /quit, /exit             exit")
@@ -621,6 +632,52 @@ fn handle_slash(move state: bloodharness.agent.AgentState, name: str, args: str,
         let _ = write_err("${bloodharness.theme.error_line(t, "unknown skill: ${id}")}\n")
         return SlashResult { state: state, quit: false }
     }
+    if name == "agents" {
+        let agents = bloodharness.agents.discover_with(cfg.cwd, cfg.agents.agents)
+        let sub = args.trim()
+        if sub.is_empty() || sub == "list" {
+            let lines = Vec.new<str>()
+            lines.push("agents (${agents.len()}):")
+            for a in agents {
+                let desc = if a.description.trim().is_empty() { "(no description)" } else { a.description.clone() }
+                let line = "  ${a.name}  ${a.mode}  ${desc}"
+                let flags = ""
+                if a.builtin {
+                    flags = "  [built-in]"
+                }
+                if !a.model.is_empty() {
+                    flags = "${flags}  model=${a.model}"
+                }
+                lines.push("${line}${flags}")
+            }
+            let _ = write_out("${std.text.join(lines, "\n")}\n")
+            return SlashResult { state: state, quit: false }
+        }
+        if bloodharness.agents.find(agents, sub) is .Some(a) {
+            let lines = Vec.new<str>()
+            lines.push("agent: ${a.name}")
+            lines.push("mode: ${a.mode}")
+            lines.push("description: ${a.description}")
+            if !a.model.is_empty() {
+                lines.push("model: ${a.model}")
+            }
+            if a.steps > 0 {
+                lines.push("steps: ${a.steps}")
+            }
+            if !a.allow.is_empty() {
+                lines.push("allow: ${std.text.join(a.allow, ", ")}")
+            }
+            if !a.deny.is_empty() {
+                lines.push("deny: ${std.text.join(a.deny, ", ")}")
+            }
+            lines.push("system prompt:")
+            lines.push(a.system_prompt.clone())
+            let _ = write_out("${std.text.join(lines, "\n")}\n")
+            return SlashResult { state: state, quit: false }
+        }
+        let _ = write_err("${bloodharness.theme.error_line(t, "unknown agent: ${sub}")}\n")
+        return SlashResult { state: state, quit: false }
+    }
     if name == "mcp" {
         let sub = args.trim()
         if sub == "reload" {
@@ -689,6 +746,11 @@ pub fn run(cfg: bloodharness.config.Config) -> u8 needs { bloodharness.provider.
     let options = build_options(cfg, session.header.id)
     let messages = bloodharness.session.model_messages(session)
     let state = bloodharness.agent.new_state(options, session, messages)
+    let start_hook = bloodharness.hooks.run_event(cfg.hooks, "on_start", bloodharness.hooks.start_payload(cfg.cwd), cfg.cwd)
+    if start_hook.blocked {
+        std.sys.Stdio.eprintln("${bloodharness.theme.error_line(t, start_hook.message)}")
+        return 1
+    }
     let width = terminal_width()
     let boxed = t.enabled
     let box_w = bloodharness.theme.box_width(width)

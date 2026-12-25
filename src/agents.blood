@@ -1,0 +1,554 @@
+// Markdown agent definitions for the subagent tool: discovery from
+// ~/.config/bloodharness/agents/<name>.md and <cwd>/.bloodharness/agents/<name>.md,
+// frontmatter (description, mode, model, permissions, steps), body as system prompt,
+// built-in `general` (all tools) and `explore` (read-only) agents, and tool filtering.
+
+namespace bloodharness.agents
+
+pub struct AgentDef {
+    pub name: str,
+    pub description: str,
+    pub mode: str,
+    pub model: str,
+    pub provider: str,
+    pub allow: Vec<str>,
+    pub deny: Vec<str>,
+    pub steps: u64,
+    pub system_prompt: str,
+    pub builtin: bool,
+    pub path: str,
+}
+
+pub fn builtin_agents() -> Vec<AgentDef> {
+    let out = Vec.new<AgentDef>()
+    out.push(AgentDef {
+        name: "general",
+        description: "General-purpose subagent with all tools for multi-step tasks.",
+        mode: "subagent",
+        model: "",
+        provider: "",
+        allow: Vec.new(),
+        deny: Vec.new(),
+        steps: 0,
+        system_prompt: "You are a general-purpose subagent. Complete the delegated task using the available tools and report a concise result.",
+        builtin: true,
+        path: "",
+    })
+    let explore_allow = Vec.new<str>()
+    explore_allow.push("read")
+    explore_allow.push("grep")
+    explore_allow.push("glob")
+    explore_allow.push("ls")
+    out.push(AgentDef {
+        name: "explore",
+        description: "Read-only exploration subagent for searching and reading code.",
+        mode: "subagent",
+        model: "",
+        provider: "",
+        allow: explore_allow,
+        deny: Vec.new(),
+        steps: 0,
+        system_prompt: "You are a read-only exploration subagent. Search and read files to answer the question; do not modify anything.",
+        builtin: true,
+        path: "",
+    })
+    out
+}
+
+fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    let text: Option<str> = try { .Some(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    text
+}
+
+fn list_dir_opt(path: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } {
+    let entries: Option<Vec<std.sys.DirEntry>> = try { .Some(std.sys.Fs.list(path)?) } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(list) = entries else {
+        return Vec.new()
+    }
+    list
+}
+
+fn unquote(v: str) -> str {
+    let t = v.trim()
+    if t.len() >= 2 {
+        if (t.starts_with("\"") && t.ends_with("\"")) || (t.starts_with("'") && t.ends_with("'")) {
+            return t[1..(t.len() - 1)].clone()
+        }
+    }
+    t.clone()
+}
+
+fn strip_brackets(s: str) -> str {
+    let t = s.trim()
+    if t.len() >= 2 && t.starts_with("[") && t.ends_with("]") {
+        return t[1..(t.len() - 1)].clone()
+    }
+    t.clone()
+}
+
+fn push_item(mut allow: Vec<str>, mut deny: Vec<str>, raw: str, default_deny: bool) {
+    let t = unquote(raw.trim())
+    if t.is_empty() {
+        return
+    }
+    if t.starts_with("!") {
+        let rest = t[1..].trim()
+        if !rest.is_empty() {
+            deny.push(rest.clone())
+        }
+        return
+    }
+    if t.starts_with("-") && t.len() > 1 {
+        let rest = t[1..].trim()
+        if !rest.is_empty() {
+            deny.push(rest.clone())
+        }
+        return
+    }
+    if default_deny {
+        deny.push(t)
+    } else {
+        allow.push(t)
+    }
+}
+
+fn parse_inline(s: str, mut allow: Vec<str>, mut deny: Vec<str>, default_deny: bool) {
+    let inner = strip_brackets(s)
+    for raw in inner.split(",") {
+        push_item(mut allow, mut deny, raw, default_deny)
+    }
+}
+
+// Parses `permissions:` as an inline list (`read, grep`, `[read, grep]`, `!bash`), a block
+// list (`- read`), or nested `allow:` / `deny:` lines. `!name` and `-name` are deny entries.
+pub fn parse_permissions(fm: str) -> (Vec<str>, Vec<str>) {
+    let allow = Vec.new<str>()
+    let deny = Vec.new<str>()
+    let lines = fm.lines()
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = lines[i].clone()
+        if line.starts_with(" ") || line.starts_with("\t") {
+            i += 1
+            continue
+        }
+        let colon: Option<u64> = try { .Some(line.find(":")?) } catch {
+            std.NotFound { .. } => .None,
+        }
+        let .Some(c) = colon else {
+            i += 1
+            continue
+        }
+        let key = line[..c].trim().clone()
+        if key != "permissions" {
+            i += 1
+            continue
+        }
+        let val = line[(c + 1)..].trim().clone()
+        if !val.is_empty() {
+            if val.starts_with("allow:") {
+                parse_inline(val[6..].trim(), mut allow, mut deny, false)
+            } else if val.starts_with("deny:") {
+                parse_inline(val[5..].trim(), mut allow, mut deny, true)
+            } else {
+                parse_inline(val, mut allow, mut deny, false)
+            }
+            i += 1
+            continue
+        }
+        let current_deny = false
+        let j = i + 1
+        while j < lines.len() {
+            let l = lines[j].clone()
+            if l.trim().is_empty() {
+                j += 1
+                continue
+            }
+            if !(l.starts_with(" ") || l.starts_with("\t")) {
+                break
+            }
+            let t = l.trim().clone()
+            if t.starts_with("- ") {
+                push_item(mut allow, mut deny, t[2..].trim(), current_deny)
+            } else if t.starts_with("allow:") {
+                current_deny = false
+                let rest = t[6..].trim().clone()
+                if !rest.is_empty() {
+                    parse_inline(rest, mut allow, mut deny, false)
+                }
+            } else if t.starts_with("deny:") {
+                current_deny = true
+                let rest = t[5..].trim().clone()
+                if !rest.is_empty() {
+                    parse_inline(rest, mut allow, mut deny, true)
+                }
+            } else {
+                push_item(mut allow, mut deny, t, current_deny)
+            }
+            j += 1
+        }
+        i = j
+    }
+    (allow, deny)
+}
+
+fn parse_steps(raw: str) -> u64 {
+    let t = raw.trim()
+    if t.is_empty() {
+        return 0
+    }
+    let parsed: Option<u64> = try { .Some(std.text.parse_u64(t)?) } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+    parsed ?? 0
+}
+
+fn split_model(raw: str) -> (str, str) {
+    let t = raw.trim()
+    if t.is_empty() {
+        return ("", "")
+    }
+    let slash: Option<u64> = try { .Some(t.find("/")?) } catch {
+        std.NotFound { .. } => .None,
+    }
+    if slash is .Some(i) {
+        let provider = t[..i].trim().clone()
+        let model = t[(i + 1)..].trim().clone()
+        return (provider, model)
+    }
+    ("", t.clone())
+}
+
+pub fn parse_agent(name: str, path: str, text: str, builtin: bool) -> AgentDef {
+    let (fm, body) = bloodharness.skills.split_frontmatter(text)
+    let fields = bloodharness.skills.parse_frontmatter(fm)
+    let description = bloodharness.skills.fm_get(fields, "description") ?? ""
+    let mode_raw = std.text.lower((bloodharness.skills.fm_get(fields, "mode") ?? "subagent").trim())
+    let mode = if mode_raw == "primary" { "primary" } else { "subagent" }
+    let model_raw = (bloodharness.skills.fm_get(fields, "model") ?? "").trim()
+    let (provider, model) = split_model(model_raw)
+    let steps = parse_steps(bloodharness.skills.fm_get(fields, "steps") ?? "")
+    let name_override = (bloodharness.skills.fm_get(fields, "name") ?? "").trim()
+    let final_name = if name_override.is_empty() { name.clone() } else { name_override.clone() }
+    let (allow, deny) = parse_permissions(fm)
+    let prompt = body.trim().clone()
+    let system_prompt = if prompt.is_empty() {
+        "You are the ${final_name} subagent. Complete the delegated task and report a concise result.".clone()
+    } else {
+        prompt
+    }
+    AgentDef {
+        name: final_name,
+        description: description,
+        mode: mode,
+        model: model,
+        provider: provider,
+        allow: allow,
+        deny: deny,
+        steps: steps,
+        system_prompt: system_prompt,
+        builtin: builtin,
+        path: path.clone(),
+    }
+}
+
+fn upsert(mut out: Vec<AgentDef>, agent: AgentDef) {
+    let i: u64 = 0
+    while i < out.len() {
+        if out[i].name == agent.name {
+            out[i] = agent.clone()
+            return
+        }
+        i += 1
+    }
+    out.push(agent.clone())
+}
+
+fn sort_agents(mut out: Vec<AgentDef>) {
+    let i: u64 = 1
+    while i < out.len() {
+        let cur = out[i].clone()
+        let j = i
+        while j > 0 && std.text.cmp(out[j - 1].name, cur.name) == .Greater {
+            out[j] = out[j - 1].clone()
+            j -= 1
+        }
+        out[j] = cur
+        i += 1
+    }
+}
+
+pub struct AgentsConfig {
+    pub agents: Vec<AgentDef>,
+    pub errors: Vec<str>,
+}
+
+pub fn AgentsConfig.empty() -> AgentsConfig {
+    AgentsConfig { agents: Vec.new(), errors: Vec.new() }
+}
+
+fn json_field(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    try { .Some(v.get(key)?) } catch {
+        std.NotFound { .. } => .None,
+    }
+}
+
+fn json_str_field(v: std.json.Value, key: str) -> Option<str> {
+    if json_field(v, key) is .Some(x) {
+        return x.as_str()
+    }
+    .None
+}
+
+fn json_u64_field(v: std.json.Value, key: str) -> Option<u64> {
+    if json_field(v, key) is .Some(x) {
+        return x.as_u64()
+    }
+    .None
+}
+
+fn parse_json_list(v: std.json.Value, mut allow: Vec<str>, mut deny: Vec<str>, default_deny: bool) {
+    if v is .List { items } {
+        let i: u64 = 0
+        while i < items.len() {
+            if items[i].as_str() is .Some(item) {
+                push_item(mut allow, mut deny, item, default_deny)
+            }
+            i += 1
+        }
+    } else if v.as_str() is .Some(single) {
+        parse_inline(single, mut allow, mut deny, default_deny)
+    }
+}
+
+fn parse_json_permissions(v: std.json.Value, mut allow: Vec<str>, mut deny: Vec<str>) {
+    if v is .Object { keys, values } {
+        let i: u64 = 0
+        while i < keys.len() {
+            let key = keys[i].clone()
+            if key == "allow" {
+                parse_json_list(values[i], mut allow, mut deny, false)
+            } else if key == "deny" {
+                parse_json_list(values[i], mut allow, mut deny, true)
+            }
+            i += 1
+        }
+    } else {
+        parse_json_list(v, mut allow, mut deny, false)
+    }
+}
+
+// Parses config `agents: { <name>: { description, mode, model, permissions, steps, prompt } }`.
+pub fn parse_config(value: Option<std.json.Value>) -> AgentsConfig {
+    let cfg = AgentsConfig.empty()
+    let .Some(v) = value else {
+        return cfg
+    }
+    if v.is_null() {
+        return cfg
+    }
+    if !v.is_object() {
+        cfg.errors.push("agents must be an object")
+        return cfg
+    }
+    let errors = Vec.new<str>()
+    if v is .Object { keys, values } {
+        let i: u64 = 0
+        while i < keys.len() {
+            let name = keys[i].trim().clone()
+            let val = values[i]
+            if name.is_empty() {
+                errors.push("agent name must not be empty")
+                i += 1
+                continue
+            }
+            if !val.is_object() {
+                errors.push("agents.${name} must be an object")
+                i += 1
+                continue
+            }
+            let description = json_str_field(val, "description") ?? ""
+            let mode_raw = std.text.lower((json_str_field(val, "mode") ?? "subagent").trim())
+            let mode = if mode_raw == "primary" { "primary" } else { "subagent" }
+            let model_raw = (json_str_field(val, "model") ?? "").trim()
+            let (provider, model) = split_model(model_raw)
+            let steps = json_u64_field(val, "steps") ?? 0
+            let allow = Vec.new<str>()
+            let deny = Vec.new<str>()
+            if json_field(val, "permissions") is .Some(p) {
+                parse_json_permissions(p, mut allow, mut deny)
+            }
+            let prompt_raw = json_str_field(val, "prompt") ?? json_str_field(val, "system") ?? ""
+            let prompt = prompt_raw.trim().clone()
+            let system_prompt = if prompt.is_empty() {
+                "You are the ${name} subagent. Complete the delegated task and report a concise result.".clone()
+            } else {
+                prompt
+            }
+            cfg.agents.push(AgentDef {
+                name: name,
+                description: description,
+                mode: mode,
+                model: model,
+                provider: provider,
+                allow: allow,
+                deny: deny,
+                steps: steps,
+                system_prompt: system_prompt,
+                builtin: false,
+                path: "",
+            })
+            i += 1
+        }
+    }
+    cfg.errors = errors
+    cfg
+}
+
+pub fn agent_dirs(cwd: str) -> Vec<str> needs { std.sys.Env } {
+    let dirs = Vec.new<str>()
+    dirs.push(std.path.join(bloodharness.skills.config_dir(), "agents"))
+    dirs.push(std.path.join(std.path.join(cwd, ".bloodharness"), "agents"))
+    dirs
+}
+
+pub fn discover_with(cwd: str, extra: Vec<AgentDef>) -> Vec<AgentDef> needs { std.sys.Fs, std.sys.Env } {
+    let out = builtin_agents()
+    for a in extra {
+        upsert(mut out, a)
+    }
+    for dir in agent_dirs(cwd) {
+        for e in list_dir_opt(dir) {
+            if e.kind is std.sys.FileKind.File && !e.name.starts_with(".") && e.name.ends_with(".md") {
+                let stem = e.name[..(e.name.len() - 3)].clone()
+                let path = std.path.join(dir, e.name)
+                if read_text_opt(path) is .Some(text) {
+                    let agent = parse_agent(stem, path, text, false)
+                    upsert(mut out, agent)
+                }
+            }
+        }
+    }
+    sort_agents(mut out)
+    out
+}
+
+pub fn discover(cwd: str) -> Vec<AgentDef> needs { std.sys.Fs, std.sys.Env } {
+    discover_with(cwd, Vec.new())
+}
+
+pub fn find(agents: Vec<AgentDef>, name: str) -> Option<AgentDef> {
+    for a in agents {
+        if a.name == name {
+            return .Some(a.clone())
+        }
+    }
+    .None
+}
+
+pub fn subagent_agents(agents: Vec<AgentDef>) -> Vec<AgentDef> {
+    let out = Vec.new<AgentDef>()
+    for a in agents {
+        if a.mode == "subagent" {
+            out.push(a.clone())
+        }
+    }
+    out
+}
+
+pub fn tool_allowed(agent: AgentDef, name: str) -> bool {
+    for d in agent.deny {
+        if bloodharness.hooks.match_tool(d, name) {
+            return false
+        }
+    }
+    if agent.allow.is_empty() {
+        return true
+    }
+    for a in agent.allow {
+        if bloodharness.hooks.match_tool(a, name) {
+            return true
+        }
+    }
+    false
+}
+
+fn contains_str(items: Vec<str>, needle: str) -> bool {
+    for item in items {
+        if item == needle {
+            return true
+        }
+    }
+    false
+}
+
+fn entry_tool_name(entry: str) -> str {
+    if bloodharness.mcp.is_instructions_entry(entry) {
+        return ""
+    }
+    if bloodharness.mcp.is_tool_name(entry) {
+        let idx: Option<u64> = try { .Some(entry.find(bloodharness.mcp.ENTRY_SEP)?) } catch {
+            std.NotFound { .. } => .None,
+        }
+        if idx is .Some(i) {
+            return entry[..i].clone()
+        }
+        return entry.clone()
+    }
+    if bloodharness.tools.is_custom_entry(entry) {
+        if bloodharness.tools.parse_custom_entry(entry) is .Some(spec) {
+            return spec.name.clone()
+        }
+        return ""
+    }
+    entry.clone()
+}
+
+// Filters the parent's enabled tool entries for a child agent: removes `subagent` (depth
+// limit), applies the agent's deny/allow patterns, and adds allowed built-in tools even when
+// the parent did not enable them (so `explore` always gets read/grep/glob/ls).
+pub fn filter_tools(agent: AgentDef, parent_entries: Vec<str>) -> Vec<str> {
+    let out = Vec.new<str>()
+    let names = Vec.new<str>()
+    for entry in parent_entries {
+        let name = entry_tool_name(entry)
+        if name.is_empty() || name == "subagent" {
+            continue
+        }
+        if !tool_allowed(agent, name) {
+            continue
+        }
+        if contains_str(names, name) {
+            continue
+        }
+        names.push(name.clone())
+        out.push(entry.clone())
+    }
+    if !agent.allow.is_empty() {
+        let builtins = bloodharness.tools.all_tools()
+        for b in builtins {
+            if b == "subagent" {
+                continue
+            }
+            if !tool_allowed(agent, b) {
+                continue
+            }
+            if contains_str(names, b) {
+                continue
+            }
+            names.push(b.clone())
+            out.push(b.clone())
+        }
+        if tool_allowed(agent, "skill") && !contains_str(names, "skill") {
+            names.push("skill")
+            out.push("skill")
+        }
+    }
+    out
+}

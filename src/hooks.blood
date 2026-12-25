@@ -1,0 +1,535 @@
+// Shell-command hooks: config parsing (hooks: { before_tool, after_tool, before_prompt,
+// on_start, on_compaction }), tool-name matching (regex or glob), env/stdin payloads,
+// process capture with a timeout, and exit-code semantics (0 pass, 2 block with stderr).
+// Hooks run via bash -c in the project cwd with BLOODHOOK_EVENT, BLOODHOOK_TOOL and
+// BLOODHOOK_ARGS in the environment and the JSON payload on stdin.
+
+namespace bloodharness.hooks
+
+pub const DEFAULT_TIMEOUT_MS: u64 = 5000
+
+pub struct Hook {
+    pub event: str,
+    pub pattern: str,
+    pub command: str,
+    pub timeout_ms: u64,
+}
+
+pub struct HooksConfig {
+    pub before_tool: Vec<Hook>,
+    pub after_tool: Vec<Hook>,
+    pub before_prompt: Vec<Hook>,
+    pub on_start: Vec<Hook>,
+    pub on_compaction: Vec<Hook>,
+    pub errors: Vec<str>,
+}
+
+pub fn HooksConfig.empty() -> HooksConfig {
+    HooksConfig {
+        before_tool: Vec.new(),
+        after_tool: Vec.new(),
+        before_prompt: Vec.new(),
+        on_start: Vec.new(),
+        on_compaction: Vec.new(),
+        errors: Vec.new(),
+    }
+}
+
+pub struct CaptureResult {
+    pub exit_code: i64,
+    pub stdout: str,
+    pub stderr: str,
+    pub timed_out: bool,
+    pub spawn_error: str,
+}
+
+pub fn CaptureResult.ok(stdout: str) -> CaptureResult {
+    CaptureResult { exit_code: 0, stdout: stdout.clone(), stderr: "", timed_out: false, spawn_error: "" }
+}
+
+pub fn CaptureResult.code(code: i64, stdout: str, stderr: str) -> CaptureResult {
+    CaptureResult { exit_code: code, stdout: stdout.clone(), stderr: stderr.clone(), timed_out: false, spawn_error: "" }
+}
+
+pub struct HookOutcome {
+    pub blocked: bool,
+    pub message: str,
+    pub annotation: str,
+    pub timed_out: bool,
+}
+
+pub fn HookOutcome.pass() -> HookOutcome {
+    HookOutcome { blocked: false, message: "", annotation: "", timed_out: false }
+}
+
+fn json_field(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    try { .Some(v.get(key)?) } catch {
+        std.NotFound { .. } => .None,
+    }
+}
+
+fn json_str_field(v: std.json.Value, key: str) -> Option<str> {
+    if json_field(v, key) is .Some(x) {
+        return x.as_str()
+    }
+    .None
+}
+
+fn json_u64_field(v: std.json.Value, key: str) -> Option<u64> {
+    if json_field(v, key) is .Some(x) {
+        return x.as_u64()
+    }
+    .None
+}
+
+fn json_bool_field(v: std.json.Value, key: str) -> Option<bool> {
+    if json_field(v, key) is .Some(x) {
+        return x.as_bool()
+    }
+    .None
+}
+
+fn parse_hook(event: str, v: std.json.Value, mut errors: Vec<str>) -> Option<Hook> {
+    if v is .Str { value } {
+        if value.trim().is_empty() {
+            errors.push("hooks.${event} command must not be empty")
+            return .None
+        }
+        return .Some(Hook { event: event.clone(), pattern: "*", command: value.clone(), timeout_ms: DEFAULT_TIMEOUT_MS })
+    }
+    if !v.is_object() {
+        errors.push("hooks.${event} entries must be objects or command strings")
+        return .None
+    }
+    if json_bool_field(v, "disabled") ?? false {
+        return .None
+    }
+    let command = json_str_field(v, "command") ?? ""
+    if command.trim().is_empty() {
+        errors.push("hooks.${event} entry is missing command")
+        return .None
+    }
+    let pattern = json_str_field(v, "match") ?? "*"
+    let timeout_ms = json_u64_field(v, "timeout_ms") ?? 0
+    let timeout = if timeout_ms > 0 { timeout_ms } else { DEFAULT_TIMEOUT_MS }
+    .Some(Hook { event: event.clone(), pattern: pattern, command: command, timeout_ms: timeout })
+}
+
+fn parse_event_list(event: str, v: std.json.Value, mut errors: Vec<str>) -> Vec<Hook> {
+    let out = Vec.new<Hook>()
+    if v.is_null() {
+        return out
+    }
+    if v is .List { items } {
+        let i: u64 = 0
+        while i < items.len() {
+            if parse_hook(event, items[i], mut errors) is .Some(h) {
+                out.push(h)
+            }
+            i += 1
+        }
+        return out
+    }
+    if parse_hook(event, v, mut errors) is .Some(h) {
+        out.push(h)
+    }
+    out
+}
+
+pub fn parse_config(value: Option<std.json.Value>) -> HooksConfig {
+    let cfg = HooksConfig.empty()
+    let .Some(v) = value else {
+        return cfg
+    }
+    if v.is_null() {
+        return cfg
+    }
+    if !v.is_object() {
+        cfg.errors.push("hooks must be an object")
+        return cfg
+    }
+    let errors = Vec.new<str>()
+    if v is .Object { keys, values } {
+        let i: u64 = 0
+        while i < keys.len() {
+            let key = keys[i].clone()
+            let val = values[i]
+            if key == "before_tool" || key == "beforeTool" {
+                cfg.before_tool = parse_event_list("before_tool", val, mut errors)
+            } else if key == "after_tool" || key == "afterTool" {
+                cfg.after_tool = parse_event_list("after_tool", val, mut errors)
+            } else if key == "before_prompt" || key == "beforePrompt" {
+                cfg.before_prompt = parse_event_list("before_prompt", val, mut errors)
+            } else if key == "on_start" || key == "onStart" {
+                cfg.on_start = parse_event_list("on_start", val, mut errors)
+            } else if key == "on_compaction" || key == "onCompaction" {
+                cfg.on_compaction = parse_event_list("on_compaction", val, mut errors)
+            } else {
+                errors.push("unknown hook event: ${key}")
+            }
+            i += 1
+        }
+    }
+    cfg.errors = errors
+    cfg
+}
+
+pub fn hooks_for(cfg: HooksConfig, event: str) -> Vec<Hook> {
+    if event == "before_tool" {
+        return cfg.before_tool.clone()
+    }
+    if event == "after_tool" {
+        return cfg.after_tool.clone()
+    }
+    if event == "before_prompt" {
+        return cfg.before_prompt.clone()
+    }
+    if event == "on_start" {
+        return cfg.on_start.clone()
+    }
+    if event == "on_compaction" {
+        return cfg.on_compaction.clone()
+    }
+    Vec.new()
+}
+
+pub fn has_hooks(cfg: HooksConfig) -> bool {
+    !cfg.before_tool.is_empty() || !cfg.after_tool.is_empty() || !cfg.before_prompt.is_empty() || !cfg.on_start.is_empty() || !cfg.on_compaction.is_empty()
+}
+
+fn glob_to_regex(pattern: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let bytes: [u8] = pattern
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b == 42u8 {
+            out.push_str(".*")
+        } else if b == 63u8 {
+            out.push_str(".")
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    std.bytes.Bytes.to_str(out) ?? pattern.clone()
+}
+
+fn regex_matches(pattern: str, text: str) -> bool {
+    let matcher: Option<regex.Matcher> = try { .Some(regex.Matcher.compile(pattern, regex.CompileOptions {})?) } catch {
+        regex.Refused { .. } => .None,
+    }
+    let .Some(m) = matcher else {
+        return false
+    }
+    regex.is_match(m, text)
+}
+
+// Matches a tool name against a pattern that may be a regex or a glob (or a mix such as
+// "bash|write|edit|mcp__*"). Empty and "*" match everything.
+pub fn match_tool(pattern: str, tool: str) -> bool {
+    let p = pattern.trim()
+    if p.is_empty() || p == "*" {
+        return true
+    }
+    if regex_matches(glob_to_regex(p), tool) {
+        return true
+    }
+    if regex_matches(p, tool) {
+        return true
+    }
+    p == tool
+}
+
+fn json_string(s: str) -> str {
+    std.json.encode(s)
+}
+
+pub fn tool_payload(event: str, tool: str, args_json: str) -> str {
+    let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(args_json)?) } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let args_val = if parsed is .Some(v) { std.json.encode(v) } else { json_string(args_json) }
+    "{\"event\":${json_string(event)},\"tool\":${json_string(tool)},\"arguments\":${args_val}}"
+}
+
+pub fn start_payload(cwd: str) -> str {
+    "{\"event\":\"on_start\",\"cwd\":${json_string(cwd)}}"
+}
+
+pub fn prompt_payload(prompt: str) -> str {
+    "{\"event\":\"before_prompt\",\"prompt\":${json_string(prompt)}}"
+}
+
+pub fn compaction_payload(tokens_before: u64, tokens_after: u64, summary: str) -> str {
+    "{\"event\":\"on_compaction\",\"tokens_before\":${tokens_before},\"tokens_after\":${tokens_after},\"summary\":${json_string(summary)}}"
+}
+
+fn set_env_entry(mut entries: Vec<(str, str)>, key: str, value: str) {
+    let found = false
+    let i: u64 = 0
+    while i < entries.len() {
+        if entries[i].0 == key {
+            entries[i].1 = value.clone()
+            found = true
+        }
+        i += 1
+    }
+    if !found {
+        entries.push((key.clone(), value.clone()))
+    }
+}
+
+fn hook_env(event: str, tool: str, args: str) -> Vec<str> needs { std.sys.Env } {
+    let entries = Vec.new<(str, str)>()
+    for pair in std.sys.Env.vars() {
+        entries.push((pair.0.clone(), pair.1.clone()))
+    }
+    set_env_entry(mut entries, "BLOODHOOK_EVENT", event)
+    set_env_entry(mut entries, "BLOODHOOK_TOOL", tool)
+    set_env_entry(mut entries, "BLOODHOOK_ARGS", args)
+    let out = Vec.new<str>()
+    for pair in entries {
+        out.push("${pair.0}=${pair.1}")
+    }
+    out
+}
+
+fn drain_stream(mut child: std.sys.IoChild, mut buf: std.bytes.Bytes, is_stdout: bool) {
+    let again = true
+    while again {
+        again = false
+        let n: Option<u64> = if is_stdout {
+            try { .Some(std.sys.IoChild.read_stdout_within(mut child, mut buf, 0)?) } catch {
+                std.sys.IoError { .. } => .None,
+            }
+        } else {
+            try { .Some(std.sys.IoChild.read_stderr_within(mut child, mut buf, 0)?) } catch {
+                std.sys.IoError { .. } => .None,
+            }
+        }
+        if n is .Some(k) && k > 0 {
+            again = true
+        }
+    }
+}
+
+// Runs argv with piped stdio, writes stdin_text, waits up to timeout_ms and captures
+// stdout/stderr. A timed-out child is aborted; spawn failures are reported in spawn_error.
+pub fn run_capture(argv: Vec<str>, cwd: str, env_entries: Vec<str>, stdin_text: str, timeout_ms: u64) -> CaptureResult needs { std.sys.Process } {
+    if argv.is_empty() {
+        return CaptureResult { exit_code: -1, stdout: "", stderr: "", timed_out: false, spawn_error: "empty command" }
+    }
+    if !std.sys.allows_native_spawn() {
+        return CaptureResult { exit_code: -1, stdout: "", stderr: "", timed_out: false, spawn_error: "native process spawn is not available" }
+    }
+    let cmd = std.sys.argv_command(argv)
+    if !cwd.is_empty() {
+        std.sys.in_dir(mut cmd, cwd)
+    }
+    if !env_entries.is_empty() {
+        cmd.env = .Some(env_entries.clone())
+    }
+    let budget_ms = if timeout_ms == 0 { DEFAULT_TIMEOUT_MS } else { timeout_ms }
+    let timeout_ns = budget_ms * 1_000_000
+    std.sys.timeout(mut cmd, timeout_ns + 1_000_000_000)
+    let spawned: Option<std.sys.IoChild> = try { .Some(std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?) } catch {
+        std.sys.IoError { kind, .. } => return CaptureResult { exit_code: -1, stdout: "", stderr: "", timed_out: false, spawn_error: kind.message() },
+    }
+    let .Some(child) = spawned else {
+        return CaptureResult { exit_code: -1, stdout: "", stderr: "", timed_out: false, spawn_error: "could not spawn process" }
+    }
+    if !stdin_text.is_empty() {
+        let _wrote = try { std.sys.IoChild.write_all(mut child, std.bytes.of_str(stdin_text))?; true } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+    std.sys.IoChild.close_stdin(mut child)
+    let timed_out = false
+    let io_err = ""
+    let exited: Option<std.sys.Exit> = .None
+    try {
+        exited = child.wait_within(timeout_ns)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == .TimedOut {
+                timed_out = true
+            } else {
+                io_err = kind.message()
+            }
+        },
+    }
+    if !io_err.is_empty() {
+        std.sys.IoChild.abort(move child)
+        return CaptureResult { exit_code: -1, stdout: "", stderr: "", timed_out: false, spawn_error: io_err }
+    }
+    if exited is .None {
+        timed_out = true
+    }
+    if timed_out {
+        let out_buf = std.bytes.Bytes.new()
+        let err_buf = std.bytes.Bytes.new()
+        drain_stream(mut child, mut out_buf, true)
+        drain_stream(mut child, mut err_buf, false)
+        let out_text = std.bytes.Bytes.to_str(out_buf) ?? std.text.from_utf8_lossy(out_buf.view_of())
+        let err_text = std.bytes.Bytes.to_str(err_buf) ?? std.text.from_utf8_lossy(err_buf.view_of())
+        std.sys.IoChild.abort(move child)
+        return CaptureResult { exit_code: -1, stdout: out_text, stderr: err_text, timed_out: true, spawn_error: "" }
+    }
+    let closed: Option<std.sys.Output> = try { .Some(std.sys.IoChild.close(move child)?) } catch {
+        std.sys.IoError { kind, .. } => return CaptureResult { exit_code: -1, stdout: "", stderr: "", timed_out: false, spawn_error: kind.message() },
+    }
+    let .Some(out) = closed else {
+        return CaptureResult { exit_code: -1, stdout: "", stderr: "", timed_out: false, spawn_error: "could not collect output" }
+    }
+    let code: i64 = match out.status {
+        .Code { code } => code.to_i64(),
+        .Signal { number } => -number.to_i64(),
+        .Unknown => -1,
+    }
+    CaptureResult { exit_code: code, stdout: out.stdout.clone(), stderr: out.stderr.clone(), timed_out: out.timed_out, spawn_error: "" }
+}
+
+pub fn run_command_with(command: str, cwd: str, env_entries: Vec<str>, stdin_text: str, timeout_ms: u64, exec: (str, str, Vec<str>, str, u64) -> CaptureResult) -> CaptureResult {
+    exec(command, cwd, env_entries, stdin_text, timeout_ms)
+}
+
+pub fn run_command(command: str, cwd: str, env_entries: Vec<str>, stdin_text: str, timeout_ms: u64) -> CaptureResult needs { std.sys.Process } {
+    let argv = Vec.new<str>()
+    argv.push("bash")
+    argv.push("-c")
+    argv.push(command.clone())
+    run_capture(argv, cwd, env_entries, stdin_text, timeout_ms)
+}
+
+fn trim_newlines(s: str) -> str {
+    let end = s.len()
+    while end > 0 {
+        let b = s.byte(end - 1)
+        if b == 10 || b == 13 {
+            end -= 1
+        } else {
+            break
+        }
+    }
+    s[..end].clone()
+}
+
+fn run_hook_with(hook: Hook, event: str, tool: str, args: str, payload: str, cwd: str, exec: (str, str, Vec<str>, str, u64) -> CaptureResult) -> CaptureResult needs { std.sys.Env } {
+    let env = hook_env(event, tool, args)
+    let input = "${payload}\n"
+    exec(hook.command.clone(), cwd, env, input, hook.timeout_ms)
+}
+
+pub fn run_before_tool_with(cfg: HooksConfig, tool: str, args_json: str, cwd: str, exec: (str, str, Vec<str>, str, u64) -> CaptureResult) -> HookOutcome needs { std.sys.Env } {
+    let outcome = HookOutcome.pass()
+    if cfg.before_tool.is_empty() {
+        return outcome
+    }
+    let payload = tool_payload("before_tool", tool, args_json)
+    for hook in cfg.before_tool {
+        if !match_tool(hook.pattern, tool) {
+            continue
+        }
+        let res = run_hook_with(hook, "before_tool", tool, args_json, payload, cwd, exec)
+        if res.timed_out {
+            outcome.timed_out = true
+            continue
+        }
+        if !res.spawn_error.is_empty() {
+            continue
+        }
+        if res.exit_code == 2 {
+            let msg = trim_newlines(res.stderr)
+            outcome.blocked = true
+            outcome.message = if msg.is_empty() { "blocked by before_tool hook" } else { msg }
+            return outcome
+        }
+    }
+    outcome
+}
+
+pub fn run_before_tool(cfg: HooksConfig, tool: str, args_json: str, cwd: str) -> HookOutcome needs { std.sys.Process, std.sys.Env } {
+    run_before_tool_with(cfg, tool, args_json, cwd, { (c: str, wd: str, env: Vec<str>, input: str, t: u64) -> CaptureResult => run_command(c, wd, env, input, t) })
+}
+
+pub fn run_after_tool_with(cfg: HooksConfig, tool: str, args_json: str, cwd: str, exec: (str, str, Vec<str>, str, u64) -> CaptureResult) -> HookOutcome needs { std.sys.Env } {
+    let outcome = HookOutcome.pass()
+    if cfg.after_tool.is_empty() {
+        return outcome
+    }
+    let payload = tool_payload("after_tool", tool, args_json)
+    let parts = Vec.new<str>()
+    for hook in cfg.after_tool {
+        if !match_tool(hook.pattern, tool) {
+            continue
+        }
+        let res = run_hook_with(hook, "after_tool", tool, args_json, payload, cwd, exec)
+        if res.timed_out {
+            outcome.timed_out = true
+            continue
+        }
+        if !res.spawn_error.is_empty() {
+            continue
+        }
+        if res.exit_code == 2 {
+            let msg = trim_newlines(res.stderr)
+            outcome.blocked = true
+            outcome.message = if msg.is_empty() { "blocked by after_tool hook" } else { msg }
+            return outcome
+        }
+        if res.exit_code == 0 {
+            let text = trim_newlines(res.stdout)
+            if !text.is_empty() {
+                parts.push(text)
+            }
+        }
+    }
+    if !parts.is_empty() {
+        outcome.annotation = std.text.join(parts, "\n")
+    }
+    outcome
+}
+
+pub fn run_after_tool(cfg: HooksConfig, tool: str, args_json: str, cwd: str) -> HookOutcome needs { std.sys.Process, std.sys.Env } {
+    run_after_tool_with(cfg, tool, args_json, cwd, { (c: str, wd: str, env: Vec<str>, input: str, t: u64) -> CaptureResult => run_command(c, wd, env, input, t) })
+}
+
+pub fn run_event_with(cfg: HooksConfig, event: str, payload: str, cwd: str, exec: (str, str, Vec<str>, str, u64) -> CaptureResult) -> HookOutcome needs { std.sys.Env } {
+    let outcome = HookOutcome.pass()
+    let hooks = hooks_for(cfg, event)
+    if hooks.is_empty() {
+        return outcome
+    }
+    let parts = Vec.new<str>()
+    for hook in hooks {
+        let res = run_hook_with(hook, event, "", payload, payload, cwd, exec)
+        if res.timed_out {
+            outcome.timed_out = true
+            continue
+        }
+        if !res.spawn_error.is_empty() {
+            continue
+        }
+        if res.exit_code == 2 {
+            let msg = trim_newlines(res.stderr)
+            outcome.blocked = true
+            outcome.message = if msg.is_empty() { "blocked by ${event} hook" } else { msg }
+            return outcome
+        }
+        if res.exit_code == 0 {
+            let text = trim_newlines(res.stdout)
+            if !text.is_empty() {
+                parts.push(text)
+            }
+        }
+    }
+    if !parts.is_empty() {
+        outcome.annotation = std.text.join(parts, "\n")
+    }
+    outcome
+}
+
+pub fn run_event(cfg: HooksConfig, event: str, payload: str, cwd: str) -> HookOutcome needs { std.sys.Process, std.sys.Env } {
+    run_event_with(cfg, event, payload, cwd, { (c: str, wd: str, env: Vec<str>, input: str, t: u64) -> CaptureResult => run_command(c, wd, env, input, t) })
+}
