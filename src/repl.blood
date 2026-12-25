@@ -280,6 +280,9 @@ pub fn build_options(cfg: bloodharness.config.Config, session_id: str) -> bloodh
         custom_tools: cfg.custom_tools.tools.clone(),
         agents: agents,
         subagent_depth: 0,
+        permission: cfg.permission.clone(),
+        permission_rules: cfg.permission_rules.clone(),
+        interactive: bloodharness.config.command_is_interactive(cfg.command),
     }
 }
 
@@ -565,13 +568,7 @@ fn read_prompt(mut reader: LineReader) -> PromptRead needs { std.sys.Stdio, std.
     result
 }
 
-priv fn approve_tool(mut reader: LineReader, t: bloodharness.theme.Theme, yolo: bool, readonly: bool, call: bloodharness.types.ToolCall) -> bloodharness.agent.Approval needs { std.sys.Stdio } {
-    if yolo {
-        return bloodharness.agent.Approval.Allow
-    }
-    if readonly {
-        return bloodharness.agent.Approval.Deny
-    }
+priv fn approve_tool(mut reader: LineReader, t: bloodharness.theme.Theme, call: bloodharness.types.ToolCall) -> bloodharness.agent.Approval needs { std.sys.Stdio } {
     let _ = write_err("allow ${call.name}? [y/N/a] ")
     let answer = read_line(mut reader) ?? ""
     let a = std.text.lower(answer.trim())
@@ -603,6 +600,7 @@ fn help_text(custom: Vec<bloodharness.commands.Command>) -> str {
     lines.push("  /context                 show context usage")
     lines.push("  /stats                   show session stats and overhead split")
     lines.push("  /theme [blood|plain]     show or switch the theme")
+    lines.push("  /permission [mode]       show or set the permission mode (ask|auto|readonly|full)")
     lines.push("  /btw <question>          ask a side question without adding it to the session")
     lines.push("  /tasks                   list subagent tasks in this session")
     lines.push("  /diff                    show the working tree git diff")
@@ -1251,6 +1249,26 @@ fn handle_slash(move state: bloodharness.agent.AgentState, name: str, args: str,
         let _ = write_out("${std.text.join(lines, "\n")}\n")
         return SlashResult { state: state, quit: false }
     }
+    if name == "permission" {
+        let arg = args.trim()
+        if arg.is_empty() {
+            let rules = state.options.permission_rules.clone()
+            let total = rules.allow.len() + rules.ask.len() + rules.deny.len()
+            if total == 0 {
+                let _ = write_out("permission: ${state.options.permission}\n")
+            } else {
+                let _ = write_out("permission: ${state.options.permission} (rules: allow ${rules.allow.len()}, ask ${rules.ask.len()}, deny ${rules.deny.len()})\n")
+            }
+        } else if bloodharness.tools.parse_permission_mode(arg) is .Some(mode) {
+            state.options.permission = mode.clone()
+            state.options.yolo = mode == bloodharness.tools.PERMISSION_FULL
+            state.options.readonly = mode == bloodharness.tools.PERMISSION_READONLY
+            let _ = write_out("permission set to ${mode}\n")
+        } else {
+            let _ = write_err("${bloodharness.theme.error_line(t, "unknown permission mode: ${arg} (use ask, auto, readonly, or full)")}\n")
+        }
+        return SlashResult { state: state, quit: false }
+    }
     let _ = write_err("${bloodharness.theme.error_line(t, "unknown command: /${name} (type /help for commands)")}\n")
     SlashResult { state: state, quit: false }
 }
@@ -1347,8 +1365,6 @@ pub fn run(cfg: bloodharness.config.Config) -> u8 needs { bloodharness.provider.
                     continue
                 }
                 let context_window = state.options.context_window
-                let yolo = state.options.yolo
-                let readonly = state.options.readonly
                 let md_stream = bloodharness.theme.markdown_stream(t, width)
                 let last_usage = bloodharness.types.Usage {}
                 let last_context: u64 = 0
@@ -1412,6 +1428,13 @@ pub fn run(cfg: bloodharness.config.Config) -> u8 needs { bloodharness.provider.
                                 let _ = write_out("${bloodharness.theme.dim(t, "retrying (attempt ${att}) in ${d}ms: ${r}")}\n")
                                 at_line_start = true
                             },
+                            .PermissionReview { text: review_text } => {
+                                if !at_line_start {
+                                    let _ = write_out("\n")
+                                }
+                                let _ = write_out("${bloodharness.theme.dim(t, review_text)}\n")
+                                at_line_start = true
+                            },
                             .Error { message: m } => {
                                 let _ = write_err("${bloodharness.theme.error_line(t, m)}\n")
                             },
@@ -1430,7 +1453,7 @@ pub fn run(cfg: bloodharness.config.Config) -> u8 needs { bloodharness.provider.
                             },
                             .Done { .. } => (),
                         }
-                    } }, { call: bloodharness.types.ToolCall => approve_tool(mut reader, t, yolo, readonly, call) })
+                    } }, { call: bloodharness.types.ToolCall => approve_tool(mut reader, t, call) })
             },
         }
     }

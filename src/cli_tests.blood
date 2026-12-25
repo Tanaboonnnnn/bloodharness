@@ -786,3 +786,66 @@ test "print ignores thinking and exec json emits thinking_delta" {
         assert !out.contains("secret thought")
     }
 }
+
+test "exec defaults to auto review and allows safe writes" {
+    let replies = Vec.new<bloodharness.provider.StubReply>()
+    replies.push(bloodharness.provider.StubReply.tool_call("c1", "write", "{\"path\":\"out.txt\",\"content\":\"hi\"}"))
+    replies.push(bloodharness.provider.StubReply.text("done"))
+    provide { ScriptedProvider(replies, ""), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks } {
+        set_env()
+        let code = bloodharness.cli.cmd_exec(base_cfg(["exec", "hi", "--no-context-files"]), "hi", false)
+        assert code == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("auto-review: allow write out.txt")
+        assert out.contains("Successfully wrote")
+        assert std.sys.Fs.exists("/work/out.txt")?
+    }
+}
+
+test "exec auto review denies risky bash non-interactively" {
+    let replies = Vec.new<bloodharness.provider.StubReply>()
+    replies.push(bloodharness.provider.StubReply.tool_call("c1", "bash", "{\"command\":\"rm -rf /tmp/x\"}"))
+    replies.push(bloodharness.provider.StubReply.text("done"))
+    provide { ScriptedProvider(replies, ""), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks } {
+        set_env()
+        let code = bloodharness.cli.cmd_exec(base_cfg(["exec", "hi", "--no-context-files"]), "hi", false)
+        assert code == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("auto-review: deny bash rm -rf /tmp/x")
+        assert out.contains("auto-review denied bash")
+    }
+}
+
+test "print permission ask denies mutating tools non-interactively" {
+    let replies = Vec.new<bloodharness.provider.StubReply>()
+    replies.push(bloodharness.provider.StubReply.tool_call("c1", "write", "{\"path\":\"out.txt\",\"content\":\"hi\"}"))
+    replies.push(bloodharness.provider.StubReply.text("done"))
+    provide { ScriptedProvider(replies, ""), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks } {
+        set_env()
+        let code = bloodharness.cli.cmd_print(base_cfg(["-p", "hi", "--no-context-files", "--permission", "ask"]), "hi")
+        assert code == 0
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("permission denied: write requires approval in non-interactive mode")
+        assert !std.sys.Fs.exists("/work/out.txt")?
+    }
+}
+
+test "print permission full bypasses rules and readonly denies" {
+    let replies = Vec.new<bloodharness.provider.StubReply>()
+    replies.push(bloodharness.provider.StubReply.tool_call("c1", "write", "{\"path\":\"out.txt\",\"content\":\"hi\"}"))
+    replies.push(bloodharness.provider.StubReply.text("done"))
+    provide { ScriptedProvider(replies.clone(), ""), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks } {
+        set_env()
+        let code = bloodharness.cli.cmd_print(base_cfg(["-p", "hi", "--no-context-files", "--permission", "full"]), "hi")
+        assert code == 0
+        assert std.sys.Fs.exists("/work/out.txt")?
+    }
+    provide { ScriptedProvider(replies.clone(), ""), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks } {
+        set_env()
+        let code = bloodharness.cli.cmd_print(base_cfg(["-p", "hi", "--no-context-files", "--readonly"]), "hi")
+        assert code == 0
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("read-only mode: write is disabled")
+        assert !std.sys.Fs.exists("/work/out.txt")?
+    }
+}

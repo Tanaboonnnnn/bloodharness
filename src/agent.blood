@@ -32,6 +32,9 @@ pub struct AgentOptions {
     pub custom_tools: Vec<bloodharness.tools.CustomTool>,
     pub agents: Vec<bloodharness.agents.AgentDef>,
     pub subagent_depth: u64,
+    pub permission: str,
+    pub permission_rules: bloodharness.tools.PermissionRules,
+    pub interactive: bool,
 }
 
 pub enum AgentEvent {
@@ -43,6 +46,7 @@ pub enum AgentEvent {
     Usage { usage: bloodharness.types.Usage, context_tokens: u64 },
     Compaction { tokens_before: u64, tokens_after: u64, summary: str },
     Retry { attempt: u64, delay_ms: u64, reason: str },
+    PermissionReview { text: str },
     Error { message: str },
     TurnEnd { stop: bloodharness.types.StopReason },
     Done { stop: bloodharness.types.StopReason },
@@ -341,6 +345,9 @@ pub fn run_turn(move state: AgentState, user_text: str, on_event: AgentEvent -> 
             before_blocks.push(block)
             i += 1
         }
+        let mode = bloodharness.tools.effective_permission_mode(state.options.permission, state.options.yolo, state.options.readonly)
+        let rules = state.options.permission_rules.clone()
+        let interactive = state.options.interactive
         let parallel_calls = Vec.new<bloodharness.types.ToolCall>()
         let parallel_flags = Vec.new<bool>()
         let i: u64 = 0
@@ -349,8 +356,11 @@ pub fn run_turn(move state: AgentState, user_text: str, on_event: AgentEvent -> 
             let flag = false
             let blocked = before_blocks.get_cloned(i) ?? .None
             if !state.aborted && validation_error(c, custom_tools, state.options.enabled_tools, state.options.subagent_depth) is .None && blocked is .None && (c.name == "read" || c.name == "ls") {
-                parallel_calls.push(c.clone())
-                flag = true
+                let decision = bloodharness.tools.evaluate_permission(mode, rules, c, cwd, interactive)
+                if decision.action is .Allow {
+                    parallel_calls.push(c.clone())
+                    flag = true
+                }
             }
             parallel_flags.push(flag)
             i += 1
@@ -374,37 +384,44 @@ pub fn run_turn(move state: AgentState, user_text: str, on_event: AgentEvent -> 
                     results.push(CallResult.err(c, msg))
                 } else if blocked is .Some(msg) {
                     results.push(CallResult.err(c, msg))
-                } else if c.name == "subagent" {
-                    let out = run_subagent_call(mut state, c, cwd, approve)
-                    let out2 = apply_after_hooks(hooks_cfg, c, out, cwd)
-                    results.push(CallResult.from_outcome(c, out2))
-                } else if bloodharness.tools.is_read_only(c.name) {
-                    let out = bloodharness.tools.execute_with_custom(c, cwd, state.options.readonly, custom_tools)
-                    let out2 = apply_after_hooks(hooks_cfg, c, out, cwd)
-                    results.push(CallResult.from_outcome(c, out2))
-                } else if state.options.readonly {
-                    results.push(CallResult.err(c, "read-only mode: ${c.name} is disabled"))
-                } else if state.options.yolo {
-                    let out = bloodharness.tools.execute_with_custom(c, cwd, state.options.readonly, custom_tools)
-                    let out2 = apply_after_hooks(hooks_cfg, c, out, cwd)
-                    results.push(CallResult.from_outcome(c, out2))
                 } else {
-                    let decision = approve(c)
-                    match decision {
-                        .Allow => {
-                            let out = bloodharness.tools.execute_with_custom(c, cwd, state.options.readonly, custom_tools)
-                            let out2 = apply_after_hooks(hooks_cfg, c, out, cwd)
-                            results.push(CallResult.from_outcome(c, out2))
+                    let decision = bloodharness.tools.evaluate_permission(mode, rules, c, cwd, interactive)
+                    if mode == bloodharness.tools.PERMISSION_AUTO && bloodharness.tools.requires_approval(c.name) {
+                        on_event(AgentEvent.PermissionReview { text: bloodharness.tools.review_line(decision, c) })
+                    }
+                    let allowed = false
+                    let deny_msg = ""
+                    match decision.action {
+                        .Allow => { allowed = true },
+                        .Deny => { deny_msg = decision.reason.clone() },
+                        .Ask => {
+                            if !interactive {
+                                deny_msg = bloodharness.tools.non_interactive_denial(c, decision.reason)
+                            } else {
+                                let d = approve(c)
+                                match d {
+                                    .Allow => { allowed = true },
+                                    .AllowAll => {
+                                        allowed = true
+                                        state.options.yolo = true
+                                        state.options.permission = bloodharness.tools.PERMISSION_FULL.clone()
+                                        mode = bloodharness.tools.PERMISSION_FULL.clone()
+                                    },
+                                    .Deny => { deny_msg = "user denied ${c.name}" },
+                                }
+                            }
                         },
-                        .AllowAll => {
-                            state.options.yolo = true
-                            let out = bloodharness.tools.execute_with_custom(c, cwd, state.options.readonly, custom_tools)
-                            let out2 = apply_after_hooks(hooks_cfg, c, out, cwd)
-                            results.push(CallResult.from_outcome(c, out2))
-                        },
-                        .Deny => {
-                            results.push(CallResult.err(c, "user denied ${c.name}"))
-                        },
+                    }
+                    if allowed {
+                        let out = if c.name == "subagent" {
+                            run_subagent_call(mut state, c, cwd, approve)
+                        } else {
+                            bloodharness.tools.execute_with_custom(c, cwd, false, custom_tools)
+                        }
+                        let out2 = apply_after_hooks(hooks_cfg, c, out, cwd)
+                        results.push(CallResult.from_outcome(c, out2))
+                    } else {
+                        results.push(CallResult.err(c, deny_msg))
                     }
                 }
             }
@@ -850,17 +867,6 @@ fn run_subagent_call(mut state: AgentState, call: bloodharness.types.ToolCall, c
     if agent.mode != "subagent" {
         return bloodharness.tools.ToolCallOutcome.err("agent ${agent_name} is primary-mode and cannot be launched as a subagent")
     }
-    if state.options.readonly {
-        return bloodharness.tools.ToolCallOutcome.err("read-only mode: subagent is disabled")
-    }
-    if !state.options.yolo {
-        let decision = approve(call)
-        match decision {
-            .Allow => (),
-            .AllowAll => { state.options.yolo = true },
-            .Deny => return bloodharness.tools.ToolCallOutcome.err("user denied subagent"),
-        }
-    }
     let child_entries = bloodharness.agents.filter_tools(agent, state.options.enabled_tools)
     let child_provider = state.options.provider
     if !agent.provider.is_empty() {
@@ -895,6 +901,9 @@ fn run_subagent_call(mut state: AgentState, call: bloodharness.types.ToolCall, c
         custom_tools: state.options.custom_tools.clone(),
         agents: state.options.agents.clone(),
         subagent_depth: state.options.subagent_depth + 1,
+        permission: state.options.permission.clone(),
+        permission_rules: state.options.permission_rules.clone(),
+        interactive: state.options.interactive,
     }
     let child_session = bloodharness.session.create_in_memory(cwd, bloodharness.types.provider_name(child_provider), child_model)
     let child_state = bloodharness.agent.new_state(child_opts, child_session, Vec.new())

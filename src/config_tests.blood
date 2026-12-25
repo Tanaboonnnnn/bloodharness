@@ -260,3 +260,72 @@ test "parse reasoning effort and hide-thinking flags and config" {
     assert help.contains("--reasoning")
     assert help.contains("--hide-thinking")
 }
+
+test "parse permission flag and aliases" {
+    let a = bloodharness.config.parse_args(["--permission", "auto"])
+    assert a.permission is .Some("auto")
+    let b = bloodharness.config.parse_args(["--permission", "FULL"])
+    assert b.permission is .Some("full")
+    let bad = bloodharness.config.parse_args(["--permission", "bogus"])
+    assert bad.command is .Invalid { .. }
+    let missing = bloodharness.config.parse_args(["--permission"])
+    assert missing.command is .Invalid { .. }
+    let y = bloodharness.config.parse_args(["--yolo"])
+    assert y.yolo && y.permission is .None
+    let r = bloodharness.config.parse_args(["--readonly"])
+    assert r.readonly && r.permission is .None
+    let h = bloodharness.config.help_text()
+    assert h.contains("--permission")
+    assert h.contains("ask | auto | readonly | full")
+}
+
+test "resolve permission modes defaults and precedence" {
+    let repl = bloodharness.config.resolve(bloodharness.config.parse_args([]), bloodharness.config.FileConfig.empty(), dummy_paths(), "/work")
+    assert repl.permission == "ask"
+    assert !repl.yolo && !repl.readonly
+    let print = bloodharness.config.resolve(bloodharness.config.parse_args(["-p", "hi"]), bloodharness.config.FileConfig.empty(), dummy_paths(), "/work")
+    assert print.permission == "auto"
+    let exec = bloodharness.config.resolve(bloodharness.config.parse_args(["exec", "hi"]), bloodharness.config.FileConfig.empty(), dummy_paths(), "/work")
+    assert exec.permission == "auto"
+    let review = bloodharness.config.resolve(bloodharness.config.parse_args(["exec", "review"]), bloodharness.config.FileConfig.empty(), dummy_paths(), "/work")
+    assert review.permission == "auto"
+    let init = bloodharness.config.resolve(bloodharness.config.parse_args(["init"]), bloodharness.config.FileConfig.empty(), dummy_paths(), "/work")
+    assert init.permission == "auto"
+    let yolo = bloodharness.config.resolve(bloodharness.config.parse_args(["--yolo"]), bloodharness.config.FileConfig.empty(), dummy_paths(), "/work")
+    assert yolo.permission == "full" && yolo.yolo && !yolo.readonly
+    let ro = bloodharness.config.resolve(bloodharness.config.parse_args(["--readonly"]), bloodharness.config.FileConfig.empty(), dummy_paths(), "/work")
+    assert ro.permission == "readonly" && ro.readonly && !ro.yolo
+    let ro_exec = bloodharness.config.resolve(bloodharness.config.parse_args(["exec", "hi", "--readonly"]), bloodharness.config.FileConfig.empty(), dummy_paths(), "/work")
+    assert ro_exec.permission == "readonly"
+    let ask_exec = bloodharness.config.resolve(bloodharness.config.parse_args(["exec", "hi", "--permission", "ask"]), bloodharness.config.FileConfig.empty(), dummy_paths(), "/work")
+    assert ask_exec.permission == "ask"
+    let file = bloodharness.config.FileConfig.empty()
+    file.permission = .Some("readonly")
+    let from_file = bloodharness.config.resolve(bloodharness.config.parse_args([]), file, dummy_paths(), "/work")
+    assert from_file.permission == "readonly"
+    let cli_wins = bloodharness.config.resolve(bloodharness.config.parse_args(["--permission", "full"]), file, dummy_paths(), "/work")
+    assert cli_wins.permission == "full"
+    let file_yolo = bloodharness.config.FileConfig.empty()
+    file_yolo.yolo = .Some(true)
+    let legacy = bloodharness.config.resolve(bloodharness.config.parse_args([]), file_yolo, dummy_paths(), "/work")
+    assert legacy.permission == "full"
+    let file_ro = bloodharness.config.FileConfig.empty()
+    file_ro.readonly = .Some(true)
+    let legacy_ro = bloodharness.config.resolve(bloodharness.config.parse_args(["-p", "hi"]), file_ro, dummy_paths(), "/work")
+    assert legacy_ro.permission == "readonly"
+    let bad_file = bloodharness.config.FileConfig.empty()
+    bad_file.permission = .Some("bogus")
+    let invalid = bloodharness.config.resolve(bloodharness.config.parse_args([]), bad_file, dummy_paths(), "/work")
+    assert invalid.command is .Invalid { .. }
+}
+
+test "resolve parses permission rules" {
+    let file = bloodharness.config.FileConfig.empty()
+    file.permissions = .Some(json_val("{\"allow\":[\"read\",\"bash:git status*\"],\"ask\":[\"write:.blood/*\"],\"deny\":[\"bash:rm -rf*\"]}"))
+    let cfg = bloodharness.config.resolve(bloodharness.config.parse_args([]), file, dummy_paths(), "/work")
+    assert cfg.permission_rules.allow.len() == 2
+    assert cfg.permission_rules.ask.len() == 1
+    assert cfg.permission_rules.deny.len() == 1
+    assert cfg.permission_rules.deny[0] == "bash:rm -rf*"
+    assert cfg.permission == "ask"
+}

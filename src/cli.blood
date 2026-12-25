@@ -327,6 +327,7 @@ pub fn cmd_print(cfg: bloodharness.config.Config, prompt: str) -> u8 needs { blo
             .Error { message } => {
                 std.sys.Stdio.eprintln("error: ${message}")
             },
+            .PermissionReview { text } => { std.sys.Stdio.eprintln(text) },
             .Done { stop: s } => { stop = .Some(s) },
             _ => (),
         }
@@ -387,6 +388,7 @@ pub fn cmd_exec(cfg: bloodharness.config.Config, prompt: str, json: bool) -> u8 
                 .TurnEnd { stop: s } => {
                     let _ = write_line(std.json.encode(EvStop { kind: "turn_end", stop: bloodharness.types.stop_name(s) }))
                 },
+                .PermissionReview { .. } => (),
                 .Done { stop: s } => {
                     stop = .Some(s)
                     let _ = write_line(std.json.encode(EvStop { kind: "done", stop: bloodharness.types.stop_name(s) }))
@@ -441,6 +443,13 @@ pub fn cmd_exec(cfg: bloodharness.config.Config, prompt: str, json: bool) -> u8 
                         let _ = write_out("\n")
                         at_line_start = true
                     }
+                },
+                .PermissionReview { text } => {
+                    if !at_line_start {
+                        let _ = write_out("\n")
+                    }
+                    let _ = write_line(text)
+                    at_line_start = true
                 },
                 .Done { stop: s } => { stop = .Some(s) },
             }

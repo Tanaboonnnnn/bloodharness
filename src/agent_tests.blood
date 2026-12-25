@@ -30,6 +30,9 @@ priv fn options() -> bloodharness.agent.AgentOptions {
         custom_tools: Vec.new(),
         agents: bloodharness.agents.builtin_agents(),
         subagent_depth: 0,
+        permission: "",
+        permission_rules: bloodharness.tools.PermissionRules.empty(),
+        interactive: true,
     }
 }
 
@@ -92,6 +95,7 @@ priv fn count_events(events: Vec<bloodharness.agent.AgentEvent>, kind: str) -> u
             bloodharness.agent.AgentEvent.ToolCall { .. } => if kind == "tool_call" { n += 1 },
             bloodharness.agent.AgentEvent.ToolResult { .. } => if kind == "tool_result" { n += 1 },
             bloodharness.agent.AgentEvent.Retry { .. } => if kind == "retry" { n += 1 },
+            bloodharness.agent.AgentEvent.PermissionReview { .. } => if kind == "permission_review" { n += 1 },
             bloodharness.agent.AgentEvent.Compaction { .. } => if kind == "compaction" { n += 1 },
             bloodharness.agent.AgentEvent.Error { .. } => if kind == "error" { n += 1 },
             bloodharness.agent.AgentEvent.Usage { .. } => if kind == "usage" { n += 1 },
@@ -995,5 +999,200 @@ test "subagent restricted tools reject disallowed tool calls" {
             std.sys.IoError { .. } => false,
         }
         assert !exists
+    }
+}
+
+priv fn perm_rules(json: str) -> bloodharness.tools.PermissionRules {
+    let v: Option<std.json.Value> = try { .Some(std.json.Value.parse(json)?) } catch {
+        std.json.Bad { .. } => .None,
+    }
+    bloodharness.tools.parse_permission_rules(v)
+}
+
+test "permission auto allows safe write with review event" {
+    let replies = Vec.new<bloodharness.provider.StubReply>()
+    replies.push(bloodharness.provider.StubReply.tool_call("c1", "write", "{\"path\":\"note.md\",\"content\":\"hi\"}"))
+    replies.push(bloodharness.provider.StubReply.text("done"))
+    provide { ScriptedProvider(replies, ""), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks } {
+        let o = options()
+        o.permission = "auto"
+        let st = mem_state(o)
+        let events = Vec.new<bloodharness.agent.AgentEvent>()
+        let approvals: u64 = 0
+        let st2 = bloodharness.agent.run_turn(move st, "hi", { ev => events.push(ev.clone()) }, { _c => { approvals += 1; bloodharness.agent.Approval.Deny } })
+        assert approvals == 0
+        assert count_events(events, "permission_review") == 1
+        assert has_done(events, .Stop)
+        let r = first_tool_result(events) ?? ("", true)
+        assert !r.1
+        assert r.0.contains("Successfully wrote")
+        assert std.sys.Fs.exists("/work/note.md")?
+        assert st2.options.permission == "auto"
+    }
+}
+
+test "permission auto risky bash asks interactive and denies non-interactive" {
+    let replies = Vec.new<bloodharness.provider.StubReply>()
+    replies.push(bloodharness.provider.StubReply.tool_call("c1", "bash", "{\"command\":\"rm -rf /tmp/x\"}"))
+    replies.push(bloodharness.provider.StubReply.text("done"))
+    provide { ScriptedProvider(replies.clone(), ""), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks } {
+        let o = options()
+        o.permission = "auto"
+        o.interactive = true
+        let st = mem_state(o)
+        let events = Vec.new<bloodharness.agent.AgentEvent>()
+        let approvals: u64 = 0
+        let _ = bloodharness.agent.run_turn(move st, "hi", { ev => events.push(ev.clone()) }, { _c => { approvals += 1; bloodharness.agent.Approval.Deny } })
+        assert approvals == 1
+        assert count_events(events, "permission_review") == 1
+        let r = first_tool_result(events) ?? ("", false)
+        assert r.0 == "user denied bash"
+        assert r.1
+    }
+    provide { ScriptedProvider(replies.clone(), ""), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks } {
+        let o = options()
+        o.permission = "auto"
+        o.interactive = false
+        let st = mem_state(o)
+        let events = Vec.new<bloodharness.agent.AgentEvent>()
+        let approvals: u64 = 0
+        let _ = bloodharness.agent.run_turn(move st, "hi", { ev => events.push(ev.clone()) }, { _c => { approvals += 1; bloodharness.agent.Approval.Allow } })
+        assert approvals == 0
+        let r = first_tool_result(events) ?? ("", false)
+        assert r.1
+        assert r.0.contains("auto-review denied bash")
+        assert r.0.contains("rm -rf")
+    }
+}
+
+test "permission auto rules deny ask allow" {
+    let replies = Vec.new<bloodharness.provider.StubReply>()
+    replies.push(bloodharness.provider.StubReply.tool_call("c1", "write", "{\"path\":\"note.md\",\"content\":\"hi\"}"))
+    replies.push(bloodharness.provider.StubReply.text("done"))
+    provide { ScriptedProvider(replies.clone(), ""), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks } {
+        let o = options()
+        o.permission = "auto"
+        o.permission_rules = perm_rules("{\"deny\":[\"write:*.md\"]}")
+        let st = mem_state(o)
+        let events = Vec.new<bloodharness.agent.AgentEvent>()
+        let _ = bloodharness.agent.run_turn(move st, "hi", { ev => events.push(ev.clone()) }, { _c => bloodharness.agent.Approval.Allow })
+        let r = first_tool_result(events) ?? ("", false)
+        assert r.1
+        assert r.0.contains("denied by permission rule: write:*.md")
+        assert !std.sys.Fs.exists("/work/note.md")?
+    }
+    provide { ScriptedProvider(replies.clone(), ""), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks } {
+        let o = options()
+        o.permission = "auto"
+        o.interactive = false
+        o.permission_rules = perm_rules("{\"ask\":[\"write:*.md\"]}")
+        let st = mem_state(o)
+        let events = Vec.new<bloodharness.agent.AgentEvent>()
+        let approvals: u64 = 0
+        let _ = bloodharness.agent.run_turn(move st, "hi", { ev => events.push(ev.clone()) }, { _c => { approvals += 1; bloodharness.agent.Approval.Allow } })
+        assert approvals == 0
+        let r = first_tool_result(events) ?? ("", false)
+        assert r.1
+        assert r.0.contains("permission denied: write requires approval in non-interactive mode")
+        assert r.0.contains("ask rule: write:*.md")
+    }
+    provide { ScriptedProvider(replies.clone(), ""), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks } {
+        let o = options()
+        o.permission = "auto"
+        o.interactive = false
+        o.permission_rules = perm_rules("{\"allow\":[\"write:*.md\"]}")
+        let st = mem_state(o)
+        let events = Vec.new<bloodharness.agent.AgentEvent>()
+        let _ = bloodharness.agent.run_turn(move st, "hi", { ev => events.push(ev.clone()) }, { _c => bloodharness.agent.Approval.Deny })
+        let r = first_tool_result(events) ?? ("", true)
+        assert !r.1
+        assert r.0.contains("Successfully wrote")
+    }
+}
+
+test "permission readonly allow rule and full bypass" {
+    let replies = Vec.new<bloodharness.provider.StubReply>()
+    replies.push(bloodharness.provider.StubReply.tool_call("c1", "write", "{\"path\":\"note.md\",\"content\":\"hi\"}"))
+    replies.push(bloodharness.provider.StubReply.text("done"))
+    provide { ScriptedProvider(replies.clone(), ""), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks } {
+        let o = options()
+        o.permission = "readonly"
+        o.permission_rules = perm_rules("{\"allow\":[\"write:*.md\"]}")
+        let st = mem_state(o)
+        let events = Vec.new<bloodharness.agent.AgentEvent>()
+        let _ = bloodharness.agent.run_turn(move st, "hi", { ev => events.push(ev.clone()) }, { _c => bloodharness.agent.Approval.Deny })
+        let r = first_tool_result(events) ?? ("", true)
+        assert !r.1
+        assert r.0.contains("Successfully wrote")
+    }
+    provide { ScriptedProvider(replies.clone(), ""), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks } {
+        let o = options()
+        o.permission = "full"
+        o.permission_rules = perm_rules("{\"deny\":[\"write\"]}")
+        let st = mem_state(o)
+        let events = Vec.new<bloodharness.agent.AgentEvent>()
+        let approvals: u64 = 0
+        let _ = bloodharness.agent.run_turn(move st, "hi", { ev => events.push(ev.clone()) }, { _c => { approvals += 1; bloodharness.agent.Approval.Deny } })
+        assert approvals == 0
+        let r = first_tool_result(events) ?? ("", true)
+        assert !r.1
+        assert r.0.contains("Successfully wrote")
+    }
+}
+
+test "permission ask rules and non-interactive denial" {
+    let replies = Vec.new<bloodharness.provider.StubReply>()
+    replies.push(bloodharness.provider.StubReply.tool_call("c1", "bash", "{\"command\":\"echo hi\"}"))
+    replies.push(bloodharness.provider.StubReply.text("done"))
+    provide { ScriptedProvider(replies.clone(), ""), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks } {
+        let o = options()
+        o.permission = "ask"
+        o.permission_rules = perm_rules("{\"deny\":[\"bash\"]}")
+        let st = mem_state(o)
+        let events = Vec.new<bloodharness.agent.AgentEvent>()
+        let approvals: u64 = 0
+        let _ = bloodharness.agent.run_turn(move st, "hi", { ev => events.push(ev.clone()) }, { _c => { approvals += 1; bloodharness.agent.Approval.Allow } })
+        assert approvals == 0
+        let r = first_tool_result(events) ?? ("", false)
+        assert r.1
+        assert r.0.contains("denied by permission rule: bash")
+    }
+    provide { ScriptedProvider(replies.clone(), ""), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks } {
+        let o = options()
+        o.permission = "ask"
+        o.interactive = false
+        let st = mem_state(o)
+        let events = Vec.new<bloodharness.agent.AgentEvent>()
+        let approvals: u64 = 0
+        let _ = bloodharness.agent.run_turn(move st, "hi", { ev => events.push(ev.clone()) }, { _c => { approvals += 1; bloodharness.agent.Approval.Allow } })
+        assert approvals == 0
+        let r = first_tool_result(events) ?? ("", false)
+        assert r.1
+        assert r.0.contains("permission denied: bash requires approval in non-interactive mode")
+    }
+}
+
+test "permission auto still runs before_tool hooks" {
+    let replies = Vec.new<bloodharness.provider.StubReply>()
+    replies.push(bloodharness.provider.StubReply.tool_call("c1", "write", "{\"path\":\"note.md\",\"content\":\"hi\"}"))
+    replies.push(bloodharness.provider.StubReply.text("done"))
+    provide { ScriptedProvider(replies, ""), std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        std.sys.Env.Test.set("PATH", "/usr/bin:/bin")
+        let t = std.r#test.TempDir.with_prefix("bh-agent-perm-hook")?
+        defer std.r#test.TempDir.close(move t)?
+        let dir = t.path()
+        let o = options()
+        o.cwd = dir.clone()
+        o.permission = "auto"
+        o.hooks = parse_hooks("{\"before_tool\":[{\"match\":\"write\",\"command\":\"echo blocked >&2; exit 2\"}]}")
+        let st = mem_state(o)
+        let events = Vec.new<bloodharness.agent.AgentEvent>()
+        let _ = bloodharness.agent.run_turn(move st, "hi", { ev => events.push(ev.clone()) }, { _c => bloodharness.agent.Approval.Allow })
+        assert count_events(events, "permission_review") == 0
+        let r = first_tool_result(events) ?? ("", false)
+        assert r.1
+        assert r.0 == "blocked"
+        assert !std.sys.Fs.exists(std.path.join(dir, "note.md"))?
     }
 }
