@@ -182,6 +182,8 @@ test "repl runs a turn and quits" {
         assert out.contains("hi there")
         assert out.contains("in 0 · out 0 · cache 0 · ctx ")
         assert out.contains("0 tools")
+        assert out.contains("> ")
+        assert !out.contains("╭")
         assert err == ""
     }
 }
@@ -196,6 +198,25 @@ test "repl tty banner uses blood-red ANSI" {
         let out = std.sys.Stdio.Capture.stdout_text()?
         assert out.contains("\x1b[38;2;220;20;60m")
         assert out.contains("❯ ")
+        assert out.contains("╭")
+        assert out.contains("╰")
+        assert out.contains("╮")
+        assert out.contains("╯")
+        assert out.contains("\x1b[1A\r\x1b[2K")
+        assert out.contains("/quit")
+    }
+}
+
+test "repl tty closes the input box on EOF" {
+    provide { bloodharness.provider.StubProvider(bloodharness.provider.StubReply.text("x")), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+        set_env()
+        std.sys.Stdio.Capture.set_tty(true)
+        let code = bloodharness.repl.run(base_cfg(["--no-context-files"]))
+        assert code == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("╭")
+        assert out.contains("╰")
+        assert out.contains("\r\x1b[2K")
     }
 }
 

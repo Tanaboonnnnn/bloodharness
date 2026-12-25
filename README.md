@@ -4,7 +4,7 @@
 
 <p align="center">
   <a href="https://blood-lang.org"><img src="https://img.shields.io/badge/language-Blood%200.0.22-b91c1c?style=for-the-badge" alt="Language: Blood 0.0.22"></a>
-  <a href="#testing--verification"><img src="https://img.shields.io/badge/tests-179%20offline-16a34a?style=for-the-badge" alt="Tests: 179 offline"></a>
+  <a href="#testing--verification"><img src="https://img.shields.io/badge/tests-182%20offline-16a34a?style=for-the-badge" alt="Tests: 182 offline"></a>
   <a href="#what-it-is"><img src="https://img.shields.io/badge/pure-Blood-991b1b?style=for-the-badge" alt="Pure Blood"></a>
   <a href="#token-efficiency--footprint"><img src="https://img.shields.io/badge/overhead-644%20tokens-b22234?style=for-the-badge" alt="Overhead: 644 tokens"></a>
   <a href="#token-efficiency--footprint"><img src="https://img.shields.io/badge/binary-4.4%20MB-7f1d1d?style=for-the-badge" alt="Binary: 4.4 MB"></a>
@@ -13,14 +13,15 @@
 </p>
 
 ```
-        .-~~~-.          bloodharness  v0.1.0
-      .'  . .  '.        Caphar the capybara · arterial coding agent
-     /  (o   o)  \
-    |  .-------.  |
-    | (  .---.  ) |
-     \ '-------' /
-      '-._____.-'
-        _|   |_
+     .-~~~-.    ♥     bloodharness  v0.1.0
+   .'.-.   .-.'.      Caphar the capybara · arterial coding agent
+  /  (●)   (●)  \
+ |    .------.   |    type /help for commands, /quit to exit
+ |   (  .  .  )  |
+ |    '--‿--'    |
+  \    '----'   /
+   '-._______.-'
+     _|     |_
 ```
 
 **bloodharness** is a terminal coding agent — a REPL plus a headless `exec`/`-p` mode — written
@@ -38,8 +39,8 @@ your input stays in the provider's prompt cache.
 ![bloodharness REPL running against the scripted mock LLM server](docs/shots/repl.png)
 
 *The interactive REPL on Linux against the scripted mock LLM server (no real API key): the
-Caphar capybara banner, streaming reply, `read` / `write` / `bash` tool lines, the unified
-diff for the written note, the usage footer and `/context`.*
+Caphar capybara banner, the bordered input box, streaming reply, `read` / `write` / `bash`
+tool lines, the unified diff for the written note, the usage footer and `/context`.*
 
 ![bloodharness headless exec running against the scripted mock LLM server](docs/shots/exec.png)
 
@@ -442,7 +443,7 @@ session format and compaction rules.
 The test suite is fully offline: providers are exercised through `StubProvider`, the
 in-process loopback `http.App` test server and `http.Client.Stub`, filesystem needs through
 `MemFs`/`TempDir`, and time/randomness through Blood's test layers. No network, no real API
-keys. `blood test` runs **179 tests** (all passing in both debug and `--release` builds).
+keys. `blood test` runs **182 tests** (all passing in both debug and `--release` builds).
 
 ```sh
 source ./env.sh

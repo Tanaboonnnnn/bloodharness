@@ -528,17 +528,38 @@ pub fn run(cfg: bloodharness.config.Config) -> u8 needs { bloodharness.provider.
     let messages = bloodharness.session.model_messages(session)
     let state = bloodharness.agent.new_state(options, session, messages)
     let width = terminal_width()
+    let boxed = t.enabled
+    let box_w = bloodharness.theme.box_width(width)
     let _ = write_out("${bloodharness.theme.welcome(t, state.options.model, cfg.provider, cfg.cwd, state.session.header.id)}\n")
     let reader = LineReader.new()
     let running = true
     let exit_code: u8 = 0
     while running {
-        let _ = write_out(bloodharness.theme.prompt_marker(t))
+        if boxed {
+            let _ = write_out("${bloodharness.theme.box_top(t, box_w)}\n")
+            let _ = write_out("${bloodharness.theme.paint(t, .Arterial, "│ ")}${bloodharness.theme.prompt_marker(t)}")
+        } else {
+            let _ = write_out(bloodharness.theme.prompt_marker(t))
+        }
         let input = read_prompt(mut reader)
         match input {
-            .Eof => { running = false },
-            .Interrupted => { let _ = write_out("\n") },
+            .Eof => {
+                if boxed {
+                    let _ = write_out("\r\x1b[2K${bloodharness.theme.box_line(t, box_w, "")}\n${bloodharness.theme.box_bottom(t, box_w)}\n")
+                }
+                running = false
+            },
+            .Interrupted => {
+                if boxed {
+                    let _ = write_out("\r\x1b[2K${bloodharness.theme.box_line(t, box_w, "")}\n${bloodharness.theme.box_bottom(t, box_w)}\n")
+                } else {
+                    let _ = write_out("\n")
+                }
+            },
             .Line { text } => {
+                if boxed {
+                    let _ = write_out("\x1b[1A\r\x1b[2K${bloodharness.theme.box_line(t, box_w, text.clone())}\n${bloodharness.theme.box_bottom(t, box_w)}\n")
+                }
                 let trimmed = text.trim()
                 if trimmed.is_empty() {
                     continue

@@ -11,6 +11,8 @@ test "plain theme emits no ansi" {
     let b = bloodharness.theme.banner(t, "0.1.0")
     assert b.contains("bloodharness")
     assert b.contains("Caphar")
+    assert b.contains("♥")
+    assert b.contains("(●)")
     assert !b.contains("\x1b[")
 }
 
@@ -25,6 +27,38 @@ test "blood theme uses truecolor and 256 fallback" {
     let b = bloodharness.theme.banner(t, "0.1.0")
     assert b.contains("Caphar the capybara")
     assert b.contains("\x1b[")
+    assert bloodharness.theme.prompt_marker(t).contains("❯ ")
+}
+
+test "mascot art is a compact cute capybara" {
+    let lines = std.text.lines(bloodharness.theme.MASCOT_ART)
+    assert lines.len() == 9
+    for line in lines {
+        assert line.len() <= 22
+    }
+    assert bloodharness.theme.MASCOT_ART.contains("(●)")
+    assert bloodharness.theme.MASCOT_ART.contains("♥")
+    assert !bloodharness.theme.MASCOT_ART.contains("(o   o)")
+}
+
+test "box drawing helpers return bordered strings" {
+    assert bloodharness.theme.box_width(110) == 100
+    assert bloodharness.theme.box_width(80) == 80
+    assert bloodharness.theme.box_width(20) == 40
+    let t = bloodharness.theme.plain()
+    assert bloodharness.theme.box_top(t, 10) == "╭────────╮"
+    assert bloodharness.theme.box_bottom(t, 10) == "╰────────╯"
+    let line = bloodharness.theme.box_line(t, 20, "hi")
+    assert line == "│ ❯ hi             │"
+    let exact = bloodharness.theme.box_line(t, 10, "abcde")
+    assert exact == "│ ❯ abcde│"
+    let long = bloodharness.theme.box_line(t, 10, "abcdefgh")
+    assert long == "│ ❯ abcdefgh"
+    assert !long.ends_with("│")
+    let styled = bloodharness.theme.box_top(bloodharness.theme.blood(), 10)
+    assert styled.contains("\x1b[38;2;178;34;52m")
+    assert styled.contains("╭")
+    assert styled.contains("╮")
 }
 
 test "diff lines are colored by sign" {

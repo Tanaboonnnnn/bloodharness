@@ -26,7 +26,7 @@ pub const ROSE_256: str = "\x1b[38;5;217m"
 pub const BONE_256: str = "\x1b[38;5;255m"
 pub const ASH_256: str = "\x1b[38;5;245m"
 
-pub const MASCOT_ART: str = "        .-~~~-.\n      .'  . .  '.\n     /  (o   o)  \\\n    |  .-------.  |\n    | (  .---.  ) |\n     \\ '-------' /\n      '-._____.-'\n        _|   |_"
+pub const MASCOT_ART: str = "     .-~~~-.    ♥\n   .'.-.   .-.'.\n  /  (●)   (●)  \\\n |    .------.   |\n |   (  .  .  )  |\n |    '--‿--'    |\n  \\    '----'   /\n   '-._______.-'\n     _|     |_"
 
 pub enum ColorToken {
     Crimson,
@@ -153,6 +153,36 @@ pub fn prompt_marker(t: Theme) -> str {
         return "> ".clone()
     }
     "${BOLD}${CRIMSON}❯ ${RESET}"
+}
+
+fn box_marker(t: Theme) -> str {
+    bold_color(t, ColorToken.Crimson, "❯ ")
+}
+
+pub fn box_width(cols: u64) -> u64 {
+    let capped = if cols > 100 { 100 } else { cols }
+    if capped < 40 { 40 } else { capped }
+}
+
+pub fn box_top(t: Theme, width: u64) -> str {
+    let inner = if width > 2 { width - 2 } else { 0 }
+    paint(t, ColorToken.Arterial, "╭${std.text.repeat("─", inner)}╮")
+}
+
+pub fn box_bottom(t: Theme, width: u64) -> str {
+    let inner = if width > 2 { width - 2 } else { 0 }
+    paint(t, ColorToken.Arterial, "╰${std.text.repeat("─", inner)}╯")
+}
+
+pub fn box_line(t: Theme, width: u64, text: str) -> str {
+    let used = 4 + text.len()
+    let left = "${paint(t, ColorToken.Arterial, "│ ")}${box_marker(t)}"
+    if used + 1 <= width {
+        let pad = width - used - 1
+        "${left}${text}${std.text.repeat(" ", pad)}${paint(t, ColorToken.Arterial, "│")}"
+    } else {
+        "${left}${text}"
+    }
 }
 
 pub fn diff_line(t: Theme, line: str) -> str {
