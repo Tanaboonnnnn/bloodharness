@@ -19,6 +19,7 @@ pub const WRITE_DESC: str = "Create or overwrite a file with the given content. 
 pub const GREP_DESC: str = "Search file contents with a regular expression. Returns path:line: text, capped at 100 matches and 500 chars per line."
 pub const GLOB_DESC: str = "Find files matching a glob pattern, respecting .gitignore. Returns relative paths, capped at 1000 results."
 pub const LS_DESC: str = "List directory entries alphabetically, with a trailing / for directories. Capped at 500 entries."
+pub const SKILL_DESC: str = "Load a skill's full instructions by id. Use when a task matches an available skill."
 
 pub const READ_PARAMS: str = r#"{"type":"object","properties":{"path":{"type":"string","description":"File path, relative to cwd or absolute."},"offset":{"type":"integer","description":"1-based first line to read."},"limit":{"type":"integer","description":"Maximum number of lines to read."}},"required":["path"]}"#
 pub const BASH_PARAMS: str = r#"{"type":"object","properties":{"command":{"type":"string","description":"Shell command to run with bash -c."},"timeout":{"type":"integer","description":"Timeout in seconds."}},"required":["command"]}"#
@@ -27,6 +28,7 @@ pub const WRITE_PARAMS: str = r#"{"type":"object","properties":{"path":{"type":"
 pub const GREP_PARAMS: str = r#"{"type":"object","properties":{"pattern":{"type":"string","description":"Regular expression to search for."},"path":{"type":"string","description":"File or directory to search (default cwd)."},"glob":{"type":"string","description":"Glob filter for file paths, e.g. *.blood."},"ignoreCase":{"type":"boolean","description":"Case-insensitive search."},"literal":{"type":"boolean","description":"Treat pattern as literal text."},"limit":{"type":"integer","description":"Maximum matches to return (default 100)."}},"required":["pattern"]}"#
 pub const GLOB_PARAMS: str = r#"{"type":"object","properties":{"pattern":{"type":"string","description":"Glob pattern, e.g. src/**/*.blood."},"path":{"type":"string","description":"Directory to search (default cwd)."},"limit":{"type":"integer","description":"Maximum results (default 1000)."}},"required":["pattern"]}"#
 pub const LS_PARAMS: str = r#"{"type":"object","properties":{"path":{"type":"string","description":"Directory to list (default cwd)."},"limit":{"type":"integer","description":"Maximum entries (default 500)."}}}"#
+pub const SKILL_PARAMS: str = r#"{"type":"object","properties":{"id":{"type":"string","description":"Skill id to load (or @skill-id)."}},"required":["id"]}"#
 
 pub struct EditSpec {
     pub old_text: str,
@@ -75,6 +77,9 @@ pub fn all_tools() -> Vec<str> {
 }
 
 pub fn is_builtin(name: str) -> bool {
+    if name == "skill" {
+        return true
+    }
     for t in all_tools() {
         if t == name {
             return true
@@ -88,7 +93,7 @@ pub fn is_known(name: str) -> bool {
 }
 
 pub fn is_read_only(name: str) -> bool {
-    name == "read" || name == "grep" || name == "glob" || name == "ls"
+    name == "read" || name == "grep" || name == "glob" || name == "ls" || name == "skill"
 }
 
 pub fn requires_approval(name: str) -> bool {
@@ -98,7 +103,7 @@ pub fn requires_approval(name: str) -> bool {
 pub fn validate_tool_list(names: Vec<str>) -> Option<str> {
     for name in names {
         if !is_builtin(name) {
-            return .Some("unknown tool: ${name} (known: read, bash, edit, write, grep, glob, ls)")
+            return .Some("unknown tool: ${name} (known: read, bash, edit, write, grep, glob, ls, skill)")
         }
     }
     .None
@@ -163,6 +168,9 @@ pub fn spec_for(name: str) -> Option<bloodharness.types.ToolSpec> {
     }
     if name == "ls" {
         return .Some(bloodharness.types.ToolSpec { name: "ls", description: LS_DESC.clone(), parameters: schema(LS_PARAMS) })
+    }
+    if name == "skill" {
+        return .Some(bloodharness.types.ToolSpec { name: "skill", description: SKILL_DESC.clone(), parameters: schema(SKILL_PARAMS) })
     }
     .None
 }
@@ -280,6 +288,8 @@ pub fn validate_args(name: str, args: std.json.Value) -> Option<str> {
         let e = check_str(args, "path", false)
         if e is .Some(_) { return e }
         check_int(args, "limit")
+    } else if name == "skill" {
+        check_str(args, "id", true)
     } else if name == "edit" {
         let path_err = check_str(args, "path", true)
         if path_err is .Some(_) {
@@ -405,6 +415,13 @@ pub fn execute(call: bloodharness.types.ToolCall, cwd: str, readonly: bool) -> T
     }
     if bloodharness.mcp.is_tool_name(call.name) {
         return bloodharness.mcp.execute_tool(call.name, args, cwd)
+    }
+    if call.name == "skill" {
+        let id = opt_str(args, "id") ?? ""
+        if bloodharness.skills.load_by_id(cwd, id) is .Some(content) {
+            return ToolCallOutcome.ok(content)
+        }
+        return ToolCallOutcome.err("unknown skill: ${bloodharness.skills.resolve_id(id)}")
     }
     if call.name == "read" {
         return read_file(opt_str(args, "path") ?? "", opt_u64(args, "offset"), opt_u64(args, "limit"), cwd)

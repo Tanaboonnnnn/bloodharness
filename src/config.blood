@@ -54,6 +54,8 @@ pub struct CliArgs {
     pub json: bool,
     pub device: bool,
     pub no_mcp: bool,
+    pub no_skills: bool,
+    pub no_commands: bool,
 }
 
 @derive(std.Json)
@@ -71,6 +73,8 @@ pub struct FileConfig {
     @std.Json(omit_empty: true) pub yolo: Option<bool>,
     @std.Json(omit_empty: true) pub readonly: Option<bool>,
     @std.Json(omit_empty: true) pub no_context_files: Option<bool>,
+    @std.Json(omit_empty: true) pub no_skills: Option<bool>,
+    @std.Json(omit_empty: true) pub no_commands: Option<bool>,
     @std.Json(omit_empty: true) pub mcp: Option<std.json.Value>,
 }
 
@@ -78,7 +82,8 @@ pub fn FileConfig.empty() -> FileConfig {
     FileConfig {
         provider: .None, model: .None, max_turns: .None, tools: .None, base_url: .None,
         theme: .None, context_window: .None, max_tokens: .None, temperature: .None,
-        yolo: .None, readonly: .None, no_context_files: .None, mcp: .None,
+        yolo: .None, readonly: .None, no_context_files: .None, no_skills: .None,
+        no_commands: .None, mcp: .None,
     }
 }
 
@@ -103,6 +108,8 @@ pub struct Config {
     pub paths: Paths,
     pub command: Command,
     pub mcp: bloodharness.mcp.McpConfig,
+    pub no_skills: bool,
+    pub no_commands: bool,
 }
 
 @derive(std.Json)
@@ -200,6 +207,7 @@ pub fn parse_args(args: [str]) -> CliArgs {
         yolo: false, readonly: false, tools: .None, no_context_files: false,
         base_url: .None, theme: .None, continue_session: false,
         resume: .None, session: .None, fork: .None, json: false, device: false, no_mcp: false,
+        no_skills: false, no_commands: false,
     }
     let i: u64 = 0
     let n = args.len()
@@ -283,6 +291,16 @@ pub fn parse_args(args: [str]) -> CliArgs {
         }
         if a == "--no-mcp" {
             cli.no_mcp = true
+            i += 1
+            continue
+        }
+        if a == "--no-skills" {
+            cli.no_skills = true
+            i += 1
+            continue
+        }
+        if a == "--no-commands" {
+            cli.no_commands = true
             i += 1
             continue
         }
@@ -419,6 +437,8 @@ pub fn resolve(cli: CliArgs, file: FileConfig, p: Paths, cwd: str) -> Config {
     let yolo = cli.yolo || (file.yolo ?? false)
     let readonly = cli.readonly || (file.readonly ?? false)
     let no_context_files = cli.no_context_files || (file.no_context_files ?? false)
+    let no_skills = cli.no_skills || (file.no_skills ?? false)
+    let no_commands = cli.no_commands || (file.no_commands ?? false)
     let base_url = cli.base_url.clone() ?? file.base_url.clone() ?? ""
     let context_window = file.context_window ?? context_window_for(provider, model)
     let max_tokens = file.max_tokens ?? DEFAULT_MAX_TOKENS
@@ -452,6 +472,8 @@ pub fn resolve(cli: CliArgs, file: FileConfig, p: Paths, cwd: str) -> Config {
         paths: p.clone(),
         command: command,
         mcp: mcp,
+        no_skills: no_skills,
+        no_commands: no_commands,
     }
     validate(mut cfg)
     cfg
@@ -522,6 +544,8 @@ pub fn help_text() -> str {
     out.push("  --tools <list>            add opt-in tools: grep,glob,ls (or all)")
     out.push("  --no-context-files        skip AGENTS.md project context")
     out.push("  --no-mcp                  disable MCP servers for this run")
+    out.push("  --no-skills               disable skills discovery and the skill tool")
+    out.push("  --no-commands             disable custom markdown commands")
     out.push("  --base-url <url>          override the provider API base URL")
     out.push("  --theme <blood|plain>     terminal colour theme (default blood)")
     out.push("  --continue                resume the most recent session for this cwd")

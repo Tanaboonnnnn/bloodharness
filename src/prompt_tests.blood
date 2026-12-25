@@ -69,3 +69,14 @@ test "mcp instructions section only when configured" {
     assert p.contains("<server name=\"mock\">")
     assert p.contains("Use echo.")
 }
+
+test "skills catalog section present only when skills exist" {
+    let plain = bloodharness.prompt.base_prompt("gpt-5.2", "openai", "/work", bloodharness.tools.default_tools())
+    assert !plain.contains("<available_skills>")
+    let with_skill = bloodharness.prompt.build_with_skills("gpt-5.2", "openai", "/work", bloodharness.tools.default_tools(), "", "<available_skills>\n<skill><id>a</id></skill>\n</available_skills>")
+    assert with_skill.contains("<available_skills>")
+    assert with_skill.contains("<id>a</id>")
+    let base = bloodharness.prompt.base_prompt_with_skills("gpt-5.2", "openai", "/work", bloodharness.tools.default_tools(), "<available_skills></available_skills>")
+    assert base.contains("<available_skills>")
+    assert bloodharness.prompt.tool_snippet("skill") == "Load a skill's full instructions."
+}

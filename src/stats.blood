@@ -51,10 +51,13 @@ pub struct Stats {
     pub mcp_tools_bytes: u64,
     pub mcp_tools_tokens: u64,
     pub mcp_tool_count: u64,
+    pub skills_bytes: u64,
+    pub skills_tokens: u64,
+    pub skill_count: u64,
     pub estimate: str,
 }
 
-pub fn compute_with_mcp(prompt: str, tools: Vec<bloodharness.types.ToolSpec>, mcp_tools: Vec<bloodharness.types.ToolSpec>) -> Stats {
+pub fn compute_with_features(prompt: str, tools: Vec<bloodharness.types.ToolSpec>, mcp_tools: Vec<bloodharness.types.ToolSpec>, skills_catalog: str, skill_count: u64) -> Stats {
     let tool_count = tools.len()
     let tools_json = std.json.encode(tools)
     let prompt_bytes = prompt.len()
@@ -65,8 +68,10 @@ pub fn compute_with_mcp(prompt: str, tools: Vec<bloodharness.types.ToolSpec>, mc
     let mcp_json = std.json.encode(mcp_tools)
     let mcp_tools_bytes = if mcp_tool_count == 0 { 0 } else { mcp_json.len() }
     let mcp_tools_tokens = if mcp_tool_count == 0 { 0 } else { estimate_tokens(mcp_json) }
+    let skills_bytes = skills_catalog.len()
+    let skills_tokens = estimate_tokens(skills_catalog)
     Stats {
-        overhead_tokens: prompt_tokens + tools_tokens + mcp_tools_tokens,
+        overhead_tokens: prompt_tokens + tools_tokens + mcp_tools_tokens + skills_tokens,
         prompt_bytes: prompt_bytes,
         prompt_tokens: prompt_tokens,
         tools_bytes: tools_bytes,
@@ -75,8 +80,15 @@ pub fn compute_with_mcp(prompt: str, tools: Vec<bloodharness.types.ToolSpec>, mc
         mcp_tools_bytes: mcp_tools_bytes,
         mcp_tools_tokens: mcp_tools_tokens,
         mcp_tool_count: mcp_tool_count,
+        skills_bytes: skills_bytes,
+        skills_tokens: skills_tokens,
+        skill_count: skill_count,
         estimate: ESTIMATE.clone(),
     }
+}
+
+pub fn compute_with_mcp(prompt: str, tools: Vec<bloodharness.types.ToolSpec>, mcp_tools: Vec<bloodharness.types.ToolSpec>) -> Stats {
+    compute_with_features(prompt, tools, mcp_tools, "", 0)
 }
 
 pub fn compute(prompt: str, tools: Vec<bloodharness.types.ToolSpec>) -> Stats {
@@ -94,6 +106,9 @@ pub fn format_human(s: Stats) -> str {
     out.push("  tool schemas:  ${s.tools_tokens} tokens (${s.tools_bytes} bytes, ${s.tool_count} tools)")
     if s.mcp_tool_count > 0 {
         out.push("  mcp tools:     ${s.mcp_tools_tokens} tokens (${s.mcp_tools_bytes} bytes, ${s.mcp_tool_count} tools)")
+    }
+    if s.skill_count > 0 {
+        out.push("  skills catalog: ${s.skills_tokens} tokens (${s.skills_bytes} bytes, ${s.skill_count} skills)")
     }
     std.text.join(out, "\n")
 }

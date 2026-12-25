@@ -123,3 +123,19 @@ test "resolve parses mcp config and no-mcp" {
     let cfg2 = bloodharness.config.resolve(bloodharness.config.parse_args(["--no-mcp"]), file, dummy_paths(), "/work")
     assert !cfg2.mcp.enabled
 }
+
+test "parse no-skills and no-commands flags and config toggles" {
+    let a = bloodharness.config.parse_args(["--no-skills", "--no-commands"])
+    assert a.no_skills
+    assert a.no_commands
+    let cfg = bloodharness.config.resolve(a, bloodharness.config.FileConfig.empty(), dummy_paths(), "/work")
+    assert cfg.no_skills && cfg.no_commands
+    let file = bloodharness.config.FileConfig.empty()
+    file.no_skills = .Some(true)
+    file.no_commands = .Some(true)
+    let cfg2 = bloodharness.config.resolve(bloodharness.config.parse_args([]), file, dummy_paths(), "/work")
+    assert cfg2.no_skills && cfg2.no_commands
+    let h = bloodharness.config.help_text()
+    assert h.contains("--no-skills")
+    assert h.contains("--no-commands")
+}

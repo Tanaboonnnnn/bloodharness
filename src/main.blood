@@ -13,7 +13,7 @@ fn write_line(text: str) -> bool needs { std.sys.Stdio } {
     }
 }
 
-pub fn cmd_stats(cfg: bloodharness.config.Config, json: bool) -> u8 needs { std.sys.Stdio } {
+pub fn cmd_stats(cfg: bloodharness.config.Config, json: bool) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
     let builtin = Vec.new<str>()
     let mcp_entries = Vec.new<str>()
     for entry in cfg.tools {
@@ -23,10 +23,32 @@ pub fn cmd_stats(cfg: bloodharness.config.Config, json: bool) -> u8 needs { std.
             builtin.push(entry.clone())
         }
     }
-    let prompt = bloodharness.prompt.base_prompt(cfg.model, cfg.provider, cfg.cwd, cfg.tools)
-    let specs = bloodharness.tools.specs(builtin)
+    let skills = if cfg.no_skills {
+        Vec.new<bloodharness.skills.Skill>()
+    } else {
+        bloodharness.skills.discover(cfg.cwd)
+    }
+    let catalog = bloodharness.skills.catalog_section(skills)
+    let skill_count = bloodharness.skills.advertised_count(skills)
+    let effective = Vec.new<str>()
+    for t in builtin {
+        effective.push(t.clone())
+    }
+    if skill_count > 0 {
+        let has_skill = false
+        for t in effective {
+            if t == "skill" {
+                has_skill = true
+            }
+        }
+        if !has_skill {
+            effective.push("skill")
+        }
+    }
+    let prompt = bloodharness.prompt.base_prompt(cfg.model, cfg.provider, cfg.cwd, effective)
+    let specs = bloodharness.tools.specs(effective)
     let mcp_specs = bloodharness.tools.specs(mcp_entries)
-    let s = bloodharness.stats.compute_with_mcp(prompt, specs, mcp_specs)
+    let s = bloodharness.stats.compute_with_features(prompt, specs, mcp_specs, catalog, skill_count)
     if json {
         write_line(bloodharness.stats.to_json(s))
     } else {

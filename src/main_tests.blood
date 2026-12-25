@@ -14,7 +14,7 @@ priv fn cfg() -> bloodharness.config.Config {
 }
 
 test "stats json reports overhead under 1200 tokens" {
-    provide { std.sys.Stdio.Capture } {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Env.Test } {
         let code = bloodharness.cmd_stats(cfg(), true)
         assert code == 0
         let out = std.sys.Stdio.Capture.stdout_text()?
@@ -40,7 +40,7 @@ test "version and help text" {
 }
 
 test "stats json splits mcp tool tokens" {
-    provide { std.sys.Stdio.Capture } {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Env.Test } {
         let c = cfg()
         let schema = std.json.Value.parse("{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"}}}")?
         let tool = bloodharness.mcp.McpTool {
@@ -67,5 +67,55 @@ test "stats json splits mcp tool tokens" {
         let prompt_tokens = v.get("prompt_tokens")?.as_u64() ?? 0
         let tools_tokens = v.get("tools_tokens")?.as_u64() ?? 0
         assert overhead == prompt_tokens + tools_tokens + mcp_tokens
+    }
+}
+
+test "stats json splits skills catalog tokens" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/cfg")
+        let _ = try { std.sys.Fs.make_dir_all("/work/.bloodharness/skills")?; true } catch {
+            std.sys.IoError { .. } => false,
+        }
+        let _ = try { std.sys.Fs.write("/work/.bloodharness/skills/release.md", std.bytes.of_str("---\nname: Release\ndescription: Ship releases safely\n---\nrelease body"))?; true } catch {
+            std.sys.IoError { .. } => false,
+        }
+        let code = bloodharness.cmd_stats(cfg(), true)
+        assert code == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        let v = std.json.Value.parse(out)?
+        assert v.get("skill_count")?.as_u64() is .Some(1)
+        assert v.get("tool_count")?.as_u64() is .Some(5)
+        let skills_bytes = v.get("skills_bytes")?.as_u64() ?? 0
+        let skills_tokens = v.get("skills_tokens")?.as_u64() ?? 0
+        assert skills_bytes > 0
+        assert skills_tokens == (skills_bytes + 3) / 4
+        let overhead = v.get("overhead_tokens")?.as_u64() ?? 0
+        let prompt_tokens = v.get("prompt_tokens")?.as_u64() ?? 0
+        let tools_tokens = v.get("tools_tokens")?.as_u64() ?? 0
+        assert overhead == prompt_tokens + tools_tokens + skills_tokens
+    }
+}
+
+test "stats json with no-skills reports zero skills" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/cfg")
+        let _ = try { std.sys.Fs.make_dir_all("/work/.bloodharness/skills")?; true } catch {
+            std.sys.IoError { .. } => false,
+        }
+        let _ = try { std.sys.Fs.write("/work/.bloodharness/skills/release.md", std.bytes.of_str("---\nname: Release\ndescription: Ship releases safely\n---\nrelease body"))?; true } catch {
+            std.sys.IoError { .. } => false,
+        }
+        let c = cfg()
+        c.no_skills = true
+        let code = bloodharness.cmd_stats(c, true)
+        assert code == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        let v = std.json.Value.parse(out)?
+        assert v.get("skill_count")?.as_u64() is .Some(0)
+        assert v.get("skills_bytes")?.as_u64() is .Some(0)
+        assert v.get("skills_tokens")?.as_u64() is .Some(0)
+        assert v.get("tool_count")?.as_u64() is .Some(4)
     }
 }

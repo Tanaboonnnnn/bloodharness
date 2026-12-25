@@ -443,3 +443,39 @@ test "mcp tools are known and gated like bash" {
     assert bloodharness.tools.validate_tool_list(mcp_list) is .Some(_)
     assert bloodharness.tools.validate_args("mcp__mock__echo", std.json.Value.parse("{\"text\":\"hi\"}")?) is .None
 }
+
+test "skill tool is known read-only and validates id" {
+    assert bloodharness.tools.is_known("skill")
+    assert bloodharness.tools.is_builtin("skill")
+    assert bloodharness.tools.is_read_only("skill")
+    assert !bloodharness.tools.requires_approval("skill")
+    let spec = bloodharness.tools.spec_for("skill")
+    assert spec is .Some(s) && s.name == "skill" && s.parameters.is_object()
+    let ok = std.json.Value.parse("{\"id\":\"release\"}")?
+    assert bloodharness.tools.validate_args("skill", ok) is .None
+    let missing = std.json.Value.parse("{}")?
+    assert bloodharness.tools.validate_args("skill", missing) is .Some(_)
+    let list = bloodharness.tools.parse_tool_list("skill")
+    assert list is .Some(xs) && xs.len() == 5
+}
+
+test "skill tool executes and loads the body" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/cfg")
+        let _ = try { std.sys.Fs.make_dir_all("/work/.bloodharness/skills/release")?; true } catch {
+            std.sys.IoError { .. } => false,
+        }
+        let _ = try { std.sys.Fs.write("/work/.bloodharness/skills/release/SKILL.md", std.bytes.of_str("---\nname: Release\ndescription: Ship releases\n---\nRun the release script."))?; true } catch {
+            std.sys.IoError { .. } => false,
+        }
+        let call = bloodharness.types.ToolCall { id: "c1", name: "skill", arguments: "{\"id\":\"@release\"}" }
+        let out = bloodharness.tools.execute(call, "/work", true)
+        assert !out.is_error
+        assert out.content.contains("<skill_content name=\"release\">")
+        assert out.content.contains("Run the release script.")
+        let missing = bloodharness.types.ToolCall { id: "c2", name: "skill", arguments: "{\"id\":\"nope\"}" }
+        let err = bloodharness.tools.execute(missing, "/work", false)
+        assert err.is_error && err.content.contains("unknown skill: nope")
+    }
+}

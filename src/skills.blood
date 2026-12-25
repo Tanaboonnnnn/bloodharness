@@ -1,0 +1,534 @@
+// Skills: discovery of flat <id>.md and nested <id>/SKILL.md files, frontmatter parsing,
+// metadata-only prompt catalog, supporting-file listing and full-body loading for the
+// `skill` tool. Discovery roots run low -> high precedence; later roots override earlier
+// ones by id. Hidden entries and node_modules are skipped while scanning.
+
+namespace bloodharness.skills
+
+pub const MAX_DESCRIPTION_CHARS: u64 = 200
+pub const MAX_SKILL_FILES: u64 = 10
+pub const MAX_SCAN_DEPTH: u64 = 6
+pub const MAX_ANCESTOR_DEPTH: u64 = 6
+
+pub struct Skill {
+    pub id: str,
+    pub name: str,
+    pub description: str,
+    pub path: str,
+    pub dir: str,
+    pub hidden: bool,
+    pub nested: bool,
+}
+
+pub fn config_dir() -> str needs { std.sys.Env } {
+    let base: str = ""
+    if std.sys.Env.var_non_empty("XDG_CONFIG_HOME") is .Some(x) {
+        base = x
+    } else {
+        let home = std.sys.Env.var_non_empty("HOME") ?? "."
+        base = std.path.join(home, ".config")
+    }
+    std.path.join(base, "bloodharness")
+}
+
+fn home_dir() -> str needs { std.sys.Env } {
+    std.sys.Env.var_non_empty("HOME") ?? "."
+}
+
+fn is_skipped_name(name: str) -> bool {
+    name.starts_with(".") || name == "node_modules"
+}
+
+fn basename(path: str) -> str {
+    let parts = path.split("/")
+    let i = parts.len()
+    while i > 0 {
+        i -= 1
+        let p = parts[i].trim()
+        if !p.is_empty() {
+            return p.clone()
+        }
+    }
+    path.clone()
+}
+
+fn push_unique(mut dirs: Vec<str>, dir: str) {
+    for d in dirs {
+        if d == dir {
+            return
+        }
+    }
+    dirs.push(dir.clone())
+}
+
+// Discovery roots low -> high precedence: global config, ~/.agents, cwd/.agents, then
+// ancestor .bloodharness/skills from farthest to cwd (at most MAX_ANCESTOR_DEPTH levels).
+pub fn skill_dirs(cwd: str) -> Vec<str> needs { std.sys.Env } {
+    let dirs = Vec.new<str>()
+    push_unique(mut dirs, std.path.join(config_dir(), "skills"))
+    let home = home_dir()
+    push_unique(mut dirs, std.path.join(std.path.join(home, ".agents"), "skills"))
+    push_unique(mut dirs, std.path.join(std.path.join(cwd, ".agents"), "skills"))
+    let chain = Vec.new<str>()
+    let cur = cwd.clone()
+    let depth: u64 = 0
+    while depth < MAX_ANCESTOR_DEPTH {
+        chain.push(cur.clone())
+        let parent: Option<str> = try { .Some(std.path.parent(cur)?) } catch {
+            std.NotFound { .. } => .None,
+        }
+        let .Some(p) = parent else {
+            break
+        }
+        if p.is_empty() || p == cur {
+            break
+        }
+        cur = p
+        depth += 1
+    }
+    let idx = chain.len()
+    while idx > 0 {
+        idx -= 1
+        let anc = chain[idx].clone()
+        if idx > 0 && is_skipped_name(basename(anc)) {
+            continue
+        }
+        push_unique(mut dirs, std.path.join(std.path.join(anc, ".bloodharness"), "skills"))
+    }
+    dirs
+}
+
+fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    let text: Option<str> = try { .Some(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    text
+}
+
+fn file_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+fn list_dir_opt(path: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } {
+    let entries: Option<Vec<std.sys.DirEntry>> = try { .Some(std.sys.Fs.list(path)?) } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(list) = entries else {
+        return Vec.new()
+    }
+    list
+}
+
+fn stat_kind(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } {
+    let st: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(path)?) } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(info) = st else {
+        return .None
+    }
+    .Some(info.kind)
+}
+
+// Splits YAML frontmatter from the body. Returns ("", text) when there is no frontmatter.
+pub fn split_frontmatter(text: str) -> (str, str) {
+    let norm = std.text.replace(text, "\r\n", "\n")
+    if !norm.starts_with("---\n") {
+        return ("", norm)
+    }
+    let rest = norm[4..].clone()
+    if rest.starts_with("---\n") {
+        return ("", rest[4..].clone())
+    }
+    if rest == "---" {
+        return ("", "")
+    }
+    let close: Option<u64> = try { .Some(rest.find("\n---\n")?) } catch {
+        std.NotFound { .. } => .None,
+    }
+    if close is .Some(i) {
+        let head = rest[..i].clone()
+        let tail = rest[(i + 5)..].clone()
+        return (head, tail)
+    }
+    if rest.ends_with("\n---") {
+        let end = rest.len() - 4
+        let head = rest[..end].clone()
+        return (head, "")
+    }
+    ("", norm)
+}
+
+fn unquote(v: str) -> str {
+    let t = v.trim()
+    if t.len() >= 2 {
+        if (t.starts_with("\"") && t.ends_with("\"")) || (t.starts_with("'") && t.ends_with("'")) {
+            return t[1..(t.len() - 1)].clone()
+        }
+    }
+    t.clone()
+}
+
+// Parses simple YAML frontmatter fields: `key: value`, quoted values, and folded (`>`) or
+// literal (`|`) block scalars. Unknown keys are kept.
+pub fn parse_frontmatter(fm: str) -> Vec<(str, str)> {
+    let fields = Vec.new<(str, str)>()
+    let lines = fm.lines()
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = lines[i].clone()
+        if line.trim().is_empty() || line.starts_with(" ") || line.starts_with("\t") {
+            i += 1
+            continue
+        }
+        let colon: Option<u64> = try { .Some(line.find(":")?) } catch {
+            std.NotFound { .. } => .None,
+        }
+        let .Some(c) = colon else {
+            i += 1
+            continue
+        }
+        let key = line[..c].trim().clone()
+        let val = line[(c + 1)..].trim().clone()
+        if val == ">" || val == "|" || val == ">-" || val == "|-" || val == ">+" || val == "|+" {
+            let folded = val.starts_with(">")
+            let parts = Vec.new<str>()
+            i += 1
+            while i < lines.len() {
+                let l = lines[i].clone()
+                if l.trim().is_empty() {
+                    parts.push("")
+                    i += 1
+                    continue
+                }
+                if !(l.starts_with(" ") || l.starts_with("\t")) {
+                    break
+                }
+                parts.push(l.trim().clone())
+                i += 1
+            }
+            let joined = ""
+            if folded {
+                let non_empty = Vec.new<str>()
+                for p in parts {
+                    if !p.is_empty() {
+                        non_empty.push(p.clone())
+                    }
+                }
+                joined = std.text.join(non_empty, " ")
+            } else {
+                joined = std.text.join(parts, "\n")
+            }
+            fields.push((key, joined.trim().clone()))
+            continue
+        }
+        fields.push((key, unquote(val)))
+        i += 1
+    }
+    fields
+}
+
+pub fn fm_get(fields: Vec<(str, str)>, key: str) -> Option<str> {
+    for pair in fields {
+        let (k, v) = pair
+        if k == key {
+            return .Some(v.clone())
+        }
+    }
+    .None
+}
+
+fn parse_skill_file(id: str, path: str, dir: str, nested: bool) -> Option<Skill> needs { std.sys.Fs } {
+    let .Some(text) = read_text_opt(path) else {
+        return .None
+    }
+    let (fm, _body) = split_frontmatter(text)
+    let fields = parse_frontmatter(fm)
+    let name = fm_get(fields, "name") ?? id.clone()
+    let description = fm_get(fields, "description") ?? ""
+    let hidden_val = fm_get(fields, "disable-model-invocation") ?? "false"
+    let hidden = std.text.lower(hidden_val.trim()) == "true"
+    .Some(Skill {
+        id: id.clone(),
+        name: name,
+        description: description,
+        path: path.clone(),
+        dir: dir.clone(),
+        hidden: hidden,
+        nested: nested,
+    })
+}
+
+fn upsert(mut out: Vec<Skill>, s: Skill) {
+    let i: u64 = 0
+    while i < out.len() {
+        if out[i].id == s.id {
+            out[i] = s.clone()
+            return
+        }
+        i += 1
+    }
+    out.push(s.clone())
+}
+
+fn scan_nested(root: str, rel: str, mut out: Vec<Skill>, depth: u64) needs { std.sys.Fs } {
+    if depth >= MAX_SCAN_DEPTH {
+        return
+    }
+    let dir_path = std.path.join(root, rel)
+    let skill_md = std.path.join(dir_path, "SKILL.md")
+    if file_exists(skill_md) {
+        let leaf = basename(rel)
+        if parse_skill_file(leaf, skill_md, dir_path, true) is .Some(s) {
+            upsert(mut out, s)
+        }
+        return
+    }
+    let entries = list_dir_opt(dir_path)
+    let subdirs = Vec.new<str>()
+    for e in entries {
+        if is_skipped_name(e.name) {
+            continue
+        }
+        if e.kind is std.sys.FileKind.Dir {
+            subdirs.push(e.name.clone())
+        }
+    }
+    subdirs.sort()
+    for d in subdirs {
+        scan_nested(root, "${rel}/${d}", mut out, depth + 1)
+    }
+}
+
+fn scan_root(root: str, mut out: Vec<Skill>) needs { std.sys.Fs } {
+    let entries = list_dir_opt(root)
+    let files = Vec.new<str>()
+    let dirs = Vec.new<str>()
+    for e in entries {
+        if is_skipped_name(e.name) {
+            continue
+        }
+        if e.kind is std.sys.FileKind.File {
+            if e.name.ends_with(".md") {
+                files.push(e.name.clone())
+            }
+        } else if e.kind is std.sys.FileKind.Dir {
+            dirs.push(e.name.clone())
+        }
+    }
+    files.sort()
+    dirs.sort()
+    for f in files {
+        let stem = f[..(f.len() - 3)].clone()
+        let path = std.path.join(root, f)
+        if parse_skill_file(stem, path, root, false) is .Some(s) {
+            upsert(mut out, s)
+        }
+    }
+    for d in dirs {
+        scan_nested(root, d, mut out, 0)
+    }
+}
+
+fn sort_skills(mut out: Vec<Skill>) {
+    let i: u64 = 1
+    while i < out.len() {
+        let cur = out[i].clone()
+        let j = i
+        while j > 0 && std.text.cmp(out[j - 1].id, cur.id) == .Greater {
+            out[j] = out[j - 1].clone()
+            j -= 1
+        }
+        out[j] = cur
+        i += 1
+    }
+}
+
+pub fn discover(cwd: str) -> Vec<Skill> needs { std.sys.Fs, std.sys.Env } {
+    let out = Vec.new<Skill>()
+    for root in skill_dirs(cwd) {
+        scan_root(root, mut out)
+    }
+    sort_skills(mut out)
+    out
+}
+
+pub fn find(skills: Vec<Skill>, id: str) -> Option<Skill> {
+    for s in skills {
+        if s.id == id {
+            return .Some(s.clone())
+        }
+    }
+    .None
+}
+
+pub fn resolve_id(raw: str) -> str {
+    let t = raw.trim()
+    if t.starts_with("@") {
+        return t[1..].trim().clone()
+    }
+    t.clone()
+}
+
+pub fn is_advertised(s: Skill) -> bool {
+    !s.hidden && !s.description.trim().is_empty()
+}
+
+pub fn advertised_count(skills: Vec<Skill>) -> u64 {
+    let n: u64 = 0
+    for s in skills {
+        if is_advertised(s) {
+            n += 1
+        }
+    }
+    n
+}
+
+fn char_count(s: str) -> u64 {
+    let bytes: [u8] = s
+    let chars: u64 = 0
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b < 128u8 || b >= 192u8 {
+            chars += 1
+        }
+        i += 1
+    }
+    chars
+}
+
+fn take_chars(s: str, max_chars: u64) -> str {
+    let bytes: [u8] = s
+    let chars: u64 = 0
+    let i: u64 = 0
+    while i < bytes.len() && chars < max_chars {
+        let b = bytes[i]
+        if b < 128u8 || b >= 192u8 {
+            chars += 1
+        }
+        i += 1
+    }
+    s[..i].clone()
+}
+
+fn cap_description(desc: str) -> str {
+    let flat = std.text.replace(desc, "\n", " ")
+    let flat2 = std.text.replace(flat, "\r", " ")
+    let t = flat2.trim()
+    if char_count(t) <= MAX_DESCRIPTION_CHARS {
+        return t.clone()
+    }
+    "${take_chars(t, MAX_DESCRIPTION_CHARS - 1)}…"
+}
+
+fn xml_escape(s: str) -> str {
+    let out = std.text.replace(s, "&", "&amp;")
+    out = std.text.replace(out, "<", "&lt;")
+    out = std.text.replace(out, ">", "&gt;")
+    out = std.text.replace(out, "\"", "&quot;")
+    out
+}
+
+pub fn catalog_section(skills: Vec<Skill>) -> str {
+    let advertised = Vec.new<Skill>()
+    for s in skills {
+        if is_advertised(s) {
+            advertised.push(s.clone())
+        }
+    }
+    if advertised.is_empty() {
+        return ""
+    }
+    let lines = Vec.new<str>()
+    lines.push("Skills provide specialized instructions for specific tasks. Use the skill tool with a skill id to load a skill's full instructions before acting.")
+    lines.push("<available_skills>")
+    for s in advertised {
+        lines.push("<skill>")
+        lines.push("<id>${xml_escape(s.id)}</id>")
+        lines.push("<name>${xml_escape(s.name)}</name>")
+        lines.push("<description>${xml_escape(cap_description(s.description))}</description>")
+        lines.push("</skill>")
+    }
+    lines.push("</available_skills>")
+    std.text.join(lines, "\n")
+}
+
+fn collect_files(dir: str, rel: str, mut out: Vec<str>, depth: u64) needs { std.sys.Fs } {
+    if out.len() >= MAX_SKILL_FILES || depth > MAX_SCAN_DEPTH {
+        return
+    }
+    let entries = list_dir_opt(dir)
+    let names = Vec.new<str>()
+    for e in entries {
+        if is_skipped_name(e.name) {
+            continue
+        }
+        names.push(e.name.clone())
+    }
+    names.sort()
+    for name in names {
+        if out.len() >= MAX_SKILL_FILES {
+            return
+        }
+        let full = std.path.join(dir, name)
+        let rel_path = if rel.is_empty() {
+            name.clone()
+        } else {
+            "${rel}/${name}"
+        }
+        let kind = stat_kind(full)
+        if kind is .Some(.Dir) {
+            collect_files(full, rel_path, mut out, depth + 1)
+        } else if kind is .Some(.File) {
+            if rel.is_empty() && name == "SKILL.md" {
+                continue
+            }
+            out.push(rel_path)
+        }
+    }
+}
+
+pub fn skill_files(s: Skill) -> Vec<str> needs { std.sys.Fs } {
+    let out = Vec.new<str>()
+    if !s.nested {
+        return out
+    }
+    collect_files(s.dir, "", mut out, 0)
+    out
+}
+
+pub fn load_skill(s: Skill) -> str needs { std.sys.Fs } {
+    let .Some(text) = read_text_opt(s.path) else {
+        return "<skill_content name=\"${xml_escape(s.id)}\">\n# Skill: ${s.name}\n\n(could not read skill file: ${s.path})\n</skill_content>"
+    }
+    let (_fm, body) = split_frontmatter(text)
+    let lines = Vec.new<str>()
+    lines.push("<skill_content name=\"${xml_escape(s.id)}\">")
+    lines.push("# Skill: ${s.name}")
+    lines.push("")
+    lines.push(body.trim().clone())
+    lines.push("")
+    lines.push("Base directory for this skill: ${s.dir}")
+    let files = skill_files(s)
+    if !files.is_empty() {
+        lines.push("<skill_files>")
+        for f in files {
+            lines.push("<file>${f}</file>")
+        }
+        lines.push("</skill_files>")
+    }
+    lines.push("</skill_content>")
+    std.text.join(lines, "\n")
+}
+
+pub fn load_by_id(cwd: str, raw_id: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let id = resolve_id(raw_id)
+    let skills = discover(cwd)
+    if find(skills, id) is .Some(s) {
+        return .Some(load_skill(s))
+    }
+    .None
+}

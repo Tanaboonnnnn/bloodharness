@@ -1,0 +1,375 @@
+// Markdown custom commands: discovery from ~/.config/bloodharness/commands and
+// <cwd>/.bloodharness/commands (nested paths become team/review), frontmatter description
+// and model, template expansion ($ARGUMENTS, $1..$N with quoted-group splitting, !`shell`
+// injection, fallback append of args) and embedded built-in templates /init and /review.
+
+namespace bloodharness.commands
+
+pub const INIT_DESCRIPTION: str = "Analyze the repository and write AGENTS.md"
+pub const REVIEW_DESCRIPTION: str = "Review the current git diff"
+
+pub const INIT_TEMPLATE: str = "Analyze this repository and create or update an AGENTS.md file at the repository root.\n\nInspect the project structure, build and test commands, coding conventions, and important architecture notes. Write a concise AGENTS.md that helps future coding agents work effectively in this repo. Do not invent commands you have not verified."
+pub const REVIEW_TEMPLATE: str = "Review the current git diff for bugs, regressions, security issues, and missing tests. Run `git diff` (and `git status` if needed) to inspect the changes, then report concrete findings with file paths and line numbers. If there are no changes, say so."
+
+pub struct Command {
+    pub name: str,
+    pub description: str,
+    pub model: str,
+    pub template: str,
+    pub source: str,
+    pub builtin: bool,
+}
+
+fn is_skipped_name(name: str) -> bool {
+    name.starts_with(".") || name == "node_modules"
+}
+
+fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    let text: Option<str> = try { .Some(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    text
+}
+
+fn list_dir_opt(path: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } {
+    let entries: Option<Vec<std.sys.DirEntry>> = try { .Some(std.sys.Fs.list(path)?) } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(list) = entries else {
+        return Vec.new()
+    }
+    list
+}
+
+fn stat_kind(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } {
+    let st: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(path)?) } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(info) = st else {
+        return .None
+    }
+    .Some(info.kind)
+}
+
+fn upsert(mut out: Vec<Command>, cmd: Command) {
+    let i: u64 = 0
+    while i < out.len() {
+        if out[i].name == cmd.name {
+            out[i] = cmd.clone()
+            return
+        }
+        i += 1
+    }
+    out.push(cmd.clone())
+}
+
+fn sort_commands(mut out: Vec<Command>) {
+    let i: u64 = 1
+    while i < out.len() {
+        let cur = out[i].clone()
+        let j = i
+        while j > 0 && std.text.cmp(out[j - 1].name, cur.name) == .Greater {
+            out[j] = out[j - 1].clone()
+            j -= 1
+        }
+        out[j] = cur
+        i += 1
+    }
+}
+
+fn scan_commands(dir: str, prefix: str, mut out: Vec<Command>, depth: u64) needs { std.sys.Fs } {
+    if depth > 6 {
+        return
+    }
+    let entries = list_dir_opt(dir)
+    let names = Vec.new<str>()
+    for e in entries {
+        if is_skipped_name(e.name) {
+            continue
+        }
+        names.push(e.name.clone())
+    }
+    names.sort()
+    for name in names {
+        let full = std.path.join(dir, name)
+        let kind = stat_kind(full)
+        if kind is .Some(.Dir) {
+            scan_commands(full, "${prefix}${name}/", mut out, depth + 1)
+        } else if kind is .Some(.File) && name.ends_with(".md") {
+            let stem = name[..(name.len() - 3)].clone()
+            let cmd_name = "${prefix}${stem}"
+            let .Some(text) = read_text_opt(full) else {
+                continue
+            }
+            let (fm, body) = bloodharness.skills.split_frontmatter(text)
+            let fields = bloodharness.skills.parse_frontmatter(fm)
+            let description = bloodharness.skills.fm_get(fields, "description") ?? ""
+            let model = bloodharness.skills.fm_get(fields, "model") ?? ""
+            let cmd = Command {
+                name: cmd_name.clone(),
+                description: description,
+                model: model,
+                template: body.trim().clone(),
+                source: full.clone(),
+                builtin: false,
+            }
+            upsert(mut out, cmd)
+        }
+    }
+}
+
+// Custom commands from global then project (project overrides global), sorted by name.
+pub fn discover(cwd: str) -> Vec<Command> needs { std.sys.Fs, std.sys.Env } {
+    let out = Vec.new<Command>()
+    let global = std.path.join(bloodharness.skills.config_dir(), "commands")
+    scan_commands(global, "", mut out, 0)
+    let project = std.path.join(std.path.join(cwd, ".bloodharness"), "commands")
+    scan_commands(project, "", mut out, 0)
+    sort_commands(mut out)
+    out
+}
+
+pub fn builtin_commands() -> Vec<Command> {
+    let out = Vec.new<Command>()
+    out.push(Command {
+        name: "init",
+        description: INIT_DESCRIPTION.clone(),
+        model: "",
+        template: INIT_TEMPLATE.clone(),
+        source: "builtin",
+        builtin: true,
+    })
+    out.push(Command {
+        name: "review",
+        description: REVIEW_DESCRIPTION.clone(),
+        model: "",
+        template: REVIEW_TEMPLATE.clone(),
+        source: "builtin",
+        builtin: true,
+    })
+    out
+}
+
+// Custom commands override built-ins with the same name.
+pub fn resolve_command(cwd: str, name: str) -> Option<Command> needs { std.sys.Fs, std.sys.Env } {
+    for c in discover(cwd) {
+        if c.name == name {
+            return .Some(c.clone())
+        }
+    }
+    for c in builtin_commands() {
+        if c.name == name {
+            return .Some(c.clone())
+        }
+    }
+    .None
+}
+
+// Custom commands plus built-ins that were not overridden, sorted by name.
+pub fn list_commands(cwd: str) -> Vec<Command> needs { std.sys.Fs, std.sys.Env } {
+    let out = Vec.new<Command>()
+    for c in discover(cwd) {
+        out.push(c.clone())
+    }
+    for b in builtin_commands() {
+        let overridden = false
+        for c in out {
+            if c.name == b.name {
+                overridden = true
+            }
+        }
+        if !overridden {
+            out.push(b.clone())
+        }
+    }
+    sort_commands(mut out)
+    out
+}
+
+// Splits arguments on whitespace; single and double quotes group words and are removed.
+pub fn split_args(args: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let cur = ""
+    let has = false
+    let quote: u32 = 0
+    for c: u32 in args.chars() {
+        if quote != 0 {
+            if c == quote {
+                quote = 0
+            } else {
+                std.text.push_char(mut cur, std.text.Char(c))
+            }
+        } else if c == 39 || c == 34 {
+            quote = c
+            has = true
+        } else if c == 32 || c == 9 || c == 10 || c == 13 {
+            if has || !cur.is_empty() {
+                out.push(cur.clone())
+                cur = ""
+                has = false
+            }
+        } else {
+            std.text.push_char(mut cur, std.text.Char(c))
+            has = true
+        }
+    }
+    if has || !cur.is_empty() {
+        out.push(cur.clone())
+    }
+    out
+}
+
+fn max_placeholder(template: str) -> u64 {
+    let max: u64 = 0
+    let bytes: [u8] = template
+    let i: u64 = 0
+    while i < bytes.len() {
+        if bytes[i] == 36 && i + 1 < bytes.len() {
+            let b = bytes[i + 1]
+            if b >= 49 && b <= 57 {
+                let j = i + 1
+                let num: u64 = 0
+                while j < bytes.len() && bytes[j] >= 48 && bytes[j] <= 57 {
+                    num = num * 10 + (bytes[j] - 48).to_u64()
+                    j += 1
+                }
+                if num > max {
+                    max = num
+                }
+                i = j
+                continue
+            }
+        }
+        i += 1
+    }
+    max
+}
+
+fn positional_value(tokens: Vec<str>, n: u64, max_idx: u64) -> str {
+    if n == 0 || n > tokens.len() {
+        return ""
+    }
+    if n == max_idx {
+        let out = Vec.new<str>()
+        let i = n - 1
+        while i < tokens.len() {
+            out.push(tokens[i].clone())
+            i += 1
+        }
+        return std.text.join(out, " ")
+    }
+    tokens[n - 1].clone()
+}
+
+fn expand_placeholders(template: str, args: str, tokens: Vec<str>, max_idx: u64) -> str {
+    let out = ""
+    let bytes: [u8] = template
+    let i: u64 = 0
+    while i < bytes.len() {
+        if bytes[i] == 36 {
+            if i + 10 <= bytes.len() && template[i..(i + 10)] == r"$ARGUMENTS" {
+                out.push(args)
+                i += 10
+                continue
+            }
+            if i + 1 < bytes.len() && bytes[i + 1] >= 49 && bytes[i + 1] <= 57 {
+                let j = i + 1
+                let num: u64 = 0
+                while j < bytes.len() && bytes[j] >= 48 && bytes[j] <= 57 {
+                    num = num * 10 + (bytes[j] - 48).to_u64()
+                    j += 1
+                }
+                out.push(positional_value(tokens, num, max_idx))
+                i = j
+                continue
+            }
+        }
+        let d = std.text.decode_char(template, i)
+        out.push(template[i..(i + d.len)].clone())
+        i += d.len
+    }
+    out
+}
+
+fn trim_trailing_newlines(s: str) -> str {
+    let end = s.len()
+    while end > 0 {
+        let b = s.byte(end - 1)
+        if b == 10 || b == 13 {
+            end -= 1
+        } else {
+            break
+        }
+    }
+    s[..end].clone()
+}
+
+fn run_shell(command: str, cwd: str) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("bash")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, command)
+    std.sys.in_dir(mut cmd, cwd)
+    std.sys.timeout(mut cmd, 30_000_000_000)
+    let ran: Option<std.sys.Output> = try { .Some(std.sys.Process.run_status(cmd)?) } catch {
+        std.sys.IoError { kind, .. } => return "[shell error: ${kind.message()}]",
+    }
+    let .Some(out) = ran else {
+        return "[shell error: no output]"
+    }
+    let stdout = trim_trailing_newlines(out.stdout)
+    match out.status {
+        .Code { code } => {
+            if code == 0 || !stdout.is_empty() {
+                stdout
+            } else {
+                let err = trim_trailing_newlines(out.stderr)
+                if err.is_empty() {
+                    "[shell exited with code ${code}]"
+                } else {
+                    err
+                }
+            }
+        },
+        _ => stdout,
+    }
+}
+
+fn expand_shell(template: str, cwd: str) -> str needs { std.sys.Process } {
+    let out = ""
+    let bytes: [u8] = template
+    let i: u64 = 0
+    while i < bytes.len() {
+        if bytes[i] == 33 && i + 1 < bytes.len() && bytes[i + 1] == 96 {
+            let close: Option<u64> = try { .Some(template.find_from("`", i + 2)?) } catch {
+                std.NotFound { .. } => .None,
+            }
+            if close is .Some(end) {
+                let shell_cmd = template[(i + 2)..end].clone()
+                out.push(run_shell(shell_cmd, cwd))
+                i = end + 1
+                continue
+            }
+        }
+        let d = std.text.decode_char(template, i)
+        out.push(template[i..(i + d.len)].clone())
+        i += d.len
+    }
+    out
+}
+
+// Expands a command template: $ARGUMENTS and $1..$N first, then !`shell` blocks run in cwd.
+// Without any placeholder, non-empty args are appended after a blank line.
+pub fn expand(cmd: Command, args: str, cwd: str) -> str needs { std.sys.Process } {
+    let template = cmd.template.clone()
+    let max_idx = max_placeholder(template)
+    let has_placeholder = template.contains(r"$ARGUMENTS") || max_idx > 0
+    let tokens = split_args(args)
+    let expanded = expand_placeholders(template, args, tokens, max_idx)
+    let with_args = if !has_placeholder && !args.trim().is_empty() {
+        "${expanded.trim_end()}\n\n${args.trim()}"
+    } else {
+        expanded
+    }
+    expand_shell(with_args, cwd)
+}

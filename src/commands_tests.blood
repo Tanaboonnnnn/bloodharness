@@ -1,0 +1,153 @@
+// Tests for bloodharness.commands: discovery and overrides, frontmatter, argument expansion,
+// shell injection, fallback append and built-in /init /review templates. Offline.
+
+namespace bloodharness.commands_tests
+
+priv fn write_file(path: str, content: str) needs { std.sys.Fs } {
+    let dir: Option<str> = try { .Some(std.path.parent(path)?) } catch {
+        std.NotFound { .. } => .None,
+    }
+    if dir is .Some(d) {
+        let _ = try { std.sys.Fs.make_dir_all(d)?; true } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+    let _ = try { std.sys.Fs.write(path, std.bytes.of_str(content))?; true } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn set_env() needs { std.sys.Env.TestControl } {
+    std.sys.Env.Test.set("HOME", "/home/tester")
+    std.sys.Env.Test.set("XDG_CONFIG_HOME", "/cfg")
+}
+
+priv fn cmd(name: str, template: str) -> bloodharness.commands.Command {
+    bloodharness.commands.Command {
+        name: name.clone(),
+        description: "",
+        model: "",
+        template: template.clone(),
+        source: "test",
+        builtin: false,
+    }
+}
+
+test "split args groups quoted words" {
+    let parts = bloodharness.commands.split_args("a \"b c\" 'd e' f")
+    assert parts.len() == 4
+    assert parts[0] == "a"
+    assert parts[1] == "b c"
+    assert parts[2] == "d e"
+    assert parts[3] == "f"
+    let empty = bloodharness.commands.split_args("   ")
+    assert empty.len() == 0
+    let quoted = bloodharness.commands.split_args("\"two words\"")
+    assert quoted.len() == 1 && quoted[0] == "two words"
+}
+
+test "discover commands global project override and nested names" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        set_env()
+        write_file("/cfg/bloodharness/commands/deploy.md", "---\ndescription: Global deploy\nmodel: gpt-4o\n---\nDeploy $$ARGUMENTS")
+        write_file("/cfg/bloodharness/commands/team/review.md", "---\ndescription: Team review\n---\nReview the team change")
+        write_file("/work/.bloodharness/commands/deploy.md", "---\ndescription: Project deploy\n---\nProject deploy $$ARGUMENTS")
+        write_file("/work/.bloodharness/commands/remember.md", "---\ndescription: Remember something\n---\nRemember this: $$ARGUMENTS")
+        write_file("/work/.bloodharness/commands/.hidden/x.md", "---\ndescription: hidden\n---\nhidden")
+        write_file("/work/.bloodharness/commands/node_modules/x.md", "---\ndescription: dep\n---\ndep")
+        let cmds = bloodharness.commands.discover("/work")
+        let names = Vec.new<str>()
+        for c in cmds {
+            names.push(c.name.clone())
+        }
+        assert names.contains("deploy")
+        assert names.contains("team/review")
+        assert names.contains("remember")
+        assert !names.contains(".hidden/x")
+        assert !names.contains("node_modules/x")
+        let deploy = bloodharness.commands.resolve_command("/work", "deploy")
+        assert deploy is .Some(d) && d.description == "Project deploy" && d.template == "Project deploy $$ARGUMENTS"
+        let team = bloodharness.commands.resolve_command("/work", "team/review")
+        assert team is .Some(t) && t.description == "Team review"
+        let global_only = bloodharness.commands.resolve_command("/work", "team/review")
+        assert global_only is .Some(g) && g.template == "Review the team change"
+        let missing = bloodharness.commands.resolve_command("/work", "nope")
+        assert missing is .None
+    }
+}
+
+test "frontmatter model is parsed" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        set_env()
+        write_file("/cfg/bloodharness/commands/fast.md", "---\ndescription: Fast one\nmodel: gpt-4o-mini\n---\nDo it fast")
+        let c = bloodharness.commands.resolve_command("/work", "fast")
+        assert c is .Some(x) && x.model == "gpt-4o-mini" && x.description == "Fast one"
+    }
+}
+
+test "expand arguments positional and fallback" {
+    provide { std.sys.Process.Test } {
+        let c1 = cmd("args", "Run: $$ARGUMENTS")
+        assert bloodharness.commands.expand(c1, "a b c", "/work") == "Run: a b c"
+        let c2 = cmd("pos", "one=$1 two=$2 rest=$3")
+        assert bloodharness.commands.expand(c2, "a \"b c\" d e", "/work") == "one=a two=b c rest=d e"
+        let c3 = cmd("missing", "first=$1 second=$2")
+        assert bloodharness.commands.expand(c3, "only", "/work") == "first=only second="
+        let c4 = cmd("fallback", "Do the thing.")
+        assert bloodharness.commands.expand(c4, "extra words", "/work") == "Do the thing.\n\nextra words"
+        assert bloodharness.commands.expand(c4, "", "/work") == "Do the thing."
+        let c5 = cmd("dollar", "Cost is $5 and $$ARGUMENTS")
+        assert bloodharness.commands.expand(c5, "x", "/work") == "Cost is  and x"
+    }
+}
+
+test "expand shell injection runs bash in cwd" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test } {
+        let t = std.r#test.TempDir.with_prefix("bh-cmd")?
+        defer std.r#test.TempDir.close(move t)?
+        let dir = t.path()
+        let c = cmd("shell", "Files: !`echo hello`")
+        assert bloodharness.commands.expand(c, "", dir) == "Files: hello"
+        let c2 = cmd("shellargs", "!`echo $1`")
+        assert bloodharness.commands.expand(c2, "world", dir) == "world"
+        let c3 = cmd("shellmulti", "A !`printf one` B !`printf two`")
+        assert bloodharness.commands.expand(c3, "", dir) == "A one B two"
+        let c4 = cmd("shellfail", "!`exit 3`")
+        assert bloodharness.commands.expand(c4, "", dir) == "[shell exited with code 3]"
+    }
+}
+
+test "expand shell injection under Process.Test" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test } {
+        let c = cmd("shell", "x !`echo hi` y")
+        assert bloodharness.commands.expand(c, "", "/work") == "x  y"
+    }
+}
+
+test "builtin init and review templates and overrides" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        set_env()
+        let init = bloodharness.commands.resolve_command("/work", "init")
+        assert init is .Some(i) && i.builtin && i.template.contains("AGENTS.md")
+        let review = bloodharness.commands.resolve_command("/work", "review")
+        assert review is .Some(r) && r.builtin && r.template.contains("git diff")
+        let all = bloodharness.commands.list_commands("/work")
+        let names = Vec.new<str>()
+        for c in all {
+            names.push(c.name.clone())
+        }
+        assert names.contains("init")
+        assert names.contains("review")
+        write_file("/work/.bloodharness/commands/review.md", "---\ndescription: My review\n---\nMy own review prompt")
+        let custom = bloodharness.commands.resolve_command("/work", "review")
+        assert custom is .Some(c) && !c.builtin && c.template == "My own review prompt"
+        let listed = bloodharness.commands.list_commands("/work")
+        let reviews: u64 = 0
+        for c in listed {
+            if c.name == "review" {
+                reviews += 1
+            }
+        }
+        assert reviews == 1
+    }
+}

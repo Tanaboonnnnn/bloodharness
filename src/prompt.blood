@@ -13,6 +13,7 @@ pub struct PromptParts {
     pub tools: str,
     pub rules: str,
     pub mcp_instructions: str,
+    pub skills: str,
     pub project_context: str,
     pub model: str,
     pub cwd: str,
@@ -52,6 +53,9 @@ pub fn tool_snippet(name: str) -> str {
     }
     if name == "ls" {
         return "List directory entries."
+    }
+    if name == "skill" {
+        return "Load a skill's full instructions."
     }
     ""
 }
@@ -143,16 +147,21 @@ pub fn cwd_section(cwd: str) -> str {
     "<cwd>\nCurrent working directory: ${cwd}\n</cwd>"
 }
 
-pub fn build_parts(model: str, provider: str, cwd: str, enabled_tools: Vec<str>, project_context: str) -> PromptParts {
+pub fn build_parts_with_skills(model: str, provider: str, cwd: str, enabled_tools: Vec<str>, project_context: str, skills_catalog: str) -> PromptParts {
     PromptParts {
         preamble: PREAMBLE.clone(),
         tools: tools_section(enabled_tools),
         rules: rules_section(enabled_tools),
         mcp_instructions: mcp_instructions_section(enabled_tools),
+        skills: skills_catalog.clone(),
         project_context: project_context.clone(),
         model: model_section(model, provider),
         cwd: cwd_section(cwd),
     }
+}
+
+pub fn build_parts(model: str, provider: str, cwd: str, enabled_tools: Vec<str>, project_context: str) -> PromptParts {
+    build_parts_with_skills(model, provider, cwd, enabled_tools, project_context, "")
 }
 
 pub fn render(parts: PromptParts) -> str {
@@ -169,6 +178,9 @@ pub fn render(parts: PromptParts) -> str {
     if !parts.mcp_instructions.is_empty() {
         out.push(parts.mcp_instructions.clone())
     }
+    if !parts.skills.is_empty() {
+        out.push(parts.skills.clone())
+    }
     if !parts.project_context.is_empty() {
         out.push(parts.project_context.clone())
     }
@@ -181,12 +193,20 @@ pub fn render(parts: PromptParts) -> str {
     std.text.join(out, "\n\n")
 }
 
+pub fn build_with_skills(model: str, provider: str, cwd: str, enabled_tools: Vec<str>, project_context: str, skills_catalog: str) -> str {
+    render(build_parts_with_skills(model, provider, cwd, enabled_tools, project_context, skills_catalog))
+}
+
 pub fn build(model: str, provider: str, cwd: str, enabled_tools: Vec<str>, project_context: str) -> str {
-    render(build_parts(model, provider, cwd, enabled_tools, project_context))
+    build_with_skills(model, provider, cwd, enabled_tools, project_context, "")
+}
+
+pub fn base_prompt_with_skills(model: str, provider: str, cwd: str, enabled_tools: Vec<str>, skills_catalog: str) -> str {
+    build_with_skills(model, provider, cwd, enabled_tools, "", skills_catalog)
 }
 
 pub fn base_prompt(model: str, provider: str, cwd: str, enabled_tools: Vec<str>) -> str {
-    build(model, provider, cwd, enabled_tools, "")
+    base_prompt_with_skills(model, provider, cwd, enabled_tools, "")
 }
 
 pub fn render_project_context(files: Vec<ContextFile>) -> str {

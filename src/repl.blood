@@ -108,12 +108,52 @@ pub fn resolve_session(cfg: bloodharness.config.Config) -> SessionResult needs {
     SessionResult { session: created, error: "" }
 }
 
-// System prompt + tool specs are built once at startup and kept in AgentOptions (prefix
-// freeze); /model and /provider rebuild them explicitly.
-pub fn build_options(cfg: bloodharness.config.Config, session_id: str) -> bloodharness.agent.AgentOptions needs { std.sys.Fs, std.sys.Env } {
+fn contains_str(items: Vec<str>, needle: str) -> bool {
+    for item in items {
+        if item == needle {
+            return true
+        }
+    }
+    false
+}
+
+fn skill_catalog(cfg: bloodharness.config.Config) -> str needs { std.sys.Fs, std.sys.Env } {
+    if cfg.no_skills {
+        return ""
+    }
+    let skills = bloodharness.skills.discover(cfg.cwd)
+    bloodharness.skills.catalog_section(skills)
+}
+
+// Adds the `skill` tool when at least one skill is advertised to the model.
+fn effective_tools(cfg: bloodharness.config.Config, tools: Vec<str>) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let out = Vec.new<str>()
+    for t in tools {
+        out.push(t.clone())
+    }
+    if !cfg.no_skills && !contains_str(out, "skill") {
+        let skills = bloodharness.skills.discover(cfg.cwd)
+        if bloodharness.skills.advertised_count(skills) > 0 {
+            out.push("skill")
+        }
+    }
+    out
+}
+
+fn system_prompt_for(cfg: bloodharness.config.Config, model: str, provider: str, tools: Vec<str>) -> str needs { std.sys.Fs, std.sys.Env } {
     let context = bloodharness.prompt.load_project_context(cfg.cwd, cfg.no_context_files)
-    let system_prompt = bloodharness.prompt.build(cfg.model, cfg.provider, cfg.cwd, cfg.tools, context)
-    let specs = bloodharness.tools.specs(cfg.tools)
+    let catalog = skill_catalog(cfg)
+    bloodharness.prompt.build_with_skills(model, provider, cfg.cwd, tools, context, catalog)
+}
+
+// System prompt + tool specs are built once at startup and kept in AgentOptions (prefix
+// freeze); /model, /provider and /mcp reload rebuild them explicitly.
+pub fn build_options(cfg: bloodharness.config.Config, session_id: str) -> bloodharness.agent.AgentOptions needs { std.sys.Fs, std.sys.Env } {
+    let tools = effective_tools(cfg, cfg.tools)
+    let context = bloodharness.prompt.load_project_context(cfg.cwd, cfg.no_context_files)
+    let catalog = skill_catalog(cfg)
+    let system_prompt = bloodharness.prompt.build_with_skills(cfg.model, cfg.provider, cfg.cwd, tools, context, catalog)
+    let specs = bloodharness.tools.specs(tools)
     let kind = bloodharness.types.provider_from_name(cfg.provider) ?? .OpenAi
     let insecure = cfg.base_url.starts_with("http://") || cfg.base_url.contains("127.0.0.1") || cfg.base_url.contains("localhost")
     bloodharness.agent.AgentOptions {
@@ -124,7 +164,7 @@ pub fn build_options(cfg: bloodharness.config.Config, session_id: str) -> bloodh
         context_window: cfg.context_window,
         max_tokens: cfg.max_tokens,
         temperature: cfg.temperature,
-        enabled_tools: cfg.tools.clone(),
+        enabled_tools: tools,
         system_prompt: system_prompt,
         tool_specs: specs,
         provider: kind,
@@ -339,7 +379,7 @@ priv fn approve_tool(mut reader: LineReader, t: bloodharness.theme.Theme, yolo: 
     bloodharness.agent.Approval.Deny
 }
 
-fn help_text() -> str {
+fn help_text(custom: Vec<bloodharness.commands.Command>) -> str {
     let lines = Vec.new<str>()
     lines.push("commands:")
     lines.push("  /help                    show this help")
@@ -351,21 +391,56 @@ fn help_text() -> str {
     lines.push("  /compact [instructions]  summarize earlier context")
     lines.push("  /context                 show context usage")
     lines.push("  /export [path]           export the session JSONL")
+    lines.push("  /skills [id]             list skills or load a skill into the next prompt")
+    lines.push("  /mcp [reload]            list MCP servers or reload them")
+    lines.push("  /init                    analyze the repo and write AGENTS.md")
+    lines.push("  /review                  review the current git diff")
     lines.push("  /quit, /exit             exit")
+    if !custom.is_empty() {
+        lines.push("")
+        lines.push("custom commands:")
+        for c in custom {
+            if c.description.is_empty() {
+                lines.push("  /${c.name}")
+            } else {
+                lines.push("  /${c.name}  ${c.description}")
+            }
+        }
+    }
     "${std.text.join(lines, "\n")}\n"
 }
 
 struct SlashResult {
     state: bloodharness.agent.AgentState,
     quit: bool,
+    submit: str = "",
+    inject: str = "",
 }
 
-fn handle_slash(move state: bloodharness.agent.AgentState, name: str, args: str, cfg: bloodharness.config.Config, t: bloodharness.theme.Theme) -> SlashResult needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Stdio, bloodharness.provider.Provider } {
+fn handle_slash(move state: bloodharness.agent.AgentState, name: str, args: str, cfg: bloodharness.config.Config, t: bloodharness.theme.Theme) -> SlashResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, bloodharness.provider.Provider } {
+    if !cfg.no_commands {
+        if bloodharness.commands.resolve_command(cfg.cwd, name) is .Some(cmd) {
+            if !cmd.model.is_empty() && cmd.model != state.options.model {
+                let pname = bloodharness.types.provider_name(state.options.provider)
+                state.options.model = cmd.model.clone()
+                if bloodharness.config.find_model(pname, cmd.model) is .Some(info) {
+                    state.options.context_window = info.context_window
+                }
+                state.options.system_prompt = system_prompt_for(cfg, state.options.model, pname, state.options.enabled_tools)
+                let _ = try { bloodharness.session.append_model_change(mut state.session, pname, cmd.model)?; true } catch {
+                    std.sys.IoError { .. } => false,
+                }
+            }
+            let expanded = bloodharness.commands.expand(cmd, args, cfg.cwd)
+            return SlashResult { state: state, quit: false, submit: expanded }
+        }
+    }
     if name == "quit" || name == "exit" {
         return SlashResult { state: state, quit: true }
     }
     if name == "help" {
-        let _ = write_out(help_text())
+        let custom = if cfg.no_commands { Vec.new() } else { bloodharness.commands.discover(cfg.cwd) }
+        let _ = write_out(help_text(custom))
         return SlashResult { state: state, quit: false }
     }
     if name == "model" {
@@ -378,8 +453,7 @@ fn handle_slash(move state: bloodharness.agent.AgentState, name: str, args: str,
             if bloodharness.config.find_model(pname, new_model) is .Some(info) {
                 state.options.context_window = info.context_window
             }
-            let context = bloodharness.prompt.load_project_context(cfg.cwd, cfg.no_context_files)
-            state.options.system_prompt = bloodharness.prompt.build(new_model, pname, cfg.cwd, cfg.tools, context)
+            state.options.system_prompt = system_prompt_for(cfg, new_model, pname, state.options.enabled_tools)
             let _ = try { bloodharness.session.append_model_change(mut state.session, pname, new_model)?; true } catch {
                 std.sys.IoError { .. } => false,
             }
@@ -399,8 +473,7 @@ fn handle_slash(move state: bloodharness.agent.AgentState, name: str, args: str,
                     state.options.model = bloodharness.config.default_model(pname)
                     state.options.context_window = bloodharness.config.context_window_for(pname, state.options.model)
                 }
-                let context = bloodharness.prompt.load_project_context(cfg.cwd, cfg.no_context_files)
-                state.options.system_prompt = bloodharness.prompt.build(state.options.model, pname, cfg.cwd, cfg.tools, context)
+                state.options.system_prompt = system_prompt_for(cfg, state.options.model, pname, state.options.enabled_tools)
                 let _ = try { bloodharness.session.append_model_change(mut state.session, pname, state.options.model)?; true } catch {
                     std.sys.IoError { .. } => false,
                 }
@@ -513,6 +586,95 @@ fn handle_slash(move state: bloodharness.agent.AgentState, name: str, args: str,
         }
         return SlashResult { state: state, quit: false }
     }
+    if name == "skills" {
+        if cfg.no_skills {
+            let _ = write_err("${bloodharness.theme.error_line(t, "skills are disabled")}\n")
+            return SlashResult { state: state, quit: false }
+        }
+        let skills = bloodharness.skills.discover(cfg.cwd)
+        if args.trim().is_empty() {
+            if skills.is_empty() {
+                let _ = write_out("no skills found\n")
+            } else {
+                let lines = Vec.new<str>()
+                lines.push("skills (${skills.len()}):")
+                for s in skills {
+                    let flags = ""
+                    if s.hidden {
+                        flags = "  [hidden]"
+                    }
+                    if s.description.trim().is_empty() {
+                        flags = "${flags}  [no description]"
+                    }
+                    lines.push("  ${s.id}  ${s.name}  ${s.description}${flags}")
+                }
+                let _ = write_out("${std.text.join(lines, "\n")}\n")
+            }
+            return SlashResult { state: state, quit: false }
+        }
+        let id = bloodharness.skills.resolve_id(args)
+        if bloodharness.skills.find(skills, id) is .Some(s) {
+            let content = bloodharness.skills.load_skill(s)
+            let _ = write_out("loaded skill ${id} (will be included in the next prompt)\n")
+            return SlashResult { state: state, quit: false, inject: content }
+        }
+        let _ = write_err("${bloodharness.theme.error_line(t, "unknown skill: ${id}")}\n")
+        return SlashResult { state: state, quit: false }
+    }
+    if name == "mcp" {
+        let sub = args.trim()
+        if sub == "reload" {
+            if !cfg.mcp.enabled {
+                let _ = write_err("${bloodharness.theme.error_line(t, "MCP is disabled")}\n")
+                return SlashResult { state: state, quit: false }
+            }
+            let disc = bloodharness.mcp.discover(cfg.mcp)
+            let new_tools = Vec.new<str>()
+            for entry in state.options.enabled_tools {
+                if !bloodharness.mcp.is_tool_name(entry) && !bloodharness.mcp.is_instructions_entry(entry) {
+                    new_tools.push(entry.clone())
+                }
+            }
+            for st in disc.servers {
+                if st.status == "error" {
+                    let _ = write_err("${bloodharness.theme.error_line(t, "mcp: server ${st.name}: ${st.error}")}\n")
+                }
+                if !st.instructions.is_empty() {
+                    new_tools.push(bloodharness.mcp.instructions_entry(st.name, st.instructions))
+                }
+            }
+            for tool in disc.tools {
+                new_tools.push(bloodharness.mcp.tool_entry(tool))
+            }
+            state.options.enabled_tools = new_tools.clone()
+            state.options.tool_specs = bloodharness.tools.specs(new_tools)
+            let pname = bloodharness.types.provider_name(state.options.provider)
+            state.options.system_prompt = system_prompt_for(cfg, state.options.model, pname, new_tools)
+            let _ = write_out("reloaded MCP: ${disc.tools.len()} tools from ${disc.servers.len()} servers\n")
+            return SlashResult { state: state, quit: false }
+        }
+        if !cfg.mcp.enabled {
+            let _ = write_out("MCP is disabled\n")
+            return SlashResult { state: state, quit: false }
+        }
+        if cfg.mcp.servers.is_empty() {
+            let _ = write_out("no MCP servers configured\n")
+            return SlashResult { state: state, quit: false }
+        }
+        let entries = bloodharness.mcp.list_servers(cfg.mcp)
+        let lines = Vec.new<str>()
+        lines.push("mcp servers (${entries.len()}):")
+        for e in entries {
+            let line = "  ${e.name}  ${e.status}  ${e.tool_count} tools"
+            if e.error.is_empty() {
+                lines.push(line)
+            } else {
+                lines.push("${line}  (${e.error})")
+            }
+        }
+        let _ = write_out("${std.text.join(lines, "\n")}\n")
+        return SlashResult { state: state, quit: false }
+    }
     let _ = write_err("${bloodharness.theme.error_line(t, "unknown command: /${name} (type /help for commands)")}\n")
     SlashResult { state: state, quit: false }
 }
@@ -534,6 +696,7 @@ pub fn run(cfg: bloodharness.config.Config) -> u8 needs { bloodharness.provider.
     let reader = LineReader.new()
     let running = true
     let exit_code: u8 = 0
+    let pending_skill = ""
     while running {
         if boxed {
             let est = bloodharness.stats.estimate_request(state.options.system_prompt, state.options.tool_specs, state.messages)
@@ -566,6 +729,7 @@ pub fn run(cfg: bloodharness.config.Config) -> u8 needs { bloodharness.provider.
                 if trimmed.is_empty() {
                     continue
                 }
+                let turn_text = ""
                 if is_slash(trimmed) {
                     let name = slash_name(trimmed)
                     let args = slash_args(trimmed)
@@ -573,19 +737,36 @@ pub fn run(cfg: bloodharness.config.Config) -> u8 needs { bloodharness.provider.
                     state = slash.state
                     if slash.quit {
                         running = false
+                        continue
+                    }
+                    if !slash.submit.is_empty() {
+                        turn_text = slash.submit.clone()
+                    }
+                    if !slash.inject.is_empty() {
+                        pending_skill = slash.inject.clone()
                     }
                 } else {
-                    let context_window = state.options.context_window
-                    let yolo = state.options.yolo
-                    let readonly = state.options.readonly
-                    let md_stream = bloodharness.theme.markdown_stream(t, width)
-                    let last_usage = bloodharness.types.Usage {}
-                    let last_context: u64 = 0
-                    let turn_tools: u64 = 0
-                    let at_line_start = false
-                    state.turn = 0
-                    state.aborted = false
-                    state = bloodharness.agent.run_turn(move state, trimmed.clone(), { ev: bloodharness.agent.AgentEvent => {
+                    if !pending_skill.is_empty() {
+                        turn_text = "${pending_skill}\n\n${trimmed}"
+                        pending_skill = ""
+                    } else {
+                        turn_text = trimmed.clone()
+                    }
+                }
+                if turn_text.is_empty() {
+                    continue
+                }
+                let context_window = state.options.context_window
+                let yolo = state.options.yolo
+                let readonly = state.options.readonly
+                let md_stream = bloodharness.theme.markdown_stream(t, width)
+                let last_usage = bloodharness.types.Usage {}
+                let last_context: u64 = 0
+                let turn_tools: u64 = 0
+                let at_line_start = false
+                state.turn = 0
+                state.aborted = false
+                state = bloodharness.agent.run_turn(move state, turn_text.clone(), { ev: bloodharness.agent.AgentEvent => {
                         match ev {
                             .TurnStart { .. } => (),
                             .TextDelta { text: chunk_text } => {
@@ -658,7 +839,6 @@ pub fn run(cfg: bloodharness.config.Config) -> u8 needs { bloodharness.provider.
                             .Done { .. } => (),
                         }
                     } }, { call: bloodharness.types.ToolCall => approve_tool(mut reader, t, yolo, readonly, call) })
-                }
             },
         }
     }

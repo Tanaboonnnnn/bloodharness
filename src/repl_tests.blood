@@ -476,3 +476,226 @@ test "repl aborts a turn on SIGINT and keeps running" {
     }
 }
 
+
+priv fn write_mem_file(path: str, content: str) needs { std.sys.Fs } {
+    let dir: Option<str> = try { .Some(std.path.parent(path)?) } catch {
+        std.NotFound { .. } => .None,
+    }
+    if dir is .Some(d) {
+        let _ = try { std.sys.Fs.make_dir_all(d)?; true } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+    let _ = try { std.sys.Fs.write(path, std.bytes.of_str(content))?; true } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn cfg_with_mcp(args: [str], mcp_json: str) -> bloodharness.config.Config {
+    let paths = bloodharness.config.Paths {
+        config_dir: "/cfg/bloodharness",
+        config_file: "/cfg/bloodharness/config.json",
+        auth_file: "/cfg/bloodharness/auth.json",
+        data_dir: "/data/bloodharness",
+        sessions_dir: "/data/bloodharness/sessions",
+    }
+    let file = bloodharness.config.FileConfig.empty()
+    let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(mcp_json)?) } catch {
+        std.json.Bad { .. } => .None,
+    }
+    file.mcp = parsed
+    bloodharness.config.resolve(bloodharness.config.parse_args(args), file, paths, "/work")
+}
+
+priv fn last_user_text() -> str needs { std.sys.Fs, std.sys.Env } {
+    let sessions = bloodharness.session.list_sessions()
+    if sessions.len() == 0 {
+        return ""
+    }
+    let opened: Option<bloodharness.session.Session> = try { .Some(bloodharness.session.open(sessions[0].id.clone())?) } catch {
+        std.sys.IoError { .. } => .None,
+        bloodharness.session.SessionError.InvalidId { .. } => .None,
+        bloodharness.session.SessionError.NotFound { .. } => .None,
+        bloodharness.session.SessionError.Corrupt { .. } => .None,
+    }
+    let .Some(s) = opened else {
+        return ""
+    }
+    let out = ""
+    for m in bloodharness.session.messages(s) {
+        if m.role is bloodharness.types.Role.User {
+            out = m.text()
+        }
+    }
+    out
+}
+
+test "repl skills lists and loads a skill into the next prompt" {
+    provide { bloodharness.provider.StubProvider(bloodharness.provider.StubReply.text("hi there")), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+        set_env()
+        write_mem_file("/work/.bloodharness/skills/release/SKILL.md", "---\nname: Release\ndescription: Ship releases\n---\nRun the release script.")
+        write_mem_file("/work/.bloodharness/skills/quiet.md", "---\nname: Quiet\ndescription: Hidden skill\ndisable-model-invocation: true\n---\nquiet body")
+        std.sys.Stdio.Capture.feed_text("/skills\n/skills release\nhello\n/quit\n")
+        let code = bloodharness.repl.run(base_cfg(["--no-context-files"]))
+        assert code == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("skills (2):")
+        assert out.contains("release  Release  Ship releases")
+        assert out.contains("quiet  Quiet  Hidden skill  [hidden]")
+        assert out.contains("loaded skill release (will be included in the next prompt)")
+        let user = last_user_text()
+        assert user.contains("<skill_content name=\"release\">")
+        assert user.contains("Run the release script.")
+        assert user.contains("hello")
+    }
+}
+
+test "repl skills unknown and disabled" {
+    provide { bloodharness.provider.StubProvider(bloodharness.provider.StubReply.text("x")), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+        set_env()
+        std.sys.Stdio.Capture.feed_text("/skills\n/skills nope\n/quit\n")
+        let code = bloodharness.repl.run(base_cfg(["--no-context-files"]))
+        assert code == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert out.contains("no skills found")
+        assert err.contains("unknown skill: nope")
+    }
+    provide { bloodharness.provider.StubProvider(bloodharness.provider.StubReply.text("x")), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+        set_env()
+        std.sys.Stdio.Capture.feed_text("/skills\n/quit\n")
+        let code = bloodharness.repl.run(base_cfg(["--no-context-files", "--no-skills"]))
+        assert code == 0
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("skills are disabled")
+    }
+}
+
+test "repl custom commands dispatch and override builtins" {
+    provide { bloodharness.provider.StubProvider(bloodharness.provider.StubReply.text("ok")), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+        set_env()
+        write_mem_file("/work/.bloodharness/commands/deploy.md", "---\ndescription: Deploy the app\n---\nDeploy $$ARGUMENTS now")
+        write_mem_file("/work/.bloodharness/commands/help.md", "---\ndescription: Custom help\n---\nCustom help prompt")
+        std.sys.Stdio.Capture.feed_text("/deploy prod\n/help\n/quit\n")
+        let code = bloodharness.repl.run(base_cfg(["--no-context-files"]))
+        assert code == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert !out.contains("commands:")
+        let user = last_user_text()
+        assert user.contains("Custom help prompt")
+        let sessions = bloodharness.session.list_sessions()
+        let opened = bloodharness.session.open(sessions[0].id.clone())?
+        let saw_deploy = false
+        for m in bloodharness.session.messages(opened) {
+            if m.role is bloodharness.types.Role.User && m.text() == "Deploy prod now" {
+                saw_deploy = true
+            }
+        }
+        assert saw_deploy
+    }
+    provide { bloodharness.provider.StubProvider(bloodharness.provider.StubReply.text("ok")), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+        set_env()
+        write_mem_file("/work/.bloodharness/commands/deploy.md", "---\ndescription: Deploy the app\n---\nDeploy $$ARGUMENTS now")
+        std.sys.Stdio.Capture.feed_text("/help\n/quit\n")
+        let code = bloodharness.repl.run(base_cfg(["--no-context-files"]))
+        assert code == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("custom commands:")
+        assert out.contains("/deploy  Deploy the app")
+        assert out.contains("/skills [id]")
+        assert out.contains("/mcp [reload]")
+    }
+}
+
+test "repl builtin init and review commands" {
+    provide { bloodharness.provider.StubProvider(bloodharness.provider.StubReply.text("ok")), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+        set_env()
+        std.sys.Stdio.Capture.feed_text("/init\n/review\n/quit\n")
+        let code = bloodharness.repl.run(base_cfg(["--no-context-files"]))
+        assert code == 0
+        let sessions = bloodharness.session.list_sessions()
+        let opened = bloodharness.session.open(sessions[0].id.clone())?
+        let saw_init = false
+        let saw_review = false
+        for m in bloodharness.session.messages(opened) {
+            if m.role is bloodharness.types.Role.User {
+                if m.text().contains("AGENTS.md") {
+                    saw_init = true
+                }
+                if m.text().contains("git diff") {
+                    saw_review = true
+                }
+            }
+        }
+        assert saw_init
+        assert saw_review
+    }
+}
+
+test "repl no-commands disables custom and builtin command dispatch" {
+    provide { bloodharness.provider.StubProvider(bloodharness.provider.StubReply.text("ok")), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+        set_env()
+        write_mem_file("/work/.bloodharness/commands/deploy.md", "---\ndescription: Deploy the app\n---\nDeploy now")
+        std.sys.Stdio.Capture.feed_text("/deploy\n/init\n/help\n/quit\n")
+        let code = bloodharness.repl.run(base_cfg(["--no-context-files", "--no-commands"]))
+        assert code == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("unknown command: /deploy")
+        assert err.contains("unknown command: /init")
+        assert out.contains("commands:")
+        assert !out.contains("custom commands:")
+    }
+}
+
+test "repl mcp slash lists servers and reloads" {
+    provide { bloodharness.provider.StubProvider(bloodharness.provider.StubReply.text("ok")), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+        set_env()
+        let cfg = cfg_with_mcp(["--no-context-files"], "{\"servers\":{\"mock\":{\"command\":[\"python3\",\"s.py\"]},\"off\":{\"command\":[\"x\"],\"disabled\":true}}}")
+        std.sys.Stdio.Capture.feed_text("/mcp\n/quit\n")
+        let code = bloodharness.repl.run(cfg)
+        assert code == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("mcp servers (2):")
+        assert out.contains("mock  error  0 tools")
+        assert out.contains("off  disabled  0 tools")
+    }
+    provide { bloodharness.provider.StubProvider(bloodharness.provider.StubReply.text("ok")), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+        set_env()
+        let cfg = cfg_with_mcp(["--no-context-files"], "{\"servers\":{\"mock\":{\"command\":[\"python3\",\"s.py\"]}}}")
+        let schema = std.json.Value.parse("{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"}}}")?
+        let tool = bloodharness.mcp.McpTool {
+            server: "mock",
+            server_norm: "mock",
+            name: "echo",
+            blood_name: "mcp__mock__echo",
+            description: "Echo text",
+            input_schema: schema,
+        }
+        cfg.tools.push(bloodharness.mcp.tool_entry(tool))
+        cfg.tools.push(bloodharness.mcp.instructions_entry("mock", "Use echo."))
+        std.sys.Stdio.Capture.feed_text("/mcp reload\n/quit\n")
+        let code = bloodharness.repl.run(cfg)
+        assert code == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert out.contains("reloaded MCP: 0 tools from 1 servers")
+        assert err.contains("mcp: server mock: spawn failed: native process spawn is not available")
+    }
+    provide { bloodharness.provider.StubProvider(bloodharness.provider.StubReply.text("ok")), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+        set_env()
+        std.sys.Stdio.Capture.feed_text("/mcp\n/quit\n")
+        let code = bloodharness.repl.run(base_cfg(["--no-context-files"]))
+        assert code == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("no MCP servers configured")
+    }
+    provide { bloodharness.provider.StubProvider(bloodharness.provider.StubReply.text("ok")), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+        set_env()
+        std.sys.Stdio.Capture.feed_text("/mcp\n/quit\n")
+        let code = bloodharness.repl.run(base_cfg(["--no-context-files", "--no-mcp"]))
+        assert code == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("MCP is disabled")
+    }
+}

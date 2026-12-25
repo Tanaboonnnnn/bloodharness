@@ -1,0 +1,159 @@
+// Tests for bloodharness.skills: frontmatter parsing, discovery precedence, flat/nested ids,
+// catalog rendering, supporting files and full-body loading. Offline via MemFs/Env.Test.
+
+namespace bloodharness.skills_tests
+
+priv fn write_file(path: str, content: str) needs { std.sys.Fs } {
+    let dir: Option<str> = try { .Some(std.path.parent(path)?) } catch {
+        std.NotFound { .. } => .None,
+    }
+    if dir is .Some(d) {
+        let _ = try { std.sys.Fs.make_dir_all(d)?; true } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+    let _ = try { std.sys.Fs.write(path, std.bytes.of_str(content))?; true } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn set_env() needs { std.sys.Env.TestControl } {
+    std.sys.Env.Test.set("HOME", "/home/tester")
+    std.sys.Env.Test.set("XDG_CONFIG_HOME", "/cfg")
+}
+
+test "frontmatter splits and parses fields" {
+    let text = "---\nname: Release Helper\ndescription: >\n  Ship releases\n  safely.\ndisable-model-invocation: true\n---\n\n# Body\nDo the thing.\n"
+    let (fm, body) = bloodharness.skills.split_frontmatter(text)
+    assert body.trim() == "# Body\nDo the thing."
+    let fields = bloodharness.skills.parse_frontmatter(fm)
+    assert bloodharness.skills.fm_get(fields, "name") is .Some("Release Helper")
+    assert bloodharness.skills.fm_get(fields, "description") is .Some("Ship releases safely.")
+    assert bloodharness.skills.fm_get(fields, "disable-model-invocation") is .Some("true")
+    assert bloodharness.skills.fm_get(fields, "missing") is .None
+    let (fm2, body2) = bloodharness.skills.split_frontmatter("no frontmatter here")
+    assert fm2 == ""
+    assert body2 == "no frontmatter here"
+    let (fm3, body3) = bloodharness.skills.split_frontmatter("---\ndescription: \"quoted: value\"\n---\nbody")
+    let f3 = bloodharness.skills.parse_frontmatter(fm3)
+    assert bloodharness.skills.fm_get(f3, "description") is .Some("quoted: value")
+    assert body3 == "body"
+}
+
+test "discovery precedence and flat nested ids" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        set_env()
+        write_file("/cfg/bloodharness/skills/global-skill.md", "---\nname: Global\ndescription: global skill\n---\nglobal body")
+        write_file("/home/tester/.agents/skills/agent-skill/SKILL.md", "---\nname: Agent\ndescription: agent skill\n---\nagent body")
+        write_file("/work/sub/deep/.agents/skills/agent-skill.md", "---\nname: Agent Local\ndescription: local agent skill\n---\nlocal body")
+        write_file("/work/.bloodharness/skills/release/SKILL.md", "---\nname: Release\ndescription: release skill\n---\nrelease body")
+        write_file("/work/.bloodharness/skills/teams/qa/SKILL.md", "---\nname: QA\ndescription: qa skill\n---\nqa body")
+        write_file("/work/.bloodharness/skills/hidden.md", "---\nname: Hidden\ndescription: hidden skill\ndisable-model-invocation: true\n---\nhidden body")
+        write_file("/work/.bloodharness/skills/nodesc.md", "---\nname: NoDesc\n---\nnodesc body")
+        write_file("/work/.bloodharness/skills/.secret/x.md", "---\ndescription: secret\n---\nsecret")
+        write_file("/work/.bloodharness/skills/node_modules/x.md", "---\ndescription: dep\n---\ndep")
+        write_file("/work/.bloodharness/skills/dup.md", "---\ndescription: ancestor dup\n---\nancestor")
+        write_file("/work/sub/deep/.bloodharness/skills/dup.md", "---\ndescription: cwd dup\n---\ncwd")
+        write_file("/work/.bloodharness/skills/ancestor.md", "---\ndescription: ancestor skill\n---\nancestor body")
+        let skills = bloodharness.skills.discover("/work/sub/deep")
+        let ids = Vec.new<str>()
+        for s in skills {
+            ids.push(s.id.clone())
+        }
+        assert ids.contains("global-skill")
+        assert ids.contains("agent-skill")
+        assert ids.contains("release")
+        assert ids.contains("qa")
+        assert ids.contains("hidden")
+        assert ids.contains("nodesc")
+        assert ids.contains("dup")
+        assert ids.contains("ancestor")
+        assert !ids.contains("x")
+        assert !ids.contains("secret")
+        let agent = bloodharness.skills.find(skills, "agent-skill")
+        assert agent is .Some(a) && a.name == "Agent Local"
+        let dup = bloodharness.skills.find(skills, "dup")
+        assert dup is .Some(d) && d.description == "cwd dup"
+        let release = bloodharness.skills.find(skills, "release")
+        assert release is .Some(r) && r.nested && r.dir == "/work/.bloodharness/skills/release"
+        let global = bloodharness.skills.find(skills, "global-skill")
+        assert global is .Some(g) && !g.nested
+        let hidden = bloodharness.skills.find(skills, "hidden")
+        assert hidden is .Some(h) && h.hidden
+    }
+}
+
+test "catalog renders advertised skills and caps descriptions" {
+    let skills = Vec.new<bloodharness.skills.Skill>()
+    let long = ""
+    let i: u64 = 0
+    while i < 250 {
+        long.push("x")
+        i += 1
+    }
+    skills.push(bloodharness.skills.Skill { id: "alpha", name: "Alpha", description: "First skill", path: "/s/alpha.md", dir: "/s", hidden: false, nested: false })
+    skills.push(bloodharness.skills.Skill { id: "hidden", name: "Hidden", description: "Hidden skill", path: "/s/hidden.md", dir: "/s", hidden: true, nested: false })
+    skills.push(bloodharness.skills.Skill { id: "nodesc", name: "NoDesc", description: "", path: "/s/nodesc.md", dir: "/s", hidden: false, nested: false })
+    skills.push(bloodharness.skills.Skill { id: "long", name: "Long", description: long.clone(), path: "/s/long.md", dir: "/s", hidden: false, nested: false })
+    let cat = bloodharness.skills.catalog_section(skills)
+    assert cat.contains("Skills provide specialized instructions")
+    assert cat.contains("<available_skills>")
+    assert cat.contains("<id>alpha</id>")
+    assert cat.contains("<name>Alpha</name>")
+    assert cat.contains("<description>First skill</description>")
+    assert !cat.contains("Hidden skill")
+    assert !cat.contains("NoDesc")
+    assert cat.contains("…")
+    assert bloodharness.skills.advertised_count(skills) == 2
+    let empty = Vec.new<bloodharness.skills.Skill>()
+    assert bloodharness.skills.catalog_section(empty) == ""
+    assert bloodharness.skills.advertised_count(empty) == 0
+}
+
+test "catalog escapes xml" {
+    let skills = Vec.new<bloodharness.skills.Skill>()
+    skills.push(bloodharness.skills.Skill { id: "a&b", name: "A <B>", description: "Use \"quotes\" & <tags>", path: "/s/a.md", dir: "/s", hidden: false, nested: false })
+    let cat = bloodharness.skills.catalog_section(skills)
+    assert cat.contains("<id>a&amp;b</id>")
+    assert cat.contains("<name>A &lt;B&gt;</name>")
+    assert cat.contains("Use &quot;quotes&quot; &amp; &lt;tags&gt;")
+}
+
+test "skill body loader strips frontmatter and lists supporting files" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        set_env()
+        write_file("/work/.bloodharness/skills/release/SKILL.md", "---\nname: Release\ndescription: release skill\n---\n# Release\n\nRun the release script.\n")
+        write_file("/work/.bloodharness/skills/release/scripts/ship.sh", "#!/bin/sh\necho ship\n")
+        write_file("/work/.bloodharness/skills/release/references/checklist.md", "- check\n")
+        write_file("/work/.bloodharness/skills/release/.hidden/secret.txt", "secret")
+        write_file("/work/.bloodharness/skills/flat.md", "---\nname: Flat\ndescription: flat skill\n---\nflat body\n")
+        let skills = bloodharness.skills.discover("/work")
+        let release = bloodharness.skills.find(skills, "release")
+        assert release is .Some(_)
+        let .Some(r) = release else {
+            return
+        }
+        let content = bloodharness.skills.load_skill(r)
+        assert content.contains("<skill_content name=\"release\">")
+        assert content.contains("# Skill: Release")
+        assert content.contains("Run the release script.")
+        assert !content.contains("description: release skill")
+        assert content.contains("Base directory for this skill: /work/.bloodharness/skills/release")
+        assert content.contains("<skill_files>")
+        assert content.contains("<file>references/checklist.md</file>")
+        assert content.contains("<file>scripts/ship.sh</file>")
+        assert !content.contains("SKILL.md</file>")
+        assert !content.contains("secret.txt")
+        let flat = bloodharness.skills.find(skills, "flat")
+        assert flat is .Some(_)
+        let .Some(f) = flat else {
+            return
+        }
+        let flat_content = bloodharness.skills.load_skill(f)
+        assert flat_content.contains("flat body")
+        assert !flat_content.contains("<skill_files>")
+        let by_id = bloodharness.skills.load_by_id("/work", "@release")
+        assert by_id is .Some(c) && c.contains("Run the release script.")
+        assert bloodharness.skills.load_by_id("/work", "nope") is .None
+    }
+}
