@@ -32,3 +32,19 @@ test "estimate messages counts blocks" {
     ms.push(bloodharness.types.Message.user("hi"))
     assert bloodharness.stats.estimate_messages(ms) >= 5
 }
+
+test "compute_with_mcp splits mcp tool tokens" {
+    let params = std.json.Value.parse("{\"type\":\"object\"}")?
+    let builtin = Vec.new<bloodharness.types.ToolSpec>()
+    builtin.push(bloodharness.types.ToolSpec { name: "read", description: "Read", parameters: params.clone() })
+    let mcp = Vec.new<bloodharness.types.ToolSpec>()
+    mcp.push(bloodharness.types.ToolSpec { name: "mcp__mock__echo", description: "Echo", parameters: params.clone() })
+    let s = bloodharness.stats.compute_with_mcp("hello", builtin, mcp)
+    assert s.tool_count == 1
+    assert s.mcp_tool_count == 1
+    assert s.mcp_tools_bytes > 0
+    assert s.mcp_tools_tokens == (s.mcp_tools_bytes + 3) / 4
+    assert s.overhead_tokens == s.prompt_tokens + s.tools_tokens + s.mcp_tools_tokens
+    let s2 = bloodharness.stats.compute("hello", builtin)
+    assert s2.mcp_tool_count == 0 && s2.mcp_tools_bytes == 0 && s2.mcp_tools_tokens == 0
+}

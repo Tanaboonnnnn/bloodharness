@@ -415,3 +415,63 @@ test "exec json emits compaction before the request" {
         assert saw_text
     }
 }
+
+priv fn mcp_cfg() -> bloodharness.config.Config {
+    let paths = bloodharness.config.Paths {
+        config_dir: "/tmp/bh",
+        config_file: "/tmp/bh/config.json",
+        auth_file: "/tmp/bh/auth.json",
+        data_dir: "/tmp/bh-data",
+        sessions_dir: "/tmp/bh-data/sessions",
+    }
+    let file = bloodharness.config.FileConfig.empty()
+    file.mcp = .Some(std.json.Value.parse("{\"servers\":{\"off\":{\"command\":[\"nope\"],\"disabled\":true}}}") ?? std.json.Value.Null)
+    bloodharness.config.resolve(bloodharness.config.parse_args([]), file, paths, "/work")
+}
+
+test "mcp list with no servers" {
+    provide { std.sys.Stdio.Capture, std.sys.Process.Test, std.sys.Env.Test } {
+        let code = bloodharness.cli.cmd_mcp_list(cfg(), false)
+        assert code == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("no MCP servers configured")
+    }
+}
+
+test "mcp list json with no servers" {
+    provide { std.sys.Stdio.Capture, std.sys.Process.Test, std.sys.Env.Test } {
+        let code = bloodharness.cli.cmd_mcp_list(cfg(), true)
+        assert code == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.trim() == "[]"
+    }
+}
+
+test "mcp list reports disabled servers without spawning" {
+    provide { std.sys.Stdio.Capture, std.sys.Process.Test, std.sys.Env.Test } {
+        let code = bloodharness.cli.cmd_mcp_list(mcp_cfg(), true)
+        assert code == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        let v = std.json.Value.parse(out)?
+        assert v is .List { items } && items.len() == 1
+        let first = v.at(0)?
+        assert first.get("name")?.as_str() is .Some("off")
+        assert first.get("status")?.as_str() is .Some("disabled")
+        assert first.get("tool_count")?.as_u64() is .Some(0)
+    }
+}
+
+test "mcp test unknown and disabled servers" {
+    provide { std.sys.Stdio.Capture, std.sys.Process.Test, std.sys.Env.Test } {
+        let code = bloodharness.cli.cmd_mcp_test(cfg(), "nope")
+        assert code == 1
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("unknown MCP server")
+    }
+    provide { std.sys.Stdio.Capture, std.sys.Process.Test, std.sys.Env.Test } {
+        let code = bloodharness.cli.cmd_mcp_test(mcp_cfg(), "off")
+        assert code == 1
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("disabled")
+    }
+}

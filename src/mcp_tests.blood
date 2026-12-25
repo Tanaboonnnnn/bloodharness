@@ -1,0 +1,428 @@
+// Tests for bloodharness.mcp: config parsing, tool naming, JSON-RPC framing,
+// handshake/pagination/tools-call over a fake exchange, schema conversion, permissions,
+// prompt section and stats split. All offline: no real child process is spawned.
+
+namespace bloodharness.mcp_tests
+
+priv fn fast_timeouts() -> bloodharness.mcp.McpTimeouts {
+    bloodharness.mcp.McpTimeouts { startup_ms: 1000, catalog_ms: 1000, exec_ms: 1000 }
+}
+
+priv fn init_reply(id: u64, instructions: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${id},\"result\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"mock\",\"version\":\"1.0\"},\"instructions\":${bloodharness.mcp.json_quote(instructions)}}}"
+}
+
+priv fn tools_reply(id: u64, tools_json: str, next_cursor: str) -> str {
+    if next_cursor.is_empty() {
+        "{\"jsonrpc\":\"2.0\",\"id\":${id},\"result\":{\"tools\":${tools_json}}}"
+    } else {
+        "{\"jsonrpc\":\"2.0\",\"id\":${id},\"result\":{\"tools\":${tools_json},\"nextCursor\":${bloodharness.mcp.json_quote(next_cursor)}}}"
+    }
+}
+
+priv fn call_reply(id: u64, text: str, is_error: bool) -> str {
+    let err = if is_error { "true" } else { "false" }
+    "{\"jsonrpc\":\"2.0\",\"id\":${id},\"result\":{\"content\":[{\"type\":\"text\",\"text\":${bloodharness.mcp.json_quote(text)}}],\"isError\":${err}}}"
+}
+
+priv fn run_script(replies: Vec<str>, server_name: str, server_norm: str, timeouts: bloodharness.mcp.McpTimeouts, mode: bloodharness.mcp.SessionMode) -> (Result<bloodharness.mcp.SessionResult, bloodharness.mcp.McpError>, Vec<str>) {
+    let sent = Vec.new<str>()
+    let queue = std.VecDeque.new<str>()
+    for r in replies {
+        queue.push_back(r.clone())
+    }
+    let result = bloodharness.mcp.run_session({ (line: str, read: bool, timeout_ns: u64) -> Result<Option<str>, bloodharness.mcp.McpError> => {
+        let _ = timeout_ns
+        if !line.is_empty() {
+            sent.push(line.clone())
+        }
+        if !read {
+            return .Ok(.None)
+        }
+        if queue.len() > 0 {
+            let x = queue.pop_front() ?? ""
+            .Ok(.Some(x))
+        } else {
+            .Ok(.None)
+        }
+    } }, server_name, server_norm, timeouts, mode)
+    (result, sent)
+}
+
+priv fn sample_tool() -> bloodharness.mcp.McpTool {
+    let schema = try { std.json.Value.parse("{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"}},\"required\":[\"text\"]}")? } catch {
+        std.json.Bad { .. } => std.json.Value.Null,
+    }
+    bloodharness.mcp.McpTool {
+        server: "mock",
+        server_norm: "mock",
+        name: "echo",
+        blood_name: "mcp__mock__echo",
+        description: "Echo text",
+        input_schema: schema,
+    }
+}
+
+test "parse mcp config" {
+    let none = bloodharness.mcp.parse_config(.None)
+    assert none.enabled
+    assert none.servers.len() == 0
+    assert none.timeouts.startup_ms == 30000
+    assert none.timeouts.catalog_ms == 30000
+    assert none.timeouts.exec_ms == 600000
+    let v = std.json.Value.parse("{\"enabled\":false,\"timeout\":{\"startup\":1000,\"catalog_ms\":2000,\"execution\":3000},\"servers\":{\"mock\":{\"command\":[\"python3\",\"server.py\"],\"env\":{\"A\":\"1\"},\"cwd\":\"/tmp\",\"disabled\":true,\"timeout_ms\":5000},\"alt\":{\"command\":\"single\",\"environment\":{\"B\":\"2\"}}}}")?
+    let cfg = bloodharness.mcp.parse_config(.Some(v))
+    assert !cfg.enabled
+    assert cfg.timeouts.startup_ms == 1000
+    assert cfg.timeouts.catalog_ms == 2000
+    assert cfg.timeouts.exec_ms == 3000
+    assert cfg.servers.len() == 2
+    let s = cfg.servers[0]
+    assert s.name == "mock"
+    assert s.command.len() == 2 && s.command[0] == "python3"
+    assert s.env.len() == 1 && s.env[0].0 == "A" && s.env[0].1 == "1"
+    assert s.cwd == "/tmp"
+    assert s.disabled
+    assert s.timeout_ms == 5000
+    let et = bloodharness.mcp.McpConfig.effective_timeouts(cfg, s)
+    assert et.startup_ms == 5000 && et.catalog_ms == 5000 && et.exec_ms == 3000
+    assert bloodharness.mcp.McpConfig.find_server(cfg, "mock") is .Some(found) && found.name == "mock"
+    assert bloodharness.mcp.McpConfig.find_server(cfg, "nope") is .None
+    assert bloodharness.mcp.McpServerConfig.display_command(s) == "python3 server.py"
+    let b = cfg.servers[1]
+    assert b.name == "alt"
+    assert b.command.len() == 1 && b.command[0] == "single"
+    assert b.env.len() == 1 && b.env[0].0 == "B" && b.env[0].1 == "2"
+    assert cfg.errors.len() == 0
+    let bad = std.json.Value.parse("{\"servers\":{\"x\":{\"command\":[1]},\"y\":\"nope\"}}")?
+    let cfg2 = bloodharness.mcp.parse_config(.Some(bad))
+    assert cfg2.errors.len() >= 2
+    let notobj = std.json.Value.parse("[]")?
+    let cfg3 = bloodharness.mcp.parse_config(.Some(notobj))
+    assert cfg3.errors.len() == 1
+}
+
+test "tool naming and collisions" {
+    assert bloodharness.mcp.normalize_name("context 7") == "context_7"
+    assert bloodharness.mcp.normalize_name("resolve.library/id") == "resolve_library_id"
+    assert bloodharness.mcp.normalize_name("") == "_"
+    assert bloodharness.mcp.blood_tool_name("mock", "echo") == "mcp__mock__echo"
+    assert bloodharness.mcp.is_tool_name("mcp__mock__echo")
+    assert !bloodharness.mcp.is_tool_name("mcp__")
+    assert !bloodharness.mcp.is_tool_name("read")
+    let norms = Vec.new<str>()
+    norms.push("mock")
+    norms.push("my_server")
+    let split = bloodharness.mcp.split_tool_name("mcp__my_server__echo", norms)
+    assert split is .Some(p) && p.0 == "my_server" && p.1 == "echo"
+    let split2 = bloodharness.mcp.split_tool_name("mcp__mock__echo", norms)
+    assert split2 is .Some(p2) && p2.0 == "mock" && p2.1 == "echo"
+    assert bloodharness.mcp.split_tool_name("mcp__other__echo", norms) is .None
+    let dup = std.json.Value.parse("{\"servers\":{\"a b\":{\"command\":[\"x\"]},\"a_b\":{\"command\":[\"y\"]}}}")?
+    let cfg = bloodharness.mcp.parse_config(.Some(dup))
+    let sn = bloodharness.mcp.McpConfig.server_norms(cfg)
+    assert sn.len() == 2
+    assert sn[0] == "a_b"
+    assert sn[1] == "a_b_2"
+    assert bloodharness.mcp.McpConfig.server_norm_for(cfg, "a_b") == "a_b_2"
+}
+
+test "json rpc framing" {
+    let line = bloodharness.mcp.request_line(7, "tools/list", "{}")
+    assert line == "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/list\",\"params\":{}}"
+    let notif = bloodharness.mcp.notification_line("notifications/initialized", "")
+    assert notif == "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"
+    let err = bloodharness.mcp.response_error_line(3, -32601, "nope")
+    assert err.contains("\"code\":-32601")
+    assert err.contains("\"message\":\"nope\"")
+    let (lines, rest) = bloodharness.mcp.split_complete_lines("one\ntwo\nthr")
+    assert lines.len() == 2 && lines[0] == "one" && lines[1] == "two" && rest == "thr"
+    let (lines2, rest2) = bloodharness.mcp.split_complete_lines("a\r\n\nb\r\n")
+    assert lines2.len() == 2 && lines2[0] == "a" && lines2[1] == "b" && rest2 == ""
+    let (lines3, rest3) = bloodharness.mcp.split_complete_lines("partial")
+    assert lines3.len() == 0 && rest3 == "partial"
+    let (lines4, rest4) = bloodharness.mcp.split_complete_lines("{\"a\":1}\n{\"b\":2}\n")
+    assert lines4.len() == 2 && rest4 == ""
+}
+
+test "parse rpc messages" {
+    let ok = bloodharness.mcp.parse_message("{\"jsonrpc\":\"2.0\",\"id\":5,\"result\":{\"x\":1}}")?
+    assert ok.id is .Some(5)
+    let is_result = false
+    match ok.kind {
+        .Result { result } => {
+            is_result = result.get("x")?.as_u64() is .Some(1)
+        },
+        _ => (),
+    }
+    assert is_result
+    let er = bloodharness.mcp.parse_message("{\"jsonrpc\":\"2.0\",\"id\":6,\"error\":{\"code\":-32601,\"message\":\"nope\"}}")?
+    assert er.id is .Some(6)
+    let is_error = false
+    match er.kind {
+        .Error { code, message } => {
+            is_error = code == -32601 && message == "nope"
+        },
+        _ => (),
+    }
+    assert is_error
+    let notif = bloodharness.mcp.parse_message("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/message\",\"params\":{\"data\":\"hi\"}}")?
+    assert notif.id is .None
+    assert notif.kind is .Notification { .. }
+    let req = bloodharness.mcp.parse_message("{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"ping\"}")?
+    assert req.id is .Some(9)
+    assert req.kind is .Request { .. }
+    assert bloodharness.mcp.parse_message("{bad") is .Err(_)
+    assert bloodharness.mcp.parse_message("{\"jsonrpc\":\"1.0\",\"id\":1,\"result\":{}}") is .Err(_)
+    assert bloodharness.mcp.parse_message("{\"jsonrpc\":\"2.0\",\"id\":1}") is .Err(_)
+}
+
+test "handshake and paginated tools list" {
+    let replies = Vec.new<str>()
+    replies.push(init_reply(1, "Use echo."))
+    replies.push(tools_reply(2, "[{\"name\":\"echo\",\"description\":\"Echo text\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"}},\"required\":[\"text\"]}}]", "page2"))
+    replies.push(tools_reply(3, "[{\"name\":\"add\",\"description\":\"Add numbers\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"integer\"},\"b\":{\"type\":\"integer\"}}}}]", ""))
+    let (res, sent) = run_script(replies, "mock", "mock", fast_timeouts(), bloodharness.mcp.SessionMode.ListTools)
+    let session = res?
+    assert sent.len() == 4
+    assert sent[0].contains("\"method\":\"initialize\"")
+    assert sent[0].contains("\"id\":1")
+    assert sent[0].contains("\"protocolVersion\":\"2025-06-18\"")
+    assert sent[0].contains("\"name\":\"bloodharness\"")
+    assert sent[1] == "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"
+    assert sent[2].contains("\"method\":\"tools/list\"")
+    assert sent[2].contains("\"id\":2")
+    assert sent[3].contains("\"cursor\":\"page2\"")
+    assert sent[3].contains("\"id\":3")
+    assert session.init.instructions == "Use echo."
+    assert session.init.protocol_version == "2025-06-18"
+    assert session.init.server_name == "mock"
+    assert session.tools.len() == 2
+    assert session.tools[0].blood_name == "mcp__mock__echo"
+    assert session.tools[1].blood_name == "mcp__mock__add"
+    assert session.tools[0].input_schema.is_object()
+}
+
+test "tools call via fake transport" {
+    let replies = Vec.new<str>()
+    replies.push(init_reply(1, ""))
+    replies.push(tools_reply(2, "[{\"name\":\"echo\",\"description\":\"Echo text\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"}}}}]", ""))
+    replies.push(call_reply(3, "echo: hi", false))
+    let args = std.json.Value.parse("{\"text\":\"hi\"}")?
+    let mode = bloodharness.mcp.SessionMode.CallTool { blood_name: "mcp__mock__echo", arguments: args }
+    let (res, sent) = run_script(replies, "mock", "mock", fast_timeouts(), mode)
+    let session = res?
+    assert sent.len() == 4
+    assert sent[3].contains("\"method\":\"tools/call\"")
+    assert sent[3].contains("\"name\":\"echo\"")
+    assert sent[3].contains("\"arguments\":{\"text\":\"hi\"}")
+    let content = ""
+    let is_error = true
+    if session.call is .Some(call) {
+        content = call.content.clone()
+        is_error = call.is_error
+    }
+    assert content == "echo: hi"
+    assert !is_error
+}
+
+test "tools call error result and unknown tool" {
+    let replies = Vec.new<str>()
+    replies.push(init_reply(1, ""))
+    replies.push(tools_reply(2, "[{\"name\":\"echo\",\"description\":\"Echo text\",\"inputSchema\":{\"type\":\"object\"}}]", ""))
+    replies.push(call_reply(3, "boom", true))
+    let args = std.json.Value.parse("{}")?
+    let mode = bloodharness.mcp.SessionMode.CallTool { blood_name: "mcp__mock__echo", arguments: args }
+    let (res, sent) = run_script(replies, "mock", "mock", fast_timeouts(), mode)
+    let session = res?
+    let content = ""
+    let is_error = false
+    if session.call is .Some(call) {
+        content = call.content.clone()
+        is_error = call.is_error
+    }
+    assert content == "boom"
+    assert is_error
+    let replies2 = Vec.new<str>()
+    replies2.push(init_reply(1, ""))
+    replies2.push(tools_reply(2, "[{\"name\":\"echo\",\"description\":\"Echo text\",\"inputSchema\":{\"type\":\"object\"}}]", ""))
+    let args2 = std.json.Value.parse("{}")?
+    let mode2 = bloodharness.mcp.SessionMode.CallTool { blood_name: "mcp__mock__nope", arguments: args2 }
+    let (res2, sent2) = run_script(replies2, "mock", "mock", fast_timeouts(), mode2)
+    assert res2 is .Err(_)
+    assert sent2.len() == 3
+}
+
+test "notifications and server requests are handled" {
+    let replies = Vec.new<str>()
+    replies.push("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/message\",\"params\":{\"level\":\"info\",\"data\":\"hi\"}}")
+    replies.push("{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"ping\"}")
+    replies.push(init_reply(1, ""))
+    replies.push(tools_reply(2, "[{\"name\":\"echo\",\"description\":\"Echo\",\"inputSchema\":{\"type\":\"object\"}}]", ""))
+    let (res, sent) = run_script(replies, "mock", "mock", fast_timeouts(), bloodharness.mcp.SessionMode.ListTools)
+    let session = res?
+    assert session.tools.len() == 1
+    assert sent.len() == 4
+    assert sent[1].contains("\"id\":99")
+    assert sent[1].contains("\"result\":{}")
+    let replies2 = Vec.new<str>()
+    replies2.push("{\"jsonrpc\":\"2.0\",\"id\":77,\"method\":\"roots/list\"}")
+    replies2.push(init_reply(1, ""))
+    replies2.push(tools_reply(2, "[]", ""))
+    let (res2, sent2) = run_script(replies2, "mock", "mock", fast_timeouts(), bloodharness.mcp.SessionMode.ListTools)
+    let session2 = res2?
+    assert session2.tools.len() == 0
+    assert sent2[1].contains("\"id\":77")
+    assert sent2[1].contains("-32601")
+}
+
+test "rpc errors, timeouts and eof" {
+    let replies = Vec.new<str>()
+    replies.push("{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32603,\"message\":\"boom\"}}")
+    let (res, sent) = run_script(replies, "mock", "mock", fast_timeouts(), bloodharness.mcp.SessionMode.ListTools)
+    assert res is .Err(_)
+    let is_rpc = false
+    match res {
+        .Err(.Rpc { code, message }) => {
+            is_rpc = code == -32603 && message == "boom"
+        },
+        _ => (),
+    }
+    assert is_rpc
+    let timeout_res = bloodharness.mcp.run_session({ (line: str, read: bool, timeout_ns: u64) -> Result<Option<str>, bloodharness.mcp.McpError> => {
+        let _ = line
+        let _ = read
+        let _ = timeout_ns
+        .Err(bloodharness.mcp.McpError.Timeout { message: "timed out" })
+    } }, "mock", "mock", fast_timeouts(), bloodharness.mcp.SessionMode.ListTools)
+    let is_timeout = false
+    match timeout_res {
+        .Err(.Timeout { .. }) => { is_timeout = true },
+        _ => (),
+    }
+    assert is_timeout
+    let eof_res = bloodharness.mcp.run_session({ (line: str, read: bool, timeout_ns: u64) -> Result<Option<str>, bloodharness.mcp.McpError> => {
+        let _ = line
+        let _ = read
+        let _ = timeout_ns
+        .Ok(.None)
+    } }, "mock", "mock", fast_timeouts(), bloodharness.mcp.SessionMode.ListTools)
+    let is_closed = false
+    match eof_res {
+        .Err(.Closed { .. }) => { is_closed = true },
+        _ => (),
+    }
+    assert is_closed
+}
+
+test "schema conversion and entry roundtrip" {
+    let tool = sample_tool()
+    let spec = bloodharness.mcp.McpTool.to_spec(tool)
+    assert spec.name == "mcp__mock__echo"
+    assert spec.description == "Echo text"
+    assert spec.parameters.is_object()
+    let entry = bloodharness.mcp.tool_entry(tool)
+    assert entry.starts_with("mcp__mock__echo")
+    let parsed = bloodharness.mcp.parse_tool_entry(entry)
+    assert parsed is .Some(ps) && ps.name == "mcp__mock__echo" && ps.description == "Echo text"
+    let no_schema = bloodharness.mcp.McpTool {
+        server: "mock",
+        server_norm: "mock",
+        name: "echo",
+        blood_name: "mcp__mock__echo",
+        description: "",
+        input_schema: std.json.Value.Null,
+    }
+    let spec2 = bloodharness.mcp.McpTool.to_spec(no_schema)
+    assert spec2.parameters.is_object()
+    assert spec2.description.contains("MCP tool echo from server mock")
+    let ie = bloodharness.mcp.instructions_entry("mock", "Use echo.")
+    assert bloodharness.mcp.is_instructions_entry(ie)
+    let pair = bloodharness.mcp.parse_instructions_entry(ie)
+    assert pair is .Some(p) && p.0 == "mock" && p.1 == "Use echo."
+    assert bloodharness.mcp.parse_tool_entry("read") is .None
+    assert bloodharness.mcp.parse_tool_entry("mcp__mock__echo") is .None
+    assert bloodharness.mcp.parse_tool_entry("mcp__mock__echo\u{1F}{bad") is .None
+    assert bloodharness.mcp.parse_instructions_entry("mcp-instructions\u{1F}{bad") is .None
+}
+
+test "mcp tools are known, gated like bash and specs pass through" {
+    assert bloodharness.tools.is_known("mcp__mock__echo")
+    assert !bloodharness.tools.is_read_only("mcp__mock__echo")
+    assert bloodharness.tools.requires_approval("mcp__mock__echo")
+    assert bloodharness.tools.validate_args("mcp__mock__echo", std.json.Value.parse("{\"text\":\"hi\"}")?) is .None
+    assert bloodharness.tools.validate_args("mcp__mock__echo", std.json.Value.parse("[]")?) is .Some(_)
+    let entry = bloodharness.mcp.tool_entry(sample_tool())
+    let enabled = Vec.new<str>()
+    enabled.push("read")
+    enabled.push(entry)
+    let specs = bloodharness.tools.specs(enabled)
+    assert specs.len() == 2
+    assert specs[1].name == "mcp__mock__echo"
+    let json = bloodharness.tools.declarations_json(enabled)
+    assert json.contains("\"name\":\"mcp__mock__echo\"")
+}
+
+test "execute denies mcp tools in readonly mode and rejects bad args" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test } {
+        let call = bloodharness.types.ToolCall { id: "c1", name: "mcp__mock__echo", arguments: "{\"text\":\"hi\"}" }
+        let out = bloodharness.tools.execute(call, "/tmp", true)
+        assert out.is_error && out.content.contains("read-only")
+        let bad = bloodharness.types.ToolCall { id: "c2", name: "mcp__mock__echo", arguments: "[]" }
+        let out2 = bloodharness.tools.execute(bad, "/tmp", false)
+        assert out2.is_error && out2.content.contains("invalid arguments")
+        let missing = bloodharness.types.ToolCall { id: "c3", name: "mcp__mock__echo", arguments: "{\"text\":\"hi\"}" }
+        let out3 = bloodharness.tools.execute(missing, "/tmp", false)
+        assert out3.is_error && out3.content.contains("unknown MCP tool")
+    }
+}
+
+test "execute_tool honors --no-mcp" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test } {
+        std.sys.Env.Test.push_arg("--no-mcp")
+        let call = bloodharness.types.ToolCall { id: "c1", name: "mcp__mock__echo", arguments: "{\"text\":\"hi\"}" }
+        let out = bloodharness.tools.execute(call, "/tmp", false)
+        assert out.is_error && out.content.contains("MCP is disabled")
+    }
+}
+
+test "prompt mcp instructions section" {
+    let none = Vec.new<str>()
+    assert bloodharness.prompt.mcp_instructions_section(none) == ""
+    let enabled = Vec.new<str>()
+    enabled.push("read")
+    enabled.push(bloodharness.mcp.instructions_entry("mock", "Use echo."))
+    let section = bloodharness.prompt.mcp_instructions_section(enabled)
+    assert section.contains("<mcp_instructions>")
+    assert section.contains("<server name=\"mock\">")
+    assert section.contains("Use echo.")
+    assert !section.contains("MCP tools are named")
+    let with_tool = Vec.new<str>()
+    with_tool.push(bloodharness.mcp.tool_entry(sample_tool()))
+    let section2 = bloodharness.prompt.mcp_instructions_section(with_tool)
+    assert section2.contains("MCP tools are named mcp__<server>__<tool>")
+    let prompt = bloodharness.prompt.build("gpt-5.2", "openai", "/work", enabled, "")
+    assert prompt.contains("<mcp_instructions>")
+    let plain = bloodharness.prompt.base_prompt("gpt-5.2", "openai", "/work", bloodharness.tools.default_tools())
+    assert !plain.contains("<mcp_instructions>")
+}
+
+test "stats split mcp tools" {
+    let params = std.json.Value.parse("{\"type\":\"object\"}")?
+    let builtin = Vec.new<bloodharness.types.ToolSpec>()
+    builtin.push(bloodharness.types.ToolSpec { name: "read", description: "Read", parameters: params.clone() })
+    let mcp = Vec.new<bloodharness.types.ToolSpec>()
+    mcp.push(bloodharness.types.ToolSpec { name: "mcp__mock__echo", description: "Echo", parameters: params.clone() })
+    let s = bloodharness.stats.compute_with_mcp("hello", builtin, mcp)
+    assert s.tool_count == 1
+    assert s.mcp_tool_count == 1
+    assert s.mcp_tools_bytes > 0
+    assert s.mcp_tools_tokens == (s.mcp_tools_bytes + 3) / 4
+    assert s.overhead_tokens == s.prompt_tokens + s.tools_tokens + s.mcp_tools_tokens
+    let json = bloodharness.stats.to_json(s)
+    assert json.contains("\"mcp_tools_bytes\":")
+    assert json.contains("\"mcp_tools_tokens\":")
+    assert json.contains("\"mcp_tool_count\":1")
+    let s2 = bloodharness.stats.compute("hello", builtin)
+    assert s2.mcp_tool_count == 0 && s2.mcp_tools_bytes == 0 && s2.mcp_tools_tokens == 0
+}

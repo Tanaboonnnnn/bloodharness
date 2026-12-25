@@ -74,7 +74,7 @@ pub fn all_tools() -> Vec<str> {
     out
 }
 
-pub fn is_known(name: str) -> bool {
+pub fn is_builtin(name: str) -> bool {
     for t in all_tools() {
         if t == name {
             return true
@@ -83,17 +83,21 @@ pub fn is_known(name: str) -> bool {
     false
 }
 
+pub fn is_known(name: str) -> bool {
+    is_builtin(name) || bloodharness.mcp.is_tool_name(name)
+}
+
 pub fn is_read_only(name: str) -> bool {
     name == "read" || name == "grep" || name == "glob" || name == "ls"
 }
 
 pub fn requires_approval(name: str) -> bool {
-    name == "bash" || name == "edit" || name == "write"
+    name == "bash" || name == "edit" || name == "write" || bloodharness.mcp.is_tool_name(name)
 }
 
 pub fn validate_tool_list(names: Vec<str>) -> Option<str> {
     for name in names {
-        if !is_known(name) {
+        if !is_builtin(name) {
             return .Some("unknown tool: ${name} (known: read, bash, edit, write, grep, glob, ls)")
         }
     }
@@ -116,7 +120,7 @@ pub fn parse_tool_list(spec: str) -> Option<Vec<str>> {
         if name.is_empty() {
             continue
         }
-        if !is_known(name) {
+        if !is_builtin(name) {
             return .None
         }
         let present = false
@@ -167,6 +171,8 @@ pub fn specs(enabled: Vec<str>) -> Vec<bloodharness.types.ToolSpec> {
     let out = Vec.new<bloodharness.types.ToolSpec>()
     for name in enabled {
         if spec_for(name) is .Some(spec) {
+            out.push(spec)
+        } else if bloodharness.mcp.parse_tool_entry(name) is .Some(spec) {
             out.push(spec)
         }
     }
@@ -234,6 +240,9 @@ pub fn validate_args(name: str, args: std.json.Value) -> Option<str> {
     }
     if !args.is_object() {
         return .Some("arguments must be a JSON object")
+    }
+    if bloodharness.mcp.is_tool_name(name) {
+        return .None
     }
     let err: Option<str> = if name == "read" {
         let e = check_str(args, "path", true)
@@ -393,6 +402,9 @@ pub fn execute(call: bloodharness.types.ToolCall, cwd: str, readonly: bool) -> T
     }
     if validate_args(call.name, args) is .Some(msg) {
         return ToolCallOutcome.err(msg)
+    }
+    if bloodharness.mcp.is_tool_name(call.name) {
+        return bloodharness.mcp.execute_tool(call.name, args, cwd)
     }
     if call.name == "read" {
         return read_file(opt_str(args, "path") ?? "", opt_u64(args, "offset"), opt_u64(args, "limit"), cwd)

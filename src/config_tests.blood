@@ -93,3 +93,33 @@ test "paths honor XDG and help mentions commands" {
     assert h.contains("--yolo")
     assert bloodharness.config.version_text().contains("0.1.0")
 }
+
+test "parse mcp commands and no-mcp flag" {
+    let l = bloodharness.config.parse_args(["mcp", "list", "--json"])
+    assert l.command is .McpList { json: true }
+    let l2 = bloodharness.config.parse_args(["mcp"])
+    assert l2.command is .McpList { json: false }
+    let t = bloodharness.config.parse_args(["mcp", "test", "mock"])
+    assert t.command is .McpTest { name: "mock" }
+    let bad = bloodharness.config.parse_args(["mcp", "test"])
+    assert bad.command is .Invalid { .. }
+    let bad2 = bloodharness.config.parse_args(["mcp", "bogus"])
+    assert bad2.command is .Invalid { .. }
+    let n = bloodharness.config.parse_args(["--no-mcp"])
+    assert n.no_mcp
+    assert bloodharness.config.help_text().contains("mcp list")
+    assert bloodharness.config.help_text().contains("--no-mcp")
+}
+
+test "resolve parses mcp config and no-mcp" {
+    let file = bloodharness.config.FileConfig.empty()
+    file.mcp = .Some(std.json.Value.parse("{\"servers\":{\"mock\":{\"command\":[\"python3\",\"s.py\"],\"env\":{\"K\":\"V\"}}}}")?)
+    let cfg = bloodharness.config.resolve(bloodharness.config.parse_args([]), file, dummy_paths(), "/work")
+    assert cfg.mcp.enabled
+    assert cfg.mcp.servers.len() == 1
+    assert cfg.mcp.servers[0].name == "mock"
+    assert cfg.mcp.servers[0].command.len() == 2
+    assert cfg.mcp.servers[0].env.len() == 1
+    let cfg2 = bloodharness.config.resolve(bloodharness.config.parse_args(["--no-mcp"]), file, dummy_paths(), "/work")
+    assert !cfg2.mcp.enabled
+}

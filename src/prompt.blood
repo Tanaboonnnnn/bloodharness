@@ -12,6 +12,7 @@ pub struct PromptParts {
     pub preamble: str,
     pub tools: str,
     pub rules: str,
+    pub mcp_instructions: str,
     pub project_context: str,
     pub model: str,
     pub cwd: str,
@@ -106,6 +107,34 @@ pub fn rules_section(enabled: Vec<str>) -> str {
     std.text.join(lines, "\n")
 }
 
+pub fn mcp_instructions_section(enabled: Vec<str>) -> str {
+    let servers = Vec.new<(str, str)>()
+    let has_tools = false
+    for entry in enabled {
+        if bloodharness.mcp.is_tool_name(entry) {
+            has_tools = true
+        } else if bloodharness.mcp.parse_instructions_entry(entry) is .Some(pair) {
+            servers.push(pair)
+        }
+    }
+    if !has_tools && servers.is_empty() {
+        return ""
+    }
+    let lines = Vec.new<str>()
+    lines.push("<mcp_instructions>")
+    if has_tools {
+        lines.push("MCP tools are named mcp__<server>__<tool> and call external MCP servers.")
+    }
+    for pair in servers {
+        let (server, instructions) = pair
+        lines.push("<server name=\"${server}\">")
+        lines.push(instructions.clone())
+        lines.push("</server>")
+    }
+    lines.push("</mcp_instructions>")
+    std.text.join(lines, "\n")
+}
+
 pub fn model_section(model: str, provider: str) -> str {
     "<model>\nYou are powered by the model ${model} (provider: ${provider}).\n</model>"
 }
@@ -119,6 +148,7 @@ pub fn build_parts(model: str, provider: str, cwd: str, enabled_tools: Vec<str>,
         preamble: PREAMBLE.clone(),
         tools: tools_section(enabled_tools),
         rules: rules_section(enabled_tools),
+        mcp_instructions: mcp_instructions_section(enabled_tools),
         project_context: project_context.clone(),
         model: model_section(model, provider),
         cwd: cwd_section(cwd),
@@ -135,6 +165,9 @@ pub fn render(parts: PromptParts) -> str {
     }
     if !parts.rules.is_empty() {
         out.push(parts.rules.clone())
+    }
+    if !parts.mcp_instructions.is_empty() {
+        out.push(parts.mcp_instructions.clone())
     }
     if !parts.project_context.is_empty() {
         out.push(parts.project_context.clone())

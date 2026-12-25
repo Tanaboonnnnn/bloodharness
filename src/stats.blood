@@ -48,25 +48,39 @@ pub struct Stats {
     pub tools_bytes: u64,
     pub tools_tokens: u64,
     pub tool_count: u64,
+    pub mcp_tools_bytes: u64,
+    pub mcp_tools_tokens: u64,
+    pub mcp_tool_count: u64,
     pub estimate: str,
 }
 
-pub fn compute(prompt: str, tools: Vec<bloodharness.types.ToolSpec>) -> Stats {
+pub fn compute_with_mcp(prompt: str, tools: Vec<bloodharness.types.ToolSpec>, mcp_tools: Vec<bloodharness.types.ToolSpec>) -> Stats {
     let tool_count = tools.len()
     let tools_json = std.json.encode(tools)
     let prompt_bytes = prompt.len()
     let prompt_tokens = estimate_tokens(prompt)
     let tools_bytes = tools_json.len()
     let tools_tokens = estimate_tokens(tools_json)
+    let mcp_tool_count = mcp_tools.len()
+    let mcp_json = std.json.encode(mcp_tools)
+    let mcp_tools_bytes = if mcp_tool_count == 0 { 0 } else { mcp_json.len() }
+    let mcp_tools_tokens = if mcp_tool_count == 0 { 0 } else { estimate_tokens(mcp_json) }
     Stats {
-        overhead_tokens: prompt_tokens + tools_tokens,
+        overhead_tokens: prompt_tokens + tools_tokens + mcp_tools_tokens,
         prompt_bytes: prompt_bytes,
         prompt_tokens: prompt_tokens,
         tools_bytes: tools_bytes,
         tools_tokens: tools_tokens,
         tool_count: tool_count,
+        mcp_tools_bytes: mcp_tools_bytes,
+        mcp_tools_tokens: mcp_tools_tokens,
+        mcp_tool_count: mcp_tool_count,
         estimate: ESTIMATE.clone(),
     }
+}
+
+pub fn compute(prompt: str, tools: Vec<bloodharness.types.ToolSpec>) -> Stats {
+    compute_with_mcp(prompt, tools, Vec.new())
 }
 
 pub fn to_json(s: Stats) -> str {
@@ -78,5 +92,8 @@ pub fn format_human(s: Stats) -> str {
     out.push("harness overhead (${s.estimate}): ${s.overhead_tokens} tokens")
     out.push("  system prompt: ${s.prompt_tokens} tokens (${s.prompt_bytes} bytes)")
     out.push("  tool schemas:  ${s.tools_tokens} tokens (${s.tools_bytes} bytes, ${s.tool_count} tools)")
+    if s.mcp_tool_count > 0 {
+        out.push("  mcp tools:     ${s.mcp_tools_tokens} tokens (${s.mcp_tools_bytes} bytes, ${s.mcp_tool_count} tools)")
+    }
     std.text.join(out, "\n")
 }

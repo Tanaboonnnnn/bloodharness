@@ -1,0 +1,1137 @@
+// MCP stdio client: config types, JSON-RPC 2.0 framing over newline-delimited stdio,
+// initialize -> notifications/initialized -> tools/list (paginated) -> tools/call,
+// tool naming (mcp__<server>__<tool>), schema passthrough and the transport seam.
+//
+// The transport seam is an `exchange` closure `(line, read, timeout_ns) -> Result<Option<str>, McpError>`:
+// it writes `line` (when non-empty) to the server's stdin and, when `read` is true, returns the
+// next complete stdout line (None on EOF). Tests drive the client with an in-process fake
+// exchange; `connect_and_run` wires the same client to a real child spawned with
+// `std.sys.spawn_io` (piped stdin/stdout/stderr, own process group).
+
+namespace bloodharness.mcp
+
+pub const PROTOCOL_VERSION: str = "2025-06-18"
+pub const CLIENT_NAME: str = "bloodharness"
+pub const DEFAULT_STARTUP_MS: u64 = 30_000
+pub const DEFAULT_CATALOG_MS: u64 = 30_000
+pub const DEFAULT_EXEC_MS: u64 = 600_000
+pub const MAX_FRAME_BYTES: u64 = 16 * 1024 * 1024
+pub const STDERR_TAIL_BYTES: u64 = 1024
+pub const MAX_PAGES: u64 = 100
+pub const MAX_MESSAGES: u64 = 1000
+pub const ENTRY_SEP: str = "\u{1F}"
+pub const TOOL_PREFIX: str = "mcp__"
+pub const INSTRUCTIONS_PREFIX: str = "mcp-instructions"
+
+pub struct McpServerConfig {
+    pub name: str,
+    pub command: Vec<str>,
+    pub env: Vec<(str, str)>,
+    pub cwd: str,
+    pub disabled: bool,
+    pub timeout_ms: u64,
+}
+
+@derive(Copy)
+pub struct McpTimeouts {
+    pub startup_ms: u64,
+    pub catalog_ms: u64,
+    pub exec_ms: u64,
+}
+
+pub struct McpConfig {
+    pub enabled: bool,
+    pub servers: Vec<McpServerConfig>,
+    pub timeouts: McpTimeouts,
+    pub errors: Vec<str>,
+}
+
+pub enum McpError {
+    Config { message: str },
+    Spawn { message: str },
+    Transport { message: str },
+    Timeout { message: str },
+    Protocol { message: str },
+    Rpc { code: i64, message: str },
+    Closed { message: str },
+}
+
+pub fn McpError.message(e: McpError) -> str {
+    match e {
+        .Config { message } => "config error: ${message}",
+        .Spawn { message } => "spawn failed: ${message}",
+        .Transport { message } => "transport error: ${message}",
+        .Timeout { message } => "timeout: ${message}",
+        .Protocol { message } => "protocol error: ${message}",
+        .Rpc { code, message } => "MCP error ${code}: ${message}",
+        .Closed { message } => "connection closed: ${message}",
+    }
+}
+
+pub struct McpTool {
+    pub server: str,
+    pub server_norm: str,
+    pub name: str,
+    pub blood_name: str,
+    pub description: str,
+    pub input_schema: std.json.Value,
+}
+
+pub struct InitializeResult {
+    pub protocol_version: str,
+    pub instructions: str,
+    pub server_name: str,
+    pub server_version: str,
+}
+
+pub struct ToolCallResult {
+    pub content: str,
+    pub is_error: bool,
+}
+
+pub enum SessionMode {
+    ListTools,
+    CallTool { blood_name: str, arguments: std.json.Value },
+}
+
+pub struct SessionResult {
+    pub init: InitializeResult,
+    pub tools: Vec<McpTool>,
+    pub call: Option<ToolCallResult>,
+}
+
+pub struct McpServerState {
+    pub name: str,
+    pub server_norm: str,
+    pub status: str,
+    pub error: str,
+    pub tool_count: u64,
+    pub instructions: str,
+    pub tools: Vec<McpTool>,
+}
+
+pub struct McpDiscovery {
+    pub servers: Vec<McpServerState>,
+    pub tools: Vec<McpTool>,
+}
+
+@derive(std.Json)
+pub struct McpListEntry {
+    pub name: str,
+    pub status: str,
+    pub disabled: bool,
+    pub tool_count: u64,
+    pub tools: Vec<str>,
+    pub error: str,
+    pub command: Vec<str>,
+}
+
+@derive(std.Json)
+pub struct ToolEntry {
+    pub server: str,
+    pub tool: str,
+    pub description: str,
+    pub parameters: std.json.Value,
+}
+
+@derive(std.Json)
+pub struct InstructionsEntry {
+    pub server: str,
+    pub instructions: str,
+}
+
+pub struct RpcMessage {
+    pub id: Option<u64>,
+    pub kind: RpcKind,
+}
+
+pub enum RpcKind {
+    Result { result: std.json.Value },
+    Error { code: i64, message: str },
+    Request { method: str, params: std.json.Value },
+    Notification { method: str, params: std.json.Value },
+}
+
+pub struct Client {
+    pub next_id: u64,
+    pub server_name: str,
+}
+
+pub fn Client.new(server_name: str) -> Client {
+    Client { next_id: 0, server_name: server_name.clone() }
+}
+
+pub fn McpTimeouts.default() -> McpTimeouts {
+    McpTimeouts { startup_ms: DEFAULT_STARTUP_MS, catalog_ms: DEFAULT_CATALOG_MS, exec_ms: DEFAULT_EXEC_MS }
+}
+
+pub fn McpConfig.empty() -> McpConfig {
+    McpConfig { enabled: true, servers: Vec.new(), timeouts: McpTimeouts.default(), errors: Vec.new() }
+}
+
+pub fn McpServerConfig.empty(name: str) -> McpServerConfig {
+    McpServerConfig { name: name.clone(), command: Vec.new(), env: Vec.new(), cwd: "", disabled: false, timeout_ms: 0 }
+}
+
+pub fn McpConfig.find_server(cfg: McpConfig, name: str) -> Option<McpServerConfig> {
+    for s in cfg.servers {
+        if s.name == name {
+            return .Some(s.clone())
+        }
+    }
+    .None
+}
+
+pub fn McpConfig.server_norm_for(cfg: McpConfig, name: str) -> str {
+    let used = Vec.new<str>()
+    for s in cfg.servers {
+        let norm = allocate_name(normalize_name(s.name), mut used)
+        if s.name == name {
+            return norm
+        }
+    }
+    normalize_name(name)
+}
+
+pub fn McpConfig.server_norms(cfg: McpConfig) -> Vec<str> {
+    let used = Vec.new<str>()
+    let out = Vec.new<str>()
+    for s in cfg.servers {
+        out.push(allocate_name(normalize_name(s.name), mut used))
+    }
+    out
+}
+
+pub fn McpConfig.effective_timeouts(cfg: McpConfig, server: McpServerConfig) -> McpTimeouts {
+    let t = cfg.timeouts
+    if server.timeout_ms > 0 {
+        t.startup_ms = server.timeout_ms
+        t.catalog_ms = server.timeout_ms
+    }
+    t
+}
+
+pub fn McpServerConfig.display_command(server: McpServerConfig) -> str {
+    std.text.join(server.command, " ")
+}
+
+fn json_field(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    try { .Some(v.get(key)?) } catch {
+        std.NotFound { .. } => .None,
+    }
+}
+
+fn json_str_field(v: std.json.Value, key: str) -> Option<str> {
+    if json_field(v, key) is .Some(x) {
+        return x.as_str()
+    }
+    .None
+}
+
+fn json_bool_field(v: std.json.Value, key: str) -> Option<bool> {
+    if json_field(v, key) is .Some(x) {
+        return x.as_bool()
+    }
+    .None
+}
+
+fn json_u64_field(v: std.json.Value, key: str) -> Option<u64> {
+    if json_field(v, key) is .Some(x) {
+        return x.as_u64()
+    }
+    .None
+}
+
+fn parse_timeouts(value: Option<std.json.Value>, mut errors: Vec<str>) -> McpTimeouts {
+    let t = McpTimeouts.default()
+    let .Some(v) = value else {
+        return t
+    }
+    if v.is_null() {
+        return t
+    }
+    if !v.is_object() {
+        errors.push("mcp.timeout must be an object")
+        return t
+    }
+    let startup = json_u64_field(v, "startup_ms") ?? json_u64_field(v, "startup") ?? 0
+    let catalog = json_u64_field(v, "catalog_ms") ?? json_u64_field(v, "catalog") ?? 0
+    let exec = json_u64_field(v, "exec_ms") ?? json_u64_field(v, "execution_ms") ?? json_u64_field(v, "execution") ?? 0
+    if startup > 0 { t.startup_ms = startup }
+    if catalog > 0 { t.catalog_ms = catalog }
+    if exec > 0 { t.exec_ms = exec }
+    t
+}
+
+fn parse_server(name: str, v: std.json.Value, mut errors: Vec<str>) -> McpServerConfig {
+    let s = McpServerConfig.empty(name)
+    if !v.is_object() {
+        errors.push("mcp.servers.${name} must be an object")
+        return s
+    }
+    if json_field(v, "command") is .Some(cmd) {
+        if cmd is .List { items } {
+            let i: u64 = 0
+            while i < items.len() {
+                if items[i].as_str() is .Some(part) {
+                    s.command.push(part.clone())
+                } else {
+                    errors.push("mcp.servers.${name}.command must be an array of strings")
+                }
+                i += 1
+            }
+        } else if cmd.as_str() is .Some(single) {
+            s.command.push(single.clone())
+        } else if !cmd.is_null() {
+            errors.push("mcp.servers.${name}.command must be an array of strings")
+        }
+    }
+    let env_val: Option<std.json.Value> = if json_field(v, "env") is .Some(e) { .Some(e) } else { json_field(v, "environment") }
+    if env_val is .Some(ev) {
+        if ev is .Object { keys, values } {
+            let i: u64 = 0
+            while i < keys.len() {
+                if values[i].as_str() is .Some(val) {
+                    s.env.push((keys[i].clone(), val.clone()))
+                } else {
+                    errors.push("mcp.servers.${name}.env.${keys[i]} must be a string")
+                }
+                i += 1
+            }
+        } else if !ev.is_null() {
+            errors.push("mcp.servers.${name}.env must be an object")
+        }
+    }
+    if json_str_field(v, "cwd") is .Some(c) {
+        s.cwd = c
+    }
+    if json_bool_field(v, "disabled") is .Some(d) {
+        s.disabled = d
+    }
+    let tms = json_u64_field(v, "timeout_ms") ?? json_u64_field(v, "timeout") ?? 0
+    s.timeout_ms = tms
+    s
+}
+
+pub fn parse_config(value: Option<std.json.Value>) -> McpConfig {
+    let cfg = McpConfig.empty()
+    let .Some(v) = value else {
+        return cfg
+    }
+    if v.is_null() {
+        return cfg
+    }
+    if !v.is_object() {
+        cfg.errors.push("mcp must be an object")
+        return cfg
+    }
+    if json_bool_field(v, "enabled") is .Some(en) {
+        cfg.enabled = en
+    }
+    let errors = Vec.new<str>()
+    cfg.timeouts = parse_timeouts(json_field(v, "timeout"), mut errors)
+    if json_field(v, "servers") is .Some(sv) {
+        if sv is .Object { keys, values } {
+            let i: u64 = 0
+            while i < keys.len() {
+                let s = parse_server(keys[i].clone(), values[i], mut errors)
+                cfg.servers.push(s)
+                i += 1
+            }
+        } else if !sv.is_null() {
+            errors.push("mcp.servers must be an object")
+        }
+    }
+    cfg.errors = errors
+    cfg
+}
+
+pub fn normalize_name(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for c: u32 in s.chars() {
+        let keep = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+        if keep {
+            out.push_byte(c.to_u8())
+        } else {
+            out.push_byte(95)
+        }
+    }
+    let text = std.bytes.Bytes.to_str(out) ?? "_"
+    if text.is_empty() {
+        "_"
+    } else {
+        text
+    }
+}
+
+fn contains_str(v: Vec<str>, item: str) -> bool {
+    for x in v {
+        if x == item {
+            return true
+        }
+    }
+    false
+}
+
+fn allocate_name(base: str, mut used: Vec<str>) -> str {
+    let candidate = base.clone()
+    let n: u64 = 2
+    while contains_str(used, candidate) {
+        candidate = "${base}_${n}"
+        n += 1
+    }
+    used.push(candidate.clone())
+    candidate
+}
+
+pub fn blood_tool_name(server_norm: str, tool_norm: str) -> str {
+    "${TOOL_PREFIX}${server_norm}__${tool_norm}"
+}
+
+pub fn is_tool_name(name: str) -> bool {
+    if !name.starts_with(TOOL_PREFIX) || name.len() <= TOOL_PREFIX.len() {
+        return false
+    }
+    name[TOOL_PREFIX.len()..name.len()].contains("__")
+}
+
+pub fn split_tool_name(name: str, server_norms: Vec<str>) -> Option<(str, str)> {
+    let best = ""
+    let best_len: u64 = 0
+    for sn in server_norms {
+        let prefix = "${TOOL_PREFIX}${sn}__"
+        if name.starts_with(prefix) && prefix.len() > best_len {
+            best = sn.clone()
+            best_len = prefix.len()
+        }
+    }
+    if best_len == 0 {
+        return .None
+    }
+    .Some((best.clone(), name[best_len..name.len()].clone()))
+}
+
+pub fn json_quote(s: str) -> str {
+    std.json.encode(s)
+}
+
+pub fn request_line(id: u64, method: str, params_json: str) -> str {
+    if params_json.is_empty() {
+        "{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":${json_quote(method)}}"
+    } else {
+        "{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":${json_quote(method)},\"params\":${params_json}}"
+    }
+}
+
+pub fn notification_line(method: str, params_json: str) -> str {
+    if params_json.is_empty() {
+        "{\"jsonrpc\":\"2.0\",\"method\":${json_quote(method)}}"
+    } else {
+        "{\"jsonrpc\":\"2.0\",\"method\":${json_quote(method)},\"params\":${params_json}}"
+    }
+}
+
+pub fn response_result_line(id: u64, result_json: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${id},\"result\":${result_json}}"
+}
+
+pub fn response_error_line(id: u64, code: i64, message: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${id},\"error\":{\"code\":${code},\"message\":${json_quote(message)}}}"
+}
+
+pub fn split_complete_lines(text: str) -> (Vec<str>, str) {
+    let lines = Vec.new<str>()
+    let parts = text.split("\n")
+    let n = parts.len()
+    let i: u64 = 0
+    while i + 1 < n {
+        let raw = parts[i].clone()
+        let line = if raw.ends_with("\r") {
+            raw[0..raw.len() - 1].clone()
+        } else {
+            raw
+        }
+        if !line.trim().is_empty() {
+            lines.push(line)
+        }
+        i += 1
+    }
+    let rest = if n > 0 { parts[n - 1].clone() } else { "" }
+    (lines, rest)
+}
+
+fn parse_id(v: std.json.Value) -> Option<u64> {
+    if v.as_u64() is .Some(n) {
+        return .Some(n)
+    }
+    if v.as_str() is .Some(s) {
+        return try { .Some(std.text.parse_u64(s)?) } catch {
+            std.Malformed { .. } => .None,
+            std.Overflow { .. } => .None,
+        }
+    }
+    .None
+}
+
+pub fn parse_message(line: str) -> Result<RpcMessage, McpError> {
+    let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(line)?) } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(v) = parsed else {
+        return .Err(McpError.Protocol { message: "invalid JSON" })
+    }
+    if !v.is_object() {
+        return .Err(McpError.Protocol { message: "message must be a JSON object" })
+    }
+    let version = json_str_field(v, "jsonrpc") ?? ""
+    if version != "2.0" {
+        return .Err(McpError.Protocol { message: "unsupported jsonrpc version: ${version}" })
+    }
+    let id: Option<u64> = .None
+    if json_field(v, "id") is .Some(idv) {
+        if idv.is_null() {
+            id = .None
+        } else if parse_id(idv) is .Some(n) {
+            id = .Some(n)
+        } else {
+            return .Err(McpError.Protocol { message: "invalid message id" })
+        }
+    }
+    if json_str_field(v, "method") is .Some(method) {
+        let params = json_field(v, "params") ?? std.json.Value.Null
+        if id is .Some(_) {
+            return .Ok(RpcMessage { id: id, kind: RpcKind.Request { method: method, params: params } })
+        }
+        return .Ok(RpcMessage { id: id, kind: RpcKind.Notification { method: method, params: params } })
+    }
+    if json_field(v, "result") is .Some(result) {
+        if id is .None {
+            return .Err(McpError.Protocol { message: "response missing id" })
+        }
+        return .Ok(RpcMessage { id: id, kind: RpcKind.Result { result: result } })
+    }
+    if json_field(v, "error") is .Some(err) {
+        if id is .None {
+            return .Err(McpError.Protocol { message: "error response missing id" })
+        }
+        let code: i64 = if json_field(err, "code") is .Some(cv) { cv.as_i64() ?? 0 } else { 0 }
+        let message = json_str_field(err, "message") ?? "unknown error"
+        return .Ok(RpcMessage { id: id, kind: RpcKind.Error { code: code, message: message } })
+    }
+    .Err(McpError.Protocol { message: "message has neither method nor result/error" })
+}
+
+fn next_id(mut client: Client) -> u64 {
+    client.next_id += 1
+    client.next_id
+}
+
+pub fn request(exchange: (str, bool, u64) -> Result<Option<str>, McpError>, mut client: Client, method: str, params_json: str, timeout_ns: u64) -> Result<std.json.Value, McpError> {
+    let id = next_id(mut client)
+    let line = request_line(id, method, params_json)
+    let current: Option<str> = exchange(line, true, timeout_ns)?
+    let seen: u64 = 0
+    while seen < MAX_MESSAGES {
+        let .Some(raw) = current else {
+            return .Err(McpError.Closed { message: "server closed stdout" })
+        }
+        let msg = parse_message(raw)?
+        let rid = msg.id
+        match msg.kind {
+            .Result { result } => {
+                if rid is .Some(x) && x == id {
+                    return .Ok(result)
+                }
+                current = exchange("", true, timeout_ns)?
+            },
+            .Error { code, message } => {
+                if rid is .Some(x) && x == id {
+                    return .Err(McpError.Rpc { code: code, message: message })
+                }
+                current = exchange("", true, timeout_ns)?
+            },
+            .Notification { .. } => {
+                current = exchange("", true, timeout_ns)?
+            },
+            .Request { method: req_method, .. } => {
+                let req_id = rid ?? 0
+                let reply = if req_method == "ping" {
+                    response_result_line(req_id, "{}")
+                } else {
+                    response_error_line(req_id, -32601, "method not found: ${req_method}")
+                }
+                current = exchange(reply, true, timeout_ns)?
+            },
+        }
+        seen += 1
+    }
+    .Err(McpError.Protocol { message: "too many messages while waiting for response id ${id}" })
+}
+
+pub fn notify(exchange: (str, bool, u64) -> Result<Option<str>, McpError>, method: str, params_json: str, timeout_ns: u64) -> Result<(), McpError> {
+    let line = notification_line(method, params_json)
+    let _ = exchange(line, false, timeout_ns)?
+    .Ok(())
+}
+
+pub fn initialize(exchange: (str, bool, u64) -> Result<Option<str>, McpError>, mut client: Client, timeout_ns: u64) -> Result<InitializeResult, McpError> {
+    let params = "{\"protocolVersion\":\"${PROTOCOL_VERSION}\",\"capabilities\":{},\"clientInfo\":{\"name\":\"${CLIENT_NAME}\",\"version\":\"${bloodharness.types.VERSION}\"}}"
+    let result = request(exchange, mut client, "initialize", params, timeout_ns)?
+    let protocol = json_str_field(result, "protocolVersion") ?? PROTOCOL_VERSION.clone()
+    let instructions = json_str_field(result, "instructions") ?? ""
+    let server_name = ""
+    let server_version = ""
+    if json_field(result, "serverInfo") is .Some(info) {
+        server_name = json_str_field(info, "name") ?? ""
+        server_version = json_str_field(info, "version") ?? ""
+    }
+    let _ = notify(exchange, "notifications/initialized", "", timeout_ns)?
+    .Ok(InitializeResult { protocol_version: protocol, instructions: instructions, server_name: server_name, server_version: server_version })
+}
+
+struct RawTool {
+    name: str,
+    description: str,
+    input_schema: std.json.Value,
+}
+
+fn default_schema() -> std.json.Value {
+    try { std.json.Value.parse("{\"type\":\"object\",\"properties\":{}}")? } catch {
+        std.json.Bad { .. } => std.json.Value.Null,
+    }
+}
+
+fn parse_raw_tool(v: std.json.Value) -> Option<RawTool> {
+    if !v.is_object() {
+        return .None
+    }
+    let name = json_str_field(v, "name") ?? ""
+    if name.is_empty() {
+        return .None
+    }
+    let description = json_str_field(v, "description") ?? ""
+    let schema = json_field(v, "inputSchema") ?? default_schema()
+    .Some(RawTool { name: name, description: description, input_schema: schema })
+}
+
+pub fn list_tools(exchange: (str, bool, u64) -> Result<Option<str>, McpError>, mut client: Client, server_name: str, server_norm: str, timeout_ns: u64) -> Result<Vec<McpTool>, McpError> {
+    let raw = Vec.new<RawTool>()
+    let cursor = ""
+    let page: u64 = 0
+    let more = true
+    while more && page < MAX_PAGES {
+        let params = if cursor.is_empty() {
+            "{}"
+        } else {
+            "{\"cursor\":${json_quote(cursor)}}"
+        }
+        let result = request(exchange, mut client, "tools/list", params, timeout_ns)?
+        if json_field(result, "tools") is .Some(tv) {
+            if tv is .List { items } {
+                let i: u64 = 0
+                while i < items.len() {
+                    if parse_raw_tool(items[i]) is .Some(t) {
+                        raw.push(t)
+                    }
+                    i += 1
+                }
+            } else if !tv.is_null() {
+                return .Err(McpError.Protocol { message: "tools/list result.tools must be an array" })
+            }
+        }
+        let next = json_str_field(result, "nextCursor") ?? ""
+        if next.is_empty() {
+            more = false
+        } else {
+            cursor = next
+            page += 1
+        }
+    }
+    if more {
+        return .Err(McpError.Protocol { message: "tools/list pagination exceeded ${MAX_PAGES} pages" })
+    }
+    let used = Vec.new<str>()
+    let out = Vec.new<McpTool>()
+    for r in raw {
+        let tool_norm = allocate_name(normalize_name(r.name), mut used)
+        let blood_name = blood_tool_name(server_norm, tool_norm)
+        out.push(McpTool {
+            server: server_name.clone(),
+            server_norm: server_norm.clone(),
+            name: r.name.clone(),
+            blood_name: blood_name,
+            description: r.description.clone(),
+            input_schema: r.input_schema.clone(),
+        })
+    }
+    .Ok(out)
+}
+
+fn render_content_block(v: std.json.Value) -> str {
+    if !v.is_object() {
+        return v.encode()
+    }
+    let kind = json_str_field(v, "type") ?? ""
+    if kind == "text" {
+        return json_str_field(v, "text") ?? ""
+    }
+    if kind == "image" {
+        let mime = json_str_field(v, "mimeType") ?? "image"
+        return "[image: ${mime}]"
+    }
+    if kind == "audio" {
+        let mime = json_str_field(v, "mimeType") ?? "audio"
+        return "[audio: ${mime}]"
+    }
+    if kind == "resource" {
+        if json_field(v, "resource") is .Some(res) {
+            if json_str_field(res, "text") is .Some(t) {
+                return t
+            }
+            let uri = json_str_field(res, "uri") ?? ""
+            return "[resource: ${uri}]"
+        }
+        return "[resource]"
+    }
+    if kind == "resource_link" {
+        let uri = json_str_field(v, "uri") ?? ""
+        return "[resource: ${uri}]"
+    }
+    v.encode()
+}
+
+pub fn call_tool(exchange: (str, bool, u64) -> Result<Option<str>, McpError>, mut client: Client, tool_name: str, arguments: std.json.Value, timeout_ns: u64) -> Result<ToolCallResult, McpError> {
+    let args_json = arguments.encode()
+    let params = "{\"name\":${json_quote(tool_name)},\"arguments\":${args_json}}"
+    let result = request(exchange, mut client, "tools/call", params, timeout_ns)?
+    let is_error = json_bool_field(result, "isError") ?? false
+    let parts = Vec.new<str>()
+    if json_field(result, "content") is .Some(cv) {
+        if cv is .List { items } {
+            let i: u64 = 0
+            while i < items.len() {
+                parts.push(render_content_block(items[i]))
+                i += 1
+            }
+        }
+    }
+    let text = std.text.join(parts, "\n")
+    let content = if text.is_empty() {
+        if json_field(result, "structuredContent") is .Some(sc) {
+            sc.encode()
+        } else {
+            text.clone()
+        }
+    } else {
+        text
+    }
+    .Ok(ToolCallResult { content: content, is_error: is_error })
+}
+
+pub fn run_session(exchange: (str, bool, u64) -> Result<Option<str>, McpError>, server_name: str, server_norm: str, timeouts: McpTimeouts, mode: SessionMode) -> Result<SessionResult, McpError> {
+    let client = Client.new(server_name)
+    let init = initialize(exchange, mut client, timeouts.startup_ms * 1_000_000)?
+    let tools = list_tools(exchange, mut client, server_name, server_norm, timeouts.catalog_ms * 1_000_000)?
+    let call: Option<ToolCallResult> = .None
+    match mode {
+        .ListTools => (),
+        .CallTool { blood_name, arguments } => {
+            let found: Option<McpTool> = .None
+            for t in tools {
+                if t.blood_name == blood_name {
+                    found = .Some(t.clone())
+                }
+            }
+            let .Some(tool) = found else {
+                return .Err(McpError.Rpc { code: -32602, message: "unknown MCP tool: ${blood_name}" })
+            }
+            let res = call_tool(exchange, mut client, tool.name, arguments, timeouts.exec_ms * 1_000_000)?
+            call = .Some(res)
+        },
+    }
+    .Ok(SessionResult { init: init, tools: tools, call: call })
+}
+
+fn tail_text(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes {
+        return s.clone()
+    }
+    let cut = s.floor_char_boundary(s.len() - max_bytes)
+    s[cut..s.len()].clone()
+}
+
+fn stderr_suffix(tail: str) -> str {
+    if tail.is_empty() {
+        ""
+    } else {
+        "\nstderr: ${tail}"
+    }
+}
+
+fn drain_stderr(mut child: std.sys.IoChild) -> str {
+    let buf = std.bytes.Bytes.new()
+    let again = true
+    while again {
+        again = false
+        let n: Option<u64> = try { .Some(std.sys.IoChild.read_stderr_within(mut child, mut buf, 0)?) } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        if n is .Some(k) && k > 0 {
+            again = true
+        }
+    }
+    let text = std.bytes.Bytes.to_str(buf) ?? ""
+    tail_text(text, STDERR_TAIL_BYTES)
+}
+
+fn substitute_env(value: str, server_name: str) -> Result<str, McpError> needs { std.sys.Env } {
+    if value.starts_with("{env:") && value.ends_with("}") && value.len() > 6 {
+        let name = value[5..value.len() - 1].clone()
+        if std.sys.Env.var(name) is .Some(v) {
+            return .Ok(v)
+        }
+        return .Err(McpError.Config { message: "environment variable ${name} is not set (referenced by MCP server ${server_name})" })
+    }
+    .Ok(value.clone())
+}
+
+fn set_env_entry(mut entries: Vec<(str, str)>, key: str, value: str) {
+    let found = false
+    let i: u64 = 0
+    while i < entries.len() {
+        if entries[i].0 == key {
+            entries[i].1 = value.clone()
+            found = true
+        }
+        i += 1
+    }
+    if !found {
+        entries.push((key.clone(), value.clone()))
+    }
+}
+
+fn build_env_entries(overrides: Vec<(str, str)>, server_name: str) -> Result<Vec<str>, McpError> needs { std.sys.Env } {
+    let entries = Vec.new<(str, str)>()
+    for pair in std.sys.Env.vars() {
+        entries.push((pair.0.clone(), pair.1.clone()))
+    }
+    for pair in overrides {
+        let resolved = substitute_env(pair.1, server_name)?
+        set_env_entry(mut entries, pair.0, resolved)
+    }
+    let out = Vec.new<str>()
+    for pair in entries {
+        out.push("${pair.0}=${pair.1}")
+    }
+    .Ok(out)
+}
+
+fn close_child(move child: std.sys.IoChild) -> () needs { std.sys.Process } {
+    std.sys.IoChild.close_stdin(mut child)
+    let exited: Option<std.sys.Exit> = try { child.wait_within(2_000_000_000)? } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    if exited is .Some(_) {
+        let _ = try { std.sys.IoChild.close(move child)?; true } catch {
+            std.sys.IoError { .. } => false,
+        }
+        return
+    }
+    let pid = std.sys.IoChild.pid(child).to_u64()
+    if pid > 0 {
+        let _ = try { std.sys.Process.kill(pid, std.os.SIGTERM)?; true } catch {
+            std.os.Errno { .. } => false,
+        }
+    }
+    let exited2: Option<std.sys.Exit> = try { child.wait_within(2_000_000_000)? } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    if exited2 is .Some(_) {
+        let _ = try { std.sys.IoChild.close(move child)?; true } catch {
+            std.sys.IoError { .. } => false,
+        }
+        return
+    }
+    std.sys.IoChild.abort(move child)
+}
+
+pub fn connect_and_run(server: McpServerConfig, server_norm: str, timeouts: McpTimeouts, mode: SessionMode, fallback_cwd: str) -> Result<SessionResult, McpError> needs { std.sys.Process, std.sys.Env } {
+    if server.command.is_empty() {
+        return .Err(McpError.Config { message: "server ${server.name} has no command" })
+    }
+    let cmd = std.sys.argv_command(server.command)
+    if !server.cwd.is_empty() {
+        std.sys.in_dir(mut cmd, server.cwd)
+    } else if !fallback_cwd.is_empty() {
+        std.sys.in_dir(mut cmd, fallback_cwd)
+    }
+    if !server.env.is_empty() {
+        let entries = build_env_entries(server.env, server.name)?
+        cmd.env = .Some(entries)
+    }
+    if !std.sys.allows_native_spawn() {
+        return .Err(McpError.Spawn { message: "native process spawn is not available" })
+    }
+    let budget_ms = timeouts.startup_ms + timeouts.catalog_ms + timeouts.exec_ms + 5_000
+    std.sys.timeout(mut cmd, budget_ms * 1_000_000)
+    let spawned: Option<std.sys.IoChild> = try { .Some(std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?) } catch {
+        std.sys.IoError { kind, .. } => return .Err(McpError.Spawn { message: kind.message() }),
+    }
+    let .Some(child) = spawned else {
+        return .Err(McpError.Spawn { message: "could not spawn server" })
+    }
+    let buf = std.bytes.Bytes.new()
+    let pending = std.VecDeque.new<str>()
+    let result = run_session({ (line: str, read: bool, timeout_ns: u64) -> Result<Option<str>, McpError> => {
+        if !line.is_empty() {
+            let payload = "${line}\n"
+            try { std.sys.IoChild.write_all(mut child, std.bytes.of_str(payload))? } catch {
+                std.sys.IoError { kind, .. } => {
+                    let tail = drain_stderr(mut child)
+                    return .Err(McpError.Transport { message: "write failed: ${kind.message()}${stderr_suffix(tail)}" })
+                },
+            }
+        }
+        if !read {
+            return .Ok(.None)
+        }
+        if pending.len() > 0 {
+            let x = pending.pop_front() ?? ""
+            return .Ok(.Some(x))
+        }
+        let got: Option<str> = .None
+        while got is .None {
+            let n: u64 = try { std.sys.IoChild.read_stdout_within(mut child, mut buf, timeout_ns)? } catch {
+                std.sys.IoError { kind, .. } => {
+                    if kind == .TimedOut {
+                        return .Err(McpError.Timeout { message: "timed out after ${timeout_ns / 1_000_000}ms" })
+                    }
+                    let tail = drain_stderr(mut child)
+                    return .Err(McpError.Transport { message: "read failed: ${kind.message()}${stderr_suffix(tail)}" })
+                },
+            }
+            if n == 0 {
+                let tail = drain_stderr(mut child)
+                return .Err(McpError.Closed { message: "server closed stdout${stderr_suffix(tail)}" })
+            }
+            let text = std.bytes.Bytes.to_str(buf) ?? ""
+            let (lines, rest) = split_complete_lines(text)
+            if rest.len() > MAX_FRAME_BYTES {
+                return .Err(McpError.Protocol { message: "frame exceeds ${MAX_FRAME_BYTES} bytes" })
+            }
+            buf.clear()
+            buf.push_str(rest)
+            for l in lines {
+                pending.push_back(l.clone())
+            }
+            if pending.len() > 0 {
+                let x = pending.pop_front() ?? ""
+                got = .Some(x)
+            }
+        }
+        .Ok(got)
+    } }, server.name, server_norm, timeouts, mode)
+    let failed = result is .Err(_)
+    if failed {
+        std.sys.IoChild.abort(move child)
+    } else {
+        close_child(move child)
+    }
+    result
+}
+
+fn probe_server(cfg: McpConfig, server: McpServerConfig, server_norm: str) -> McpServerState needs { std.sys.Process, std.sys.Env } {
+    let state = McpServerState { name: server.name.clone(), server_norm: server_norm.clone(), status: "disabled", error: "", tool_count: 0, instructions: "", tools: Vec.new() }
+    if !cfg.enabled {
+        state.error = "MCP is disabled"
+        return state
+    }
+    if server.disabled {
+        return state
+    }
+    if server.command.is_empty() {
+        state.status = "error"
+        state.error = "missing command"
+        return state
+    }
+    let timeouts = McpConfig.effective_timeouts(cfg, server)
+    let result = connect_and_run(server, server_norm, timeouts, SessionMode.ListTools, "")
+    match result {
+        .Ok(session) => {
+            state.status = "ok"
+            state.tool_count = session.tools.len()
+            state.instructions = session.init.instructions.clone()
+            state.tools = session.tools.clone()
+        },
+        .Err(e) => {
+            state.status = "error"
+            state.error = McpError.message(e)
+        },
+    }
+    state
+}
+
+pub fn discover(cfg: McpConfig) -> McpDiscovery needs { std.sys.Process, std.sys.Env } {
+    let used = Vec.new<str>()
+    let servers = Vec.new<McpServerState>()
+    let tools = Vec.new<McpTool>()
+    for s in cfg.servers {
+        let norm = allocate_name(normalize_name(s.name), mut used)
+        let state = probe_server(cfg, s, norm)
+        for t in state.tools {
+            tools.push(t.clone())
+        }
+        servers.push(state)
+    }
+    McpDiscovery { servers: servers, tools: tools }
+}
+
+pub fn list_servers(cfg: McpConfig) -> Vec<McpListEntry> needs { std.sys.Process, std.sys.Env } {
+    let used = Vec.new<str>()
+    let out = Vec.new<McpListEntry>()
+    for s in cfg.servers {
+        let norm = allocate_name(normalize_name(s.name), mut used)
+        let state = probe_server(cfg, s, norm)
+        let names = Vec.new<str>()
+        for t in state.tools {
+            names.push(t.blood_name.clone())
+        }
+        out.push(McpListEntry {
+            name: s.name.clone(),
+            status: state.status.clone(),
+            disabled: s.disabled || !cfg.enabled,
+            tool_count: state.tool_count,
+            tools: names,
+            error: state.error.clone(),
+            command: s.command.clone(),
+        })
+    }
+    out
+}
+
+fn find_server_by_norm(cfg: McpConfig, server_norm: str) -> Option<McpServerConfig> {
+    let used = Vec.new<str>()
+    for s in cfg.servers {
+        let norm = allocate_name(normalize_name(s.name), mut used)
+        if norm == server_norm {
+            return .Some(s.clone())
+        }
+    }
+    .None
+}
+
+fn cli_disables_mcp() -> bool needs { std.sys.Env } {
+    for a in std.os.args() {
+        if a == "--no-mcp" {
+            return true
+        }
+    }
+    false
+}
+
+pub fn execute_tool(blood_name: str, args: std.json.Value, cwd: str) -> bloodharness.tools.ToolCallOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    if cli_disables_mcp() {
+        return bloodharness.tools.ToolCallOutcome.err("MCP is disabled")
+    }
+    let p = bloodharness.config.paths()
+    let file = bloodharness.config.load_file(p.config_file)
+    let cfg = parse_config(file.mcp)
+    if !cfg.enabled {
+        return bloodharness.tools.ToolCallOutcome.err("MCP is disabled")
+    }
+    let norms = McpConfig.server_norms(cfg)
+    let split = split_tool_name(blood_name, norms)
+    let .Some(parts) = split else {
+        return bloodharness.tools.ToolCallOutcome.err("unknown MCP tool: ${blood_name}")
+    }
+    let server_norm = parts.0.clone()
+    let .Some(server) = find_server_by_norm(cfg, server_norm) else {
+        return bloodharness.tools.ToolCallOutcome.err("unknown MCP server: ${server_norm}")
+    }
+    if server.disabled {
+        return bloodharness.tools.ToolCallOutcome.err("MCP server ${server.name} is disabled")
+    }
+    let timeouts = McpConfig.effective_timeouts(cfg, server)
+    let mode = SessionMode.CallTool { blood_name: blood_name.clone(), arguments: args.clone() }
+    let result = connect_and_run(server, server_norm, timeouts, mode, cwd)
+    match result {
+        .Ok(session) => {
+            if session.call is .Some(call) {
+                if call.is_error {
+                    bloodharness.tools.ToolCallOutcome.err(call.content)
+                } else {
+                    bloodharness.tools.ToolCallOutcome.ok(call.content)
+                }
+            } else {
+                bloodharness.tools.ToolCallOutcome.err("MCP tool returned no result")
+            }
+        },
+        .Err(e) => bloodharness.tools.ToolCallOutcome.err(McpError.message(e)),
+    }
+}
+
+pub fn tool_entry(tool: McpTool) -> str {
+    let e = ToolEntry { server: tool.server.clone(), tool: tool.name.clone(), description: tool.description.clone(), parameters: tool.input_schema.clone() }
+    "${tool.blood_name}${ENTRY_SEP}${std.json.encode(e)}"
+}
+
+pub fn instructions_entry(server: str, instructions: str) -> str {
+    let e = InstructionsEntry { server: server.clone(), instructions: instructions.clone() }
+    "${INSTRUCTIONS_PREFIX}${ENTRY_SEP}${std.json.encode(e)}"
+}
+
+pub fn is_instructions_entry(entry: str) -> bool {
+    entry.starts_with("${INSTRUCTIONS_PREFIX}${ENTRY_SEP}")
+}
+
+pub fn parse_tool_entry(entry: str) -> Option<bloodharness.types.ToolSpec> {
+    let idx: Option<u64> = try { .Some(entry.find(ENTRY_SEP)?) } catch {
+        std.NotFound { .. } => .None,
+    }
+    let .Some(i) = idx else {
+        return .None
+    }
+    let name = entry[0..i].clone()
+    if !name.starts_with(TOOL_PREFIX) {
+        return .None
+    }
+    let json = entry[i + ENTRY_SEP.len()..entry.len()].clone()
+    let decoded: Option<ToolEntry> = try { .Some(std.json.decode<ToolEntry>(json)?) } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(e) = decoded else {
+        return .None
+    }
+    let params = if e.parameters.is_object() { e.parameters.clone() } else { default_schema() }
+    let desc = if e.description.is_empty() {
+        "MCP tool ${e.tool} from server ${e.server}."
+    } else {
+        e.description.clone()
+    }
+    .Some(bloodharness.types.ToolSpec { name: name, description: desc, parameters: params })
+}
+
+pub fn parse_instructions_entry(entry: str) -> Option<(str, str)> {
+    let prefix = "${INSTRUCTIONS_PREFIX}${ENTRY_SEP}"
+    if !entry.starts_with(prefix) {
+        return .None
+    }
+    let json = entry[prefix.len()..entry.len()].clone()
+    let decoded: Option<InstructionsEntry> = try { .Some(std.json.decode<InstructionsEntry>(json)?) } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(e) = decoded else {
+        return .None
+    }
+    .Some((e.server.clone(), e.instructions.clone()))
+}
+
+pub fn McpTool.to_spec(tool: McpTool) -> bloodharness.types.ToolSpec {
+    let params = if tool.input_schema.is_object() { tool.input_schema.clone() } else { default_schema() }
+    let desc = if tool.description.is_empty() {
+        "MCP tool ${tool.name} from server ${tool.server}."
+    } else {
+        tool.description.clone()
+    }
+    bloodharness.types.ToolSpec { name: tool.blood_name.clone(), description: desc, parameters: params }
+}

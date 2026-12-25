@@ -33,6 +33,8 @@ pub fn run(cfg: bloodharness.config.Config) -> u8 needs { bloodharness.provider.
         .Login { provider, device } => cmd_login(cfg, provider, device),
         .Logout { provider } => cmd_logout(cfg, provider),
         .Models { json } => cmd_models(cfg, json),
+        .McpList { json } => cmd_mcp_list(cfg, json),
+        .McpTest { name } => cmd_mcp_test(cfg, name),
         .Repl => bloodharness.repl.run(cfg),
         .Version => {
             write_line(bloodharness.config.version_text())
@@ -48,6 +50,88 @@ pub fn run(cfg: bloodharness.config.Config) -> u8 needs { bloodharness.provider.
         },
         .Invalid { message } => {
             std.sys.Stdio.eprintln("error: ${message}")
+            1
+        },
+    }
+}
+
+fn first_line(s: str) -> str {
+    let lines = s.lines()
+    if lines.len() == 0 {
+        return ""
+    }
+    let line = lines[0].trim()
+    if line.len() > 100 {
+        let cut = line.floor_char_boundary(100)
+        return "${line[0..cut]}…"
+    }
+    line.clone()
+}
+
+pub fn cmd_mcp_list(cfg: bloodharness.config.Config, json: bool) -> u8 needs { std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    for err in cfg.mcp.errors {
+        std.sys.Stdio.eprintln("mcp config: ${err}")
+    }
+    let entries = bloodharness.mcp.list_servers(cfg.mcp)
+    if json {
+        write_line(std.json.encode(entries))
+    } else if entries.is_empty() {
+        write_line("no MCP servers configured")
+    } else {
+        for e in entries {
+            let line = "${e.name}  ${e.status}  ${e.tool_count} tools"
+            if e.error.is_empty() {
+                write_line(line)
+            } else {
+                write_line("${line}  (${e.error})")
+            }
+        }
+    }
+    0
+}
+
+pub fn cmd_mcp_test(cfg: bloodharness.config.Config, name: str) -> u8 needs { std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    for err in cfg.mcp.errors {
+        std.sys.Stdio.eprintln("mcp config: ${err}")
+    }
+    let found = bloodharness.mcp.McpConfig.find_server(cfg.mcp, name)
+    let .Some(server) = found else {
+        std.sys.Stdio.eprintln("error: unknown MCP server: ${name}")
+        return 1
+    }
+    if !cfg.mcp.enabled {
+        std.sys.Stdio.eprintln("error: MCP is disabled")
+        return 1
+    }
+    if server.disabled {
+        std.sys.Stdio.eprintln("error: MCP server ${name} is disabled")
+        return 1
+    }
+    let norm = bloodharness.mcp.McpConfig.server_norm_for(cfg.mcp, name)
+    let timeouts = bloodharness.mcp.McpConfig.effective_timeouts(cfg.mcp, server)
+    let result = bloodharness.mcp.connect_and_run(server, norm, timeouts, bloodharness.mcp.SessionMode.ListTools, "")
+    match result {
+        .Ok(session) => {
+            write_line("server: ${name}")
+            write_line("protocol: ${session.init.protocol_version}")
+            if session.init.instructions.is_empty() {
+                write_line("instructions: (none)")
+            } else {
+                write_line("instructions: ${session.init.instructions}")
+            }
+            write_line("tools (${session.tools.len()}):")
+            for t in session.tools {
+                let desc = first_line(t.description)
+                if desc.is_empty() {
+                    write_line("  - ${t.blood_name}")
+                } else {
+                    write_line("  - ${t.blood_name}  ${desc}")
+                }
+            }
+            0
+        },
+        .Err(e) => {
+            std.sys.Stdio.eprintln("error: ${bloodharness.mcp.McpError.message(e)}")
             1
         },
     }

@@ -20,6 +20,8 @@ pub enum Command {
     Logout { provider: Option<str> },
     Models { json: bool },
     Stats { json: bool },
+    McpList { json: bool },
+    McpTest { name: str },
     Version,
     Help,
     Invalid { message: str },
@@ -51,6 +53,7 @@ pub struct CliArgs {
     pub fork: Option<str>,
     pub json: bool,
     pub device: bool,
+    pub no_mcp: bool,
 }
 
 @derive(std.Json)
@@ -68,13 +71,14 @@ pub struct FileConfig {
     @std.Json(omit_empty: true) pub yolo: Option<bool>,
     @std.Json(omit_empty: true) pub readonly: Option<bool>,
     @std.Json(omit_empty: true) pub no_context_files: Option<bool>,
+    @std.Json(omit_empty: true) pub mcp: Option<std.json.Value>,
 }
 
 pub fn FileConfig.empty() -> FileConfig {
     FileConfig {
         provider: .None, model: .None, max_turns: .None, tools: .None, base_url: .None,
         theme: .None, context_window: .None, max_tokens: .None, temperature: .None,
-        yolo: .None, readonly: .None, no_context_files: .None,
+        yolo: .None, readonly: .None, no_context_files: .None, mcp: .None,
     }
 }
 
@@ -98,6 +102,7 @@ pub struct Config {
     pub temperature: Option<f64>,
     pub paths: Paths,
     pub command: Command,
+    pub mcp: bloodharness.mcp.McpConfig,
 }
 
 @derive(std.Json)
@@ -194,7 +199,7 @@ pub fn parse_args(args: [str]) -> CliArgs {
         provider: .None, model: .None, cwd: .None, max_turns: .None,
         yolo: false, readonly: false, tools: .None, no_context_files: false,
         base_url: .None, theme: .None, continue_session: false,
-        resume: .None, session: .None, fork: .None, json: false, device: false,
+        resume: .None, session: .None, fork: .None, json: false, device: false, no_mcp: false,
     }
     let i: u64 = 0
     let n = args.len()
@@ -276,6 +281,11 @@ pub fn parse_args(args: [str]) -> CliArgs {
             i += 1
             continue
         }
+        if a == "--no-mcp" {
+            cli.no_mcp = true
+            i += 1
+            continue
+        }
         if a == "--continue" || a == "-c" {
             cli.continue_session = true
             i += 1
@@ -333,6 +343,30 @@ pub fn parse_args(args: [str]) -> CliArgs {
             i += 1
             continue
         }
+        if a == "mcp" {
+            if i + 1 >= n {
+                cli.command = Command.McpList { json: false }
+                i += 1
+                continue
+            }
+            let sub = args[i + 1].clone()
+            if sub == "list" {
+                cli.command = Command.McpList { json: false }
+                i += 2
+                continue
+            }
+            if sub == "test" {
+                if i + 2 >= n {
+                    cli.command = Command.Invalid { message: "mcp test requires a server name" }
+                    return cli
+                }
+                cli.command = Command.McpTest { name: args[i + 2].clone() }
+                i += 3
+                continue
+            }
+            cli.command = Command.Invalid { message: "unknown mcp subcommand: ${sub} (use list or test <name>)" }
+            return cli
+        }
         if a.starts_with("-") {
             cli.command = Command.Invalid { message: "unknown option: ${a}" }
             return cli
@@ -350,6 +384,9 @@ pub fn parse_args(args: [str]) -> CliArgs {
         },
         .Stats { .. } => {
             cli.command = Command.Stats { json: cli.json }
+        },
+        .McpList { .. } => {
+            cli.command = Command.McpList { json: cli.json }
         },
         .Login { provider, .. } => {
             cli.command = Command.Login { provider: provider, device: cli.device }
@@ -390,6 +427,10 @@ pub fn resolve(cli: CliArgs, file: FileConfig, p: Paths, cwd: str) -> Config {
     let session = cli.session.clone() ?? ""
     let fork = cli.fork.clone() ?? ""
     let command = cli.command.clone()
+    let mcp = bloodharness.mcp.parse_config(file.mcp)
+    if cli.no_mcp {
+        mcp.enabled = false
+    }
     let cfg = Config {
         provider: provider,
         model: model,
@@ -410,6 +451,7 @@ pub fn resolve(cli: CliArgs, file: FileConfig, p: Paths, cwd: str) -> Config {
         temperature: temperature,
         paths: p.clone(),
         command: command,
+        mcp: mcp,
     }
     validate(mut cfg)
     cfg
@@ -465,6 +507,8 @@ pub fn help_text() -> str {
     out.push("  logout [provider]         remove stored credentials")
     out.push("  models [--json]           list known models")
     out.push("  stats [--json]            report harness overhead tokens")
+    out.push("  mcp list [--json]         list configured MCP servers and tool counts")
+    out.push("  mcp test <name>           connect to an MCP server and list its tools")
     out.push("  --version, -v             print the version")
     out.push("  --help, -h                print this help")
     out.push("")
@@ -473,10 +517,11 @@ pub fn help_text() -> str {
     out.push("  --model <id>              model id (default per provider)")
     out.push("  --cwd <dir>               working directory (default: current)")
     out.push("  --max-turns <n>           max model requests per prompt (default 50)")
-    out.push("  --yolo                    allow bash/edit/write without asking")
-    out.push("  --readonly                deny bash/edit/write")
+    out.push("  --yolo                    allow bash/edit/write/mcp tools without asking")
+    out.push("  --readonly                deny bash/edit/write/mcp tools")
     out.push("  --tools <list>            add opt-in tools: grep,glob,ls (or all)")
     out.push("  --no-context-files        skip AGENTS.md project context")
+    out.push("  --no-mcp                  disable MCP servers for this run")
     out.push("  --base-url <url>          override the provider API base URL")
     out.push("  --theme <blood|plain>     terminal colour theme (default blood)")
     out.push("  --continue                resume the most recent session for this cwd")
