@@ -1092,3 +1092,113 @@ test "repl resume picker reads a number from stdin" {
         assert std.sys.Stdio.Capture.stdout_text()?.contains("no sessions for /work; starting a new session")
     }
 }
+
+priv fn count_occurrences(haystack: str, needle: str) -> u64 {
+    let n: u64 = 0
+    let rest = haystack.clone()
+    let go = true
+    while go {
+        let idx: Option<u64> = try { .Some(rest.find(needle)?) } catch {
+            std.NotFound { .. } => .None,
+        }
+        if idx is .Some(i) {
+            n += 1
+            rest = rest[(i + needle.len())..].clone()
+        } else {
+            go = false
+        }
+    }
+    n
+}
+
+priv layer EffortEchoProvider: bloodharness.provider.Provider {
+    fn stream(req: bloodharness.types.ChatRequest, cancel: Option<std.tasks.CancelToken>, on_event: bloodharness.types.StreamEvent -> ()) -> bloodharness.types.ChatResult fails { bloodharness.types.ProviderError } {
+        let effort = if req.options.reasoning_effort.is_empty() { "(unset)" } else { req.options.reasoning_effort.clone() }
+        let reply = bloodharness.provider.StubReply.text("effort=${effort}")
+        emit_reply(reply, req, on_event)?
+    }
+}
+
+test "repl reasoning slash shows sets and rejects" {
+    provide { EffortEchoProvider, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+        set_env()
+        std.sys.Stdio.Capture.feed_text("/reasoning\n/reasoning high\n/reasoning\nhello\n/reasoning bogus\n/quit\n")
+        let code = bloodharness.repl.run(base_cfg(["--no-context-files"]))
+        assert code == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert out.contains("reasoning: (default)")
+        assert out.contains("reasoning set to high")
+        assert out.contains("reasoning: high")
+        assert out.contains("effort=high")
+        assert err.contains("unknown reasoning effort: bogus")
+    }
+}
+
+test "repl reasoning flag sets initial effort and none clears it" {
+    provide { EffortEchoProvider, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+        set_env()
+        std.sys.Stdio.Capture.feed_text("/reasoning\nhello\n/reasoning none\nhello\n/quit\n")
+        let code = bloodharness.repl.run(base_cfg(["--no-context-files", "--reasoning", "medium"]))
+        assert code == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("reasoning: medium")
+        assert out.contains("effort=medium")
+        assert out.contains("reasoning set to none")
+        assert out.contains("effort=none")
+    }
+}
+
+test "build options carries reasoning effort into provider options" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        set_env()
+        let opts = bloodharness.repl.build_options(base_cfg(["--no-context-files", "--reasoning", "max"]), "sid")
+        assert opts.reasoning_effort == "max"
+        let sess = bloodharness.session.create_in_memory("/work", "openai", "gpt-5.2")
+        let st = bloodharness.agent.new_state(opts, sess, Vec.new())
+        assert bloodharness.agent.provider_options(st).reasoning_effort == "max"
+    }
+}
+
+test "repl shows thinking by default and thinking off hides it" {
+    let reply = bloodharness.provider.StubReply.text("visible answer")
+    reply.thinking = "secret thought"
+    provide { bloodharness.provider.StubProvider(reply), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+        set_env()
+        std.sys.Stdio.Capture.feed_text("hello\n/thinking off\nhello\n/thinking\n/thinking bogus\n/quit\n")
+        let code = bloodharness.repl.run(base_cfg(["--no-context-files"]))
+        assert code == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert out.contains("visible answer")
+        assert out.contains("thinking off")
+        assert out.contains("thinking: off")
+        assert count_occurrences(out, "secret thought") == 1
+        assert err.contains("usage: /thinking [on|off]")
+        let sessions = bloodharness.session.list_sessions()
+        assert sessions.len() == 1
+        let opened = bloodharness.session.open(sessions[0].id.clone())?
+        let thoughts: u64 = 0
+        for m in bloodharness.session.model_messages(opened) {
+            if m.thinking() == "secret thought" {
+                thoughts += 1
+            }
+        }
+        assert thoughts == 2
+    }
+}
+
+test "repl hide-thinking flag hides thinking until toggled on" {
+    let reply = bloodharness.provider.StubReply.text("visible answer")
+    reply.thinking = "secret thought"
+    provide { bloodharness.provider.StubProvider(reply), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+        set_env()
+        std.sys.Stdio.Capture.feed_text("hello\n/thinking\n/thinking on\nhello\n/quit\n")
+        let code = bloodharness.repl.run(base_cfg(["--no-context-files", "--hide-thinking"]))
+        assert code == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("thinking: off")
+        assert out.contains("thinking on")
+        assert count_occurrences(out, "secret thought") == 1
+    }
+}

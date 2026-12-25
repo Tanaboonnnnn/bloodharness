@@ -255,6 +255,7 @@ test "summarize sends the summary system prompt and no tools" {
             temperature: .Some(0.5),
             session_id: "s1",
             allow_insecure_http: true,
+            reasoning_effort: "",
         }
         let summary = bloodharness.context.summarize(.OpenAi, "mock", opts, ms, .None, Vec.new(), Vec.new(), "")?
         assert summary.contains("sys=true")

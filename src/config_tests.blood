@@ -228,3 +228,35 @@ test "parse session review init skill and agent commands" {
     assert h.contains("skill list")
     assert h.contains("agent list")
 }
+
+test "parse reasoning effort and hide-thinking flags and config" {
+    let a = bloodharness.config.parse_args(["--reasoning", "high"])
+    assert a.reasoning is .Some("high")
+    let cfg = bloodharness.config.resolve(a, bloodharness.config.FileConfig.empty(), dummy_paths(), "/work")
+    assert cfg.reasoning_effort == "high"
+    assert cfg.show_thinking
+    let bad = bloodharness.config.parse_args(["--reasoning", "extreme"])
+    assert bad.command is .Invalid { .. }
+    let h = bloodharness.config.parse_args(["--hide-thinking"])
+    assert h.hide_thinking
+    let cfg2 = bloodharness.config.resolve(h, bloodharness.config.FileConfig.empty(), dummy_paths(), "/work")
+    assert !cfg2.show_thinking
+    let file = bloodharness.config.FileConfig.empty()
+    file.reasoning_effort = .Some("max")
+    file.show_thinking = .Some(false)
+    let cfg3 = bloodharness.config.resolve(bloodharness.config.parse_args([]), file, dummy_paths(), "/work")
+    assert cfg3.reasoning_effort == "max"
+    assert !cfg3.show_thinking
+    let cfg4 = bloodharness.config.resolve(bloodharness.config.parse_args(["--reasoning", "low"]), file, dummy_paths(), "/work")
+    assert cfg4.reasoning_effort == "low"
+    let badfile = bloodharness.config.FileConfig.empty()
+    badfile.reasoning_effort = .Some("bogus")
+    let cfg5 = bloodharness.config.resolve(bloodharness.config.parse_args([]), badfile, dummy_paths(), "/work")
+    assert cfg5.command is .Invalid { .. }
+    let decoded = std.json.decode<bloodharness.config.FileConfig>("{\"reasoningEffort\":\"medium\",\"showThinking\":false}")?
+    assert decoded.reasoning_effort is .Some("medium")
+    assert decoded.show_thinking is .Some(false)
+    let help = bloodharness.config.help_text()
+    assert help.contains("--reasoning")
+    assert help.contains("--hide-thinking")
+}

@@ -65,6 +65,8 @@ pub struct CliArgs {
     pub no_skills: bool,
     pub no_commands: bool,
     pub no_hooks: bool,
+    pub reasoning: Option<str>,
+    pub hide_thinking: bool,
 }
 
 @derive(std.Json)
@@ -79,6 +81,8 @@ pub struct FileConfig {
     @std.Json(omit_empty: true) pub context_window: Option<u64>,
     @std.Json(omit_empty: true) pub max_tokens: Option<u64>,
     @std.Json(omit_empty: true) pub temperature: Option<f64>,
+    @std.Json(omit_empty: true) pub reasoning_effort: Option<str>,
+    @std.Json(omit_empty: true) pub show_thinking: Option<bool>,
     @std.Json(omit_empty: true) pub yolo: Option<bool>,
     @std.Json(omit_empty: true) pub readonly: Option<bool>,
     @std.Json(omit_empty: true) pub no_context_files: Option<bool>,
@@ -94,6 +98,7 @@ pub fn FileConfig.empty() -> FileConfig {
     FileConfig {
         provider: .None, model: .None, max_turns: .None, tools: .None, base_url: .None,
         theme: .None, context_window: .None, max_tokens: .None, temperature: .None,
+        reasoning_effort: .None, show_thinking: .None,
         yolo: .None, readonly: .None, no_context_files: .None, no_skills: .None,
         no_commands: .None, no_hooks: .None, hooks: .None, agents: .None, mcp: .None,
     }
@@ -118,6 +123,8 @@ pub struct Config {
     pub context_window: u64,
     pub max_tokens: u64,
     pub temperature: Option<f64>,
+    pub reasoning_effort: str,
+    pub show_thinking: bool,
     pub paths: Paths,
     pub command: Command,
     pub mcp: bloodharness.mcp.McpConfig,
@@ -192,6 +199,10 @@ pub fn context_window_for(provider: str, model: str) -> u64 {
     DEFAULT_CONTEXT_WINDOW
 }
 
+pub fn valid_reasoning_effort(level: str) -> bool {
+    level == "none" || level == "low" || level == "medium" || level == "high" || level == "max"
+}
+
 pub fn paths() -> Paths needs { std.sys.Env } {
     let os = bloodharness.platform.host_os()
     let config_dir = bloodharness.platform.config_dir(os)
@@ -214,6 +225,7 @@ pub fn parse_args(args: [str]) -> CliArgs {
         resume: .None, resume_picker: false, session: .None, fork: .None, all_sessions: false,
         json: false, device: false, no_mcp: false,
         no_skills: false, no_commands: false, no_hooks: false,
+        reasoning: .None, hide_thinking: false,
     }
     let i: u64 = 0
     let n = args.len()
@@ -246,7 +258,7 @@ pub fn parse_args(args: [str]) -> CliArgs {
             }
             continue
         }
-        if a == "--provider" || a == "--model" || a == "--cwd" || a == "--base-url" || a == "--theme" || a == "--session" || a == "--fork" || a == "--tools" || a == "--max-turns" {
+        if a == "--provider" || a == "--model" || a == "--cwd" || a == "--base-url" || a == "--theme" || a == "--session" || a == "--fork" || a == "--tools" || a == "--max-turns" || a == "--reasoning" {
             if i + 1 >= n {
                 cli.command = Command.Invalid { message: "${a} requires a value" }
                 return cli
@@ -282,6 +294,13 @@ pub fn parse_args(args: [str]) -> CliArgs {
                     cli.max_turns = .Some(m)
                 } else {
                     cli.command = Command.Invalid { message: "--max-turns requires a positive integer" }
+                    return cli
+                }
+            } else if a == "--reasoning" {
+                if valid_reasoning_effort(v) {
+                    cli.reasoning = .Some(v)
+                } else {
+                    cli.command = Command.Invalid { message: "--reasoning must be one of none, low, medium, high, max" }
                     return cli
                 }
             }
@@ -320,6 +339,11 @@ pub fn parse_args(args: [str]) -> CliArgs {
         }
         if a == "--no-hooks" {
             cli.no_hooks = true
+            i += 1
+            continue
+        }
+        if a == "--hide-thinking" {
+            cli.hide_thinking = true
             i += 1
             continue
         }
@@ -581,6 +605,8 @@ pub fn resolve(cli: CliArgs, file: FileConfig, p: Paths, cwd: str) -> Config {
     let context_window = file.context_window ?? context_window_for(provider, model)
     let max_tokens = file.max_tokens ?? DEFAULT_MAX_TOKENS
     let temperature = file.temperature
+    let reasoning_effort = cli.reasoning.clone() ?? file.reasoning_effort.clone() ?? ""
+    let show_thinking = !cli.hide_thinking && (file.show_thinking ?? true)
     let resume = cli.resume.clone() ?? ""
     let resume_picker = cli.resume_picker
     let session = cli.session.clone() ?? ""
@@ -609,6 +635,8 @@ pub fn resolve(cli: CliArgs, file: FileConfig, p: Paths, cwd: str) -> Config {
         context_window: context_window,
         max_tokens: max_tokens,
         temperature: temperature,
+        reasoning_effort: reasoning_effort,
+        show_thinking: show_thinking,
         paths: p.clone(),
         command: command,
         mcp: mcp,
@@ -630,6 +658,10 @@ fn validate(mut cfg: Config) -> () {
     }
     if cfg.theme != "blood" && cfg.theme != "plain" {
         cfg.command = Command.Invalid { message: "unknown theme: ${cfg.theme} (use blood or plain)" }
+        return
+    }
+    if !cfg.reasoning_effort.is_empty() && !valid_reasoning_effort(cfg.reasoning_effort) {
+        cfg.command = Command.Invalid { message: "unknown reasoning effort: ${cfg.reasoning_effort} (use none, low, medium, high, max)" }
         return
     }
     if bloodharness.tools.validate_tool_list(cfg.tools) is .Some(msg) {
@@ -697,6 +729,8 @@ pub fn help_text() -> str {
     out.push("  --no-skills               disable skills discovery and the skill tool")
     out.push("  --no-commands             disable custom markdown commands")
     out.push("  --no-hooks                disable shell hooks for this run")
+    out.push("  --reasoning <none|low|medium|high|max>  reasoning effort sent to the provider")
+    out.push("  --hide-thinking           hide model thinking in the REPL (still recorded in history)")
     out.push("  --base-url <url>          override the provider API base URL")
     out.push("  --theme <blood|plain>     terminal colour theme (default blood)")
     out.push("  --continue                resume the most recent session for this cwd")

@@ -355,11 +355,31 @@ fn normalize_tool_id(id: str) -> str {
     out
 }
 
+fn thinking_budget(level: str) -> u64 {
+    if level == "low" {
+        return 1024
+    }
+    if level == "medium" {
+        return 4096
+    }
+    if level == "high" {
+        return 8192
+    }
+    if level == "max" {
+        return 16384
+    }
+    0
+}
+
 pub fn build_request(req: bloodharness.types.ChatRequest, auth: bloodharness.types.ProviderAuth) -> bloodharness.types.WireRequest {
     let w = std.json.Writer.new()
     w.begin_object()
     w.field_str("model", req.model)
+    let budget = thinking_budget(req.options.reasoning_effort)
     let max_tokens = if req.options.max_tokens > 0 { req.options.max_tokens } else { 8192 }
+    if budget > 0 && max_tokens <= budget {
+        max_tokens = budget + 1024
+    }
     w.field_u64("max_tokens", max_tokens)
     w.field_bool("stream", true)
     w.key("system")
@@ -458,6 +478,13 @@ pub fn build_request(req: bloodharness.types.ChatRequest, auth: bloodharness.typ
     }
     if req.options.temperature is .Some(t) {
         w.field_f64("temperature", t)
+    }
+    if budget > 0 {
+        w.key("thinking")
+        w.begin_object()
+        w.field_str("type", "enabled")
+        w.field_u64("budget_tokens", budget)
+        w.end_object()
     }
     w.end_object()
     let body = w.finish()

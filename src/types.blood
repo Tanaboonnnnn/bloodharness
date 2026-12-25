@@ -312,15 +312,16 @@ pub struct ProviderOptions {
     pub temperature: Option<f64>,
     pub session_id: str,
     pub allow_insecure_http: bool,
+    pub reasoning_effort: str,
 }
 
 pub fn ProviderOptions.new() -> ProviderOptions {
-    ProviderOptions { base_url: "", max_tokens: 8192, temperature: .None, session_id: "", allow_insecure_http: false }
+    ProviderOptions { base_url: "", max_tokens: 8192, temperature: .None, session_id: "", allow_insecure_http: false, reasoning_effort: "" }
 }
 
 pub fn ProviderOptions.for_base_url(base_url: str, session_id: str) -> ProviderOptions {
     let insecure = base_url.starts_with("http://") || base_url.contains("127.0.0.1") || base_url.contains("localhost")
-    ProviderOptions { base_url: base_url.clone(), max_tokens: 8192, temperature: .None, session_id: session_id.clone(), allow_insecure_http: insecure }
+    ProviderOptions { base_url: base_url.clone(), max_tokens: 8192, temperature: .None, session_id: session_id.clone(), allow_insecure_http: insecure, reasoning_effort: "" }
 }
 
 pub struct ChatRequest {
