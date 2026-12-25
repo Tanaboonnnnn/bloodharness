@@ -93,7 +93,11 @@ pub fn rules_section(enabled: Vec<str>) -> str {
         lines.push("- Use read before editing; pass offset and limit to page large files.")
     }
     if has_tool(enabled, "bash") && !has_tool(enabled, "grep") && !has_tool(enabled, "glob") && !has_tool(enabled, "ls") {
-        lines.push("- Use bash for file operations like ls, rg, find.")
+        if bloodharness.platform.is_windows(bloodharness.platform.host_os()) {
+            lines.push("- Use bash for file operations like dir, findstr (the bash tool runs cmd /C on Windows).")
+        } else {
+            lines.push("- Use bash for file operations like ls, rg, find.")
+        }
     }
     if has_tool(enabled, "edit") {
         lines.push("- edit replaces exact unique oldText blocks; include enough context and keep edits non-overlapping.")
@@ -311,23 +315,17 @@ fn file_exists(path: str) -> bool needs { std.sys.Fs } {
 }
 
 fn config_dir() -> str needs { std.sys.Env } {
-    let base: str = ""
-    if std.sys.Env.var_non_empty("XDG_CONFIG_HOME") is .Some(x) {
-        base = x
-    } else {
-        let home = std.sys.Env.var_non_empty("HOME") ?? "."
-        base = std.path.join(home, ".config")
-    }
-    std.path.join(base, "bloodharness")
+    bloodharness.platform.config_dir(bloodharness.platform.host_os())
 }
 
 fn ancestors(cwd: str) -> Vec<str> {
     let dirs = Vec.new<str>()
+    let os = bloodharness.platform.host_os()
     let cur = cwd.clone()
     let i: u64 = 0
     while i < 256 {
         dirs.push(cur.clone())
-        let parent: Option<str> = try { .Some(std.path.parent(cur)?) } catch {
+        let parent: Option<str> = try { .Some(bloodharness.platform.parent_path(os, cur)?) } catch {
             std.NotFound { .. } => .None,
         }
         let .Some(p) = parent else {
@@ -349,7 +347,8 @@ pub fn discover_context_files(cwd: str, no_context_files: bool) -> Vec<ContextFi
     }
     let seen = Vec.new<str>()
     let names = context_file_names()
-    let agent_file = std.path.join(config_dir(), "AGENTS.md")
+    let os = bloodharness.platform.host_os()
+    let agent_file = bloodharness.platform.join_path(os, config_dir(), "AGENTS.md")
     if file_exists(agent_file) {
         let .Some(content) = read_capped(agent_file, MAX_CONTEXT_FILE_BYTES) else {
             return files
@@ -365,7 +364,7 @@ pub fn discover_context_files(cwd: str, no_context_files: bool) -> Vec<ContextFi
         let dir = dirs[idx].clone()
         let path: str = ""
         for name in names {
-            let candidate = std.path.join(dir, name)
+            let candidate = bloodharness.platform.join_path(os, dir, name)
             if file_exists(candidate) {
                 path = candidate
                 break

@@ -27,6 +27,7 @@ pub const CUSTOM_DEFAULT_TIMEOUT_MS: u64 = 120_000
 
 pub const READ_PARAMS: str = r#"{"type":"object","properties":{"path":{"type":"string","description":"File path, relative to cwd or absolute."},"offset":{"type":"integer","description":"1-based first line to read."},"limit":{"type":"integer","description":"Maximum number of lines to read."}},"required":["path"]}"#
 pub const BASH_PARAMS: str = r#"{"type":"object","properties":{"command":{"type":"string","description":"Shell command to run with bash -c."},"timeout":{"type":"integer","description":"Timeout in seconds."}},"required":["command"]}"#
+pub const BASH_PARAMS_WINDOWS: str = r#"{"type":"object","properties":{"command":{"type":"string","description":"Shell command to run with cmd /C."},"timeout":{"type":"integer","description":"Timeout in seconds."}},"required":["command"]}"#
 pub const EDIT_PARAMS: str = r#"{"type":"object","properties":{"path":{"type":"string","description":"File path to edit."},"edits":{"type":"array","description":"Exact replacements applied in order; each oldText must match once and edits must not overlap.","items":{"type":"object","properties":{"oldText":{"type":"string","description":"Exact text to replace."},"newText":{"type":"string","description":"Replacement text."}},"required":["oldText","newText"]}}},"required":["path","edits"]}"#
 pub const WRITE_PARAMS: str = r#"{"type":"object","properties":{"path":{"type":"string","description":"File path to write."},"content":{"type":"string","description":"Full file content."}},"required":["path","content"]}"#
 pub const GREP_PARAMS: str = r#"{"type":"object","properties":{"pattern":{"type":"string","description":"Regular expression to search for."},"path":{"type":"string","description":"File or directory to search (default cwd)."},"glob":{"type":"string","description":"Glob filter for file paths, e.g. *.blood."},"ignoreCase":{"type":"boolean","description":"Case-insensitive search."},"literal":{"type":"boolean","description":"Treat pattern as literal text."},"limit":{"type":"integer","description":"Maximum matches to return (default 100)."}},"required":["pattern"]}"#
@@ -435,7 +436,8 @@ pub fn spec_for(name: str) -> Option<bloodharness.types.ToolSpec> {
         return .Some(bloodharness.types.ToolSpec { name: "read", description: READ_DESC.clone(), parameters: schema(READ_PARAMS) })
     }
     if name == "bash" {
-        return .Some(bloodharness.types.ToolSpec { name: "bash", description: BASH_DESC.clone(), parameters: schema(BASH_PARAMS) })
+        let params = if bloodharness.platform.is_windows(bloodharness.platform.host_os()) { BASH_PARAMS_WINDOWS } else { BASH_PARAMS }
+        return .Some(bloodharness.types.ToolSpec { name: "bash", description: BASH_DESC.clone(), parameters: schema(params) })
     }
     if name == "edit" {
         return .Some(bloodharness.types.ToolSpec { name: "edit", description: EDIT_DESC.clone(), parameters: schema(EDIT_PARAMS) })
@@ -625,10 +627,11 @@ pub fn validate_args(name: str, args: std.json.Value) -> Option<str> {
 }
 
 fn resolve_path(path: str, cwd: str) -> str {
-    if path.starts_with("/") {
+    let os = bloodharness.platform.host_os()
+    if bloodharness.platform.is_abs_path(os, path) {
         path.clone()
     } else {
-        std.path.join(cwd, path)
+        bloodharness.platform.join_path(os, cwd, path)
     }
 }
 
@@ -645,7 +648,7 @@ fn unified_diff(old_bytes: [u8], new_bytes: [u8], path: str) -> str {
 }
 
 fn display_path(full: str, cwd: str) -> str {
-    let rel = std.path.relative(cwd, full)
+    let rel = bloodharness.platform.relative_path(bloodharness.platform.host_os(), cwd, full)
     if rel.is_empty() || rel == "." || rel.starts_with("..") {
         full.clone()
     } else {
@@ -942,11 +945,12 @@ fn tail_truncate(text: str, max_bytes: u64) -> (str, bool) {
 }
 
 fn temp_log_path() -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
-    let base = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    let os = bloodharness.platform.host_os()
+    let base = bloodharness.platform.temp_dir(os)
     let pid = std.sys.Process.pid()
     let n: u64 = 0
     loop {
-        let candidate = std.path.join(base, "bloodharness-bash-${pid}-${n}.log")
+        let candidate = bloodharness.platform.join_path(os, base, "bloodharness-bash-${pid}-${n}.log")
         let exists = try { std.sys.Fs.exists(candidate)? } catch {
             std.sys.IoError { .. } => false,
         }
@@ -1017,6 +1021,19 @@ fn descendants(root: u64) -> Vec<u64> needs { std.sys.Process } {
 
 fn stop_tree(move child: std.sys.IoChild) needs { std.sys.Process } {
     let root = std.sys.IoChild.pid(child).to_u64()
+    if bloodharness.platform.is_windows(bloodharness.platform.host_os()) {
+        std.sys.IoChild.abort(move child)
+        if root > 0 {
+            let cmd = bloodharness.platform.taskkill_command(root)
+            let _killed = try {
+                let _ = std.sys.Process.run_status(cmd)?;
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+        }
+        return
+    }
     let kids = if root > 0 { descendants(root) } else { Vec.new<u64>() }
     std.sys.IoChild.abort(move child)
     for kid in kids {
@@ -1106,16 +1123,17 @@ fn format_bash(output: str, status: std.sys.Exit, timed_out: bool, timeout_secs:
 }
 
 fn run_bash_captured(cmd: std.sys.Command, timeout_secs: u64) -> ToolCallOutcome needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let label = bloodharness.platform.shell_label(bloodharness.platform.host_os())
     let ran: Option<std.sys.Output> = try { .Some(std.sys.Process.run_status(cmd)?) } catch {
         std.sys.IoError { kind, .. } => {
             if kind == .TimedOut {
                 return format_bash("", .Unknown, true, timeout_secs)
             }
-            return ToolCallOutcome.err("could not run bash: ${kind.message()}")
+            return ToolCallOutcome.err("could not run ${label}: ${kind.message()}")
         },
     }
     let .Some(out) = ran else {
-        return ToolCallOutcome.err("could not run bash")
+        return ToolCallOutcome.err("could not run ${label}")
     }
     let combined = combine_output(out.stdout, out.stderr)
     format_bash(combined, out.status, out.timed_out, timeout_secs)
@@ -1127,9 +1145,10 @@ pub fn run_bash(command: str, timeout_s: Option<u64>, cwd: str) -> ToolCallOutco
         .None => 120,
     }
     let timeout_ns = timeout_secs * 1_000_000_000
-    let cmd = std.sys.command("bash")
-    std.sys.arg(mut cmd, "-c")
-    std.sys.arg(mut cmd, command)
+    let os = bloodharness.platform.host_os()
+    let label = bloodharness.platform.shell_label(os)
+    let comspec = std.sys.Env.var_non_empty("COMSPEC")
+    let cmd = bloodharness.platform.shell_command(os, comspec, command)
     std.sys.in_dir(mut cmd, cwd)
     // One second of grace past our own wait deadline so buffered partial output can still be
     // drained before the command budget expires and kills the pipes.
@@ -1138,10 +1157,10 @@ pub fn run_bash(command: str, timeout_s: Option<u64>, cwd: str) -> ToolCallOutco
         return run_bash_captured(cmd, timeout_secs)
     }
     let started: Option<std.sys.IoChild> = try { .Some(std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?) } catch {
-        std.sys.IoError { kind, .. } => return ToolCallOutcome.err("could not start bash: ${kind.message()}"),
+        std.sys.IoError { kind, .. } => return ToolCallOutcome.err("could not start ${label}: ${kind.message()}"),
     }
     let .Some(child) = started else {
-        return ToolCallOutcome.err("could not start bash")
+        return ToolCallOutcome.err("could not start ${label}")
     }
     std.sys.IoChild.close_stdin(mut child)
     let timed_out = false
@@ -1161,7 +1180,7 @@ pub fn run_bash(command: str, timeout_s: Option<u64>, cwd: str) -> ToolCallOutco
     }
     if io_err is .Some(msg) {
         stop_tree(move child)
-        return ToolCallOutcome.err("bash failed: ${msg}")
+        return ToolCallOutcome.err("${label} failed: ${msg}")
     }
     if exited is .None {
         timed_out = true
@@ -1176,10 +1195,10 @@ pub fn run_bash(command: str, timeout_s: Option<u64>, cwd: str) -> ToolCallOutco
         return format_bash(combined, .Unknown, true, timeout_secs)
     }
     let closed: Option<std.sys.Output> = try { .Some(std.sys.IoChild.close(move child)?) } catch {
-        std.sys.IoError { kind, .. } => return ToolCallOutcome.err("bash failed: ${kind.message()}"),
+        std.sys.IoError { kind, .. } => return ToolCallOutcome.err("${label} failed: ${kind.message()}"),
     }
     let .Some(out) = closed else {
-        return ToolCallOutcome.err("bash failed: could not collect output")
+        return ToolCallOutcome.err("${label} failed: could not collect output")
     }
     let combined = combine_output(out.stdout, out.stderr)
     format_bash(combined, out.status, timed_out, timeout_secs)
@@ -1316,7 +1335,7 @@ pub fn edit_file(path: str, edits: Vec<EditSpec>, cwd: str) -> ToolCallOutcome n
 
 pub fn write_file(path: str, content: str, cwd: str) -> ToolCallOutcome needs { std.sys.Fs } {
     let full = resolve_path(path, cwd)
-    let parent: Option<str> = try { .Some(std.path.parent(full)?) } catch {
+    let parent: Option<str> = try { .Some(bloodharness.platform.parent_path(bloodharness.platform.host_os(), full)?) } catch {
         std.NotFound { .. } => .None,
     }
     if parent is .Some(dir) {

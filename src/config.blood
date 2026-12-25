@@ -193,27 +193,15 @@ pub fn context_window_for(provider: str, model: str) -> u64 {
 }
 
 pub fn paths() -> Paths needs { std.sys.Env } {
-    let home = std.sys.Env.var_non_empty("HOME") ?? "."
-    let config_base: str = ""
-    if std.sys.Env.var_non_empty("XDG_CONFIG_HOME") is .Some(x) {
-        config_base = x
-    } else {
-        config_base = std.path.join(home, ".config")
-    }
-    let data_base: str = ""
-    if std.sys.Env.var_non_empty("XDG_DATA_HOME") is .Some(x) {
-        data_base = x
-    } else {
-        data_base = std.path.join(std.path.join(home, ".local"), "share")
-    }
-    let config_dir = std.path.join(config_base, "bloodharness")
-    let data_dir = std.path.join(data_base, "bloodharness")
+    let os = bloodharness.platform.host_os()
+    let config_dir = bloodharness.platform.config_dir(os)
+    let data_dir = bloodharness.platform.data_dir(os)
     Paths {
         config_dir: config_dir.clone(),
-        config_file: std.path.join(config_dir, "config.json"),
-        auth_file: std.path.join(config_dir, "auth.json"),
+        config_file: bloodharness.platform.join_path(os, config_dir, "config.json"),
+        auth_file: bloodharness.platform.join_path(os, config_dir, "auth.json"),
         data_dir: data_dir.clone(),
-        sessions_dir: std.path.join(data_dir, "sessions"),
+        sessions_dir: bloodharness.platform.join_path(os, data_dir, "sessions"),
     }
 }
 

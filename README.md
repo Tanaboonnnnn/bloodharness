@@ -193,6 +193,44 @@ git clone https://github.com/Tanaboonnnnn/bloodharness.git && cd bloodharness
 sh install.sh --from-source     # or: source ./env.sh && blood build bloodharness.main -o ./bloodharness
 ```
 
+### Windows
+
+**WSL2 (works today).** Run the Linux binary inside WSL2: follow the Linux install above in
+your WSL2 shell. The `bash` tool then runs Linux commands, Windows drives are visible under
+`/mnt/c`, and the POSIX config/data paths apply.
+
+**Native Windows (experimental).** Blood 0.0.22 supports Windows only experimentally: native
+builds need PowerShell 7, Clang 16+, `lld-link`, MSVC C++ Build Tools and the Windows SDK
+(see Blood's `docs/windows-bootstrap.md`). `install.sh` detects MINGW/MSYS/CYGWIN and points
+you to `install.ps1` or WSL2.
+
+```powershell
+pwsh -File install.ps1
+```
+
+`install.ps1` downloads the `bloodharness-windows-x86_64.exe` release asset if one is
+published, otherwise builds from source with
+`blood build bloodharness.main -o bloodharness.exe`, installs to
+`%LOCALAPPDATA%\bloodharness\bin\bloodharness.exe`, runs `bloodharness --version` and prints
+a PATH hint. Pass `-FromSource` to skip the download, `-Version vX.Y.Z` to pin a release, or
+`-InstallDir DIR` to change the target directory.
+
+On Windows the platform layer keeps the same CLI and tool names but adapts the OS calls:
+
+- the `bash` tool runs `cmd /C <command>` through `%COMSPEC%` (the tool schema says `cmd /C`
+  on Windows; POSIX keeps `bash -c`);
+- timeouts kill the process tree with `taskkill /T /F /PID <pid>` (POSIX keeps `ps` + `SIGKILL`);
+- OAuth login opens the browser with `cmd /C start "" "<url>"` (Linux `xdg-open`, macOS `open`);
+- config lives under `%APPDATA%\bloodharness` and sessions under `%LOCALAPPDATA%\bloodharness`
+  when `XDG_CONFIG_HOME`/`XDG_DATA_HOME` are unset (falling back to `%USERPROFILE%\AppData`);
+- truncated tool output spills to `%TEMP%`, `%TMP%` or `%TMPDIR%`, else `%LOCALAPPDATA%\Temp`;
+- path joins and relative paths use native `\` separators.
+
+Limitations: native Windows is not tested on real Windows hardware in this repository's
+verification (the platform helpers are unit-tested for both platforms on Linux); Blood's
+`std.sys.Signals` is Linux/macOS only, so the REPL/agent Ctrl-C watcher is inactive on Windows
+and Ctrl-C keeps its default behaviour. WSL2 is the tested path today.
+
 ## Quick start
 
 Working from a source checkout requires Blood 0.0.22 and Clang 16+.
@@ -358,6 +396,9 @@ continue).
 | `~/.config/bloodharness/config.json` (`$XDG_CONFIG_HOME`) | optional default settings; CLI flags override |
 | `~/.config/bloodharness/auth.json` (`$XDG_CONFIG_HOME`, mode 0600) | credentials keyed by provider id |
 | `~/.local/share/bloodharness/sessions/<id>.jsonl` (`$XDG_DATA_HOME`) | session trees |
+
+On Windows, when `XDG_CONFIG_HOME`/`XDG_DATA_HOME` are unset, config and `auth.json` live
+under `%APPDATA%\bloodharness` and sessions under `%LOCALAPPDATA%\bloodharness`.
 
 `config.json` accepts camelCase fields matching the flags: `provider`, `model`, `maxTurns`,
 `tools` (array of names), `baseUrl`, `theme`, `contextWindow`, `maxTokens`, `temperature`,

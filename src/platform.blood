@@ -1,0 +1,167 @@
+// Platform layer: compile-time OS detection plus pure helpers for the POSIX/Windows
+// differences (shell, process-tree kill, browser open, temp spill dir, config/data dirs and
+// native path joins). Pure helpers take std.os.Os so tests cover both platforms on any host.
+
+namespace bloodharness.platform
+
+pub fn host_os() -> std.os.Os {
+    std.os.target()
+}
+
+pub fn is_windows(os: std.os.Os) -> bool {
+    os is .Windows
+}
+
+pub fn flavor(os: std.os.Os) -> std.path.PathFlavor {
+    if os is .Windows {
+        .Windows
+    } else {
+        .Posix
+    }
+}
+
+pub fn join_path(os: std.os.Os, base: str, child: str) -> str {
+    std.path.join_in(flavor(os), base, child)
+}
+
+pub fn parent_path(os: std.os.Os, path: str) -> str fails { std.NotFound } {
+    std.path.parent_in(flavor(os), path)?
+}
+
+pub fn relative_path(os: std.os.Os, base: str, path: str) -> str {
+    std.path.relative_in(flavor(os), base, path)
+}
+
+pub fn is_abs_path(os: std.os.Os, path: str) -> bool {
+    std.path.is_abs_in(flavor(os), path)
+}
+
+fn non_empty(v: Option<str>) -> Option<str> {
+    if v is .Some(s) {
+        if !s.is_empty() {
+            return .Some(s.clone())
+        }
+    }
+    .None
+}
+
+fn comspec_or_default(comspec: Option<str>) -> str {
+    if non_empty(comspec) is .Some(c) {
+        c
+    } else {
+        "cmd.exe"
+    }
+}
+
+pub fn shell_label(os: std.os.Os) -> str {
+    if os is .Windows {
+        "cmd"
+    } else {
+        "bash"
+    }
+}
+
+pub fn shell_command(os: std.os.Os, comspec: Option<str>, command: str) -> std.sys.Command {
+    if os is .Windows {
+        std.sys.Command.win_shell(comspec_or_default(comspec), command)
+    } else {
+        let cmd = std.sys.command("bash")
+        std.sys.arg(mut cmd, "-c")
+        std.sys.arg(mut cmd, command)
+        cmd
+    }
+}
+
+pub fn taskkill_command(pid: u64) -> std.sys.Command {
+    let cmd = std.sys.command("taskkill")
+    std.sys.arg(mut cmd, "/T")
+    std.sys.arg(mut cmd, "/F")
+    std.sys.arg(mut cmd, "/PID")
+    std.sys.arg(mut cmd, "${pid}")
+    std.sys.timeout(mut cmd, 5_000_000_000)
+    cmd
+}
+
+pub fn browser_command(os: std.os.Os, comspec: Option<str>, url: str) -> std.sys.Command {
+    if os is .Windows {
+        std.sys.Command.win_shell(comspec_or_default(comspec), "start \"\" \"${url}\"")
+    } else if os is .MacOs {
+        let cmd = std.sys.command("open")
+        std.sys.arg(mut cmd, url)
+        cmd
+    } else {
+        let cmd = std.sys.command("xdg-open")
+        std.sys.arg(mut cmd, url)
+        cmd
+    }
+}
+
+pub fn temp_dir_of(os: std.os.Os, tmpdir: Option<str>, tmp: Option<str>, temp: Option<str>, local_app_data: Option<str>, user_profile: Option<str>) -> str {
+    if os is .Windows {
+        if non_empty(temp) is .Some(v) {
+            return v.clone()
+        }
+        if non_empty(tmp) is .Some(v) {
+            return v.clone()
+        }
+        if non_empty(tmpdir) is .Some(v) {
+            return v.clone()
+        }
+        if non_empty(local_app_data) is .Some(v) {
+            return join_path(os, v, "Temp")
+        }
+        let home = non_empty(user_profile) ?? "."
+        return join_path(os, join_path(os, home, "AppData"), join_path(os, "Local", "Temp"))
+    }
+    (tmpdir ?? "/tmp").clone()
+}
+
+pub fn temp_dir(os: std.os.Os) -> str needs { std.sys.Env } {
+    temp_dir_of(os, std.sys.Env.var("TMPDIR"), std.sys.Env.var("TMP"), std.sys.Env.var("TEMP"), std.sys.Env.var("LOCALAPPDATA"), std.sys.Env.var("USERPROFILE"))
+}
+
+pub fn config_dir_of(os: std.os.Os, xdg_config_home: Option<str>, appdata: Option<str>, home: Option<str>, user_profile: Option<str>) -> str {
+    if os is .Windows {
+        if non_empty(xdg_config_home) is .Some(x) {
+            return join_path(os, x, "bloodharness")
+        }
+        if non_empty(appdata) is .Some(x) {
+            return join_path(os, x, "bloodharness")
+        }
+        let base = non_empty(user_profile) ?? non_empty(home) ?? "."
+        return join_path(os, join_path(os, base, "AppData"), join_path(os, "Roaming", "bloodharness"))
+    }
+    let base = if non_empty(xdg_config_home) is .Some(x) {
+        x
+    } else {
+        join_path(os, non_empty(home) ?? ".", ".config")
+    }
+    join_path(os, base, "bloodharness")
+}
+
+pub fn data_dir_of(os: std.os.Os, xdg_data_home: Option<str>, local_app_data: Option<str>, home: Option<str>, user_profile: Option<str>) -> str {
+    if os is .Windows {
+        if non_empty(xdg_data_home) is .Some(x) {
+            return join_path(os, x, "bloodharness")
+        }
+        if non_empty(local_app_data) is .Some(x) {
+            return join_path(os, x, "bloodharness")
+        }
+        let base = non_empty(user_profile) ?? non_empty(home) ?? "."
+        return join_path(os, join_path(os, base, "AppData"), join_path(os, "Local", "bloodharness"))
+    }
+    let base = if non_empty(xdg_data_home) is .Some(x) {
+        x
+    } else {
+        join_path(os, join_path(os, non_empty(home) ?? ".", ".local"), "share")
+    }
+    join_path(os, base, "bloodharness")
+}
+
+pub fn config_dir(os: std.os.Os) -> str needs { std.sys.Env } {
+    config_dir_of(os, std.sys.Env.var("XDG_CONFIG_HOME"), std.sys.Env.var("APPDATA"), std.sys.Env.var("HOME"), std.sys.Env.var("USERPROFILE"))
+}
+
+pub fn data_dir(os: std.os.Os) -> str needs { std.sys.Env } {
+    data_dir_of(os, std.sys.Env.var("XDG_DATA_HOME"), std.sys.Env.var("LOCALAPPDATA"), std.sys.Env.var("HOME"), std.sys.Env.var("USERPROFILE"))
+}
