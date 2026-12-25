@@ -4,26 +4,15 @@
 
 <p align="center">
   <a href="https://blood-lang.org"><img src="https://img.shields.io/badge/language-Blood%200.0.22-b91c1c?style=for-the-badge" alt="Language: Blood 0.0.22"></a>
-  <a href="#testing--verification"><img src="https://img.shields.io/badge/tests-328%20offline-16a34a?style=for-the-badge" alt="Tests: 328 offline"></a>
+  <a href="#testing--verification"><img src="https://img.shields.io/badge/tests-344%20offline-16a34a?style=for-the-badge" alt="Tests: 344 offline"></a>
   <a href="#what-it-is"><img src="https://img.shields.io/badge/pure-Blood-991b1b?style=for-the-badge" alt="Pure Blood"></a>
   <a href="#token-efficiency--footprint"><img src="https://img.shields.io/badge/overhead-859%20tokens-b22234?style=for-the-badge" alt="Overhead: 859 tokens"></a>
-  <a href="#token-efficiency--footprint"><img src="https://img.shields.io/badge/binary-5.09%20MB-7f1d1d?style=for-the-badge" alt="Binary: 5.09 MB"></a>
+  <a href="#token-efficiency--footprint"><img src="https://img.shields.io/badge/binary-5.16%20MB-7f1d1d?style=for-the-badge" alt="Binary: 5.16 MB"></a>
   <a href="#token-efficiency--footprint"><img src="https://img.shields.io/badge/startup-4%20ms-1d4ed8?style=for-the-badge" alt="Startup: ~4 ms"></a>
   <a href="#token-efficiency--footprint"><img src="https://img.shields.io/badge/RSS-6%20MB-1d4ed8?style=for-the-badge" alt="RSS: 6 MB"></a>
 </p>
 
-```
-   ▄█▄█▄   ██   ██       bloodharness  v0.2.1
-    ▀█▀  ███████████     Caphar the capybara · arterial coding agent
-         ████  ██  █     Blood Harness — written in blood
-  ████████████████████▄  ▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄
-███████████████████████    █   ██   ▀   █    ██   █   ▀
-▀▀████████████████████▀    ▀   ██       █    ██   ▀
-  ██████████████▄▄             ▀▀       █    ▀▀
-  ████████████████                      ▀
-   ██  ██  ██  ██
-   ██  ██  ██  ██        type /help for commands, /quit to exit
-```
+<p align="center"><img src="docs/shots/banner.png" alt="bloodharness banner — Caphar the capybara, Blood Harness — written in blood"></p>
 
 **bloodharness** is a terminal coding agent — a REPL plus a headless `exec`/`-p` mode — written
 entirely in [Blood](https://blood-lang.org) (compiler 0.0.22). It talks to OpenAI-compatible
@@ -40,7 +29,9 @@ undo/redo and session list/export, and a **Windows platform layer** with `instal
 v0.2.1 adds **reasoning effort** (`--reasoning`, `/reasoning`, `reasoningEffort`) with a
 **thinking display toggle** (`--hide-thinking`, `/thinking`, `showThinking`), and **permission
 modes** (`ask`/`auto`/`readonly`/`full`) with an **auto review** pass and `allow`/`ask`/`deny`
-rules.
+rules. v0.2.2 adds **live model discovery** (`models [--json] [--refresh]`, `/models
+[n|refresh]`) with a 24 h cache and built-in catalog fallback, plus **per-model reasoning
+levels** shown by `/reasoning`.
 
 It is built to be **small in every dimension that costs you**: ~859 tokens of harness overhead
 instead of thousands, a few-millisecond start-up, 6 MB of RSS, and a frozen prompt prefix so
@@ -116,6 +107,9 @@ back, and persists the conversation. bloodharness does exactly that, in one stat
   `/reasoning`, `reasoningEffort`) maps to OpenAI `reasoning_effort`, Anthropic
   `thinking.budget_tokens` and Codex `reasoning.effort`; `--hide-thinking` / `/thinking`
   hides streamed thinking while keeping it in history.
+- **Live model discovery.** `models [--json] [--refresh]` and `/models [n|refresh]` fetch the
+  provider's live model list when credentials exist (cached 24 h, falling back to the cache
+  then the built-in catalog), and `/reasoning` reports the current model's supported levels.
 - **Permission modes with auto review.** `ask`, `auto`, `readonly`, `full` (`--permission`,
   `/permission`, `--yolo`/`--readonly`), `permissions: { allow, ask, deny }` glob rules, and
   an auto-review pass that escalates risky bash commands and writes outside the cwd.
@@ -138,10 +132,10 @@ soft target:
 | Harness overhead (MCP, 2 mock tools) | — | **1,029 tokens** (prompt 351 + tools 569 + mcp 109, 5 tools) | mock MCP server with `echo` + `add` and instructions |
 | Harness overhead (1 skill + MCP) | — | **1,267 tokens** (prompt 444 + tools 632 + skills 82 + mcp 109, 6 tools) | both configured; the only case over the 1,200 soft target |
 | Harness overhead (`--tools all`, 8 tools) | — | **1,280 tokens** (prompt 347 + tools 933) | `--tools all` then `stats --json` |
-| Binary size | — | **~5.09 MB** (5,089,776 bytes) | `ls -l ./bloodharness` |
+| Binary size | — | **~5.16 MB** (5,161,648 bytes) | `ls -l ./bloodharness` |
 | Startup (`--version`, median) | ≤ 50 ms | **~4 ms** (1.2–4.5 ms across runs, median of 5) | wall time of `./bloodharness --version` |
 | Peak RSS (headless `exec` vs. a local mock) | ≤ 25 MB | **~6 MB** (6.0–6.1 MB) | `wait4` `ru_maxrss` on the `exec` process |
-| Offline tests | — | **328** (debug and `--release`) | `blood test` |
+| Offline tests | — | **344** (debug and `--release`) | `blood test` |
 
 What makes the numbers small:
 
@@ -227,6 +221,10 @@ cannot claim yet (no real-model eval on this device).
   `reasoningEffort`) maps to OpenAI `reasoning_effort`, Anthropic `thinking.budget_tokens`
   and Codex `reasoning.effort`; `--hide-thinking` / `/thinking` hides streamed thinking
   while keeping it in history.
+- **Live model discovery** — `models [--json] [--refresh]` and `/models [n|refresh]` fetch
+  the provider's live model list when credentials exist, cache it 24 h in
+  `~/.config/bloodharness/models-cache.json`, and fall back to the cache then the built-in
+  catalog; `/reasoning` shows the current model's supported effort levels.
 - **Permissions** — named modes `ask` (prompt `y/N/a`), `auto` (auto-approve with a review
   pass: deny/ask rules and risky-pattern escalation, dim `auto-review:` lines), `readonly`
   (deny mutating tools) and `full` (allow everything); `--permission`, `--yolo`/`--readonly`
@@ -254,7 +252,7 @@ curl -fsSL https://raw.githubusercontent.com/Tanaboonnnnn/bloodharness/main/inst
 The script downloads the latest release asset (`bloodharness-linux-x86_64`), installs it to
 `${BLOODHARNESS_INSTALL_DIR:-$HOME/.local/bin}/bloodharness`, runs `bloodharness --version`,
 and prints a PATH hint if that directory is not on your PATH. Pin a release with
-`sh install.sh --version v0.2.1`.
+`sh install.sh --version v0.2.2`.
 
 Manual download:
 
@@ -319,10 +317,10 @@ Working from a source checkout requires Blood 0.0.22 and Clang 16+.
 ```sh
 source ./env.sh                 # toolchain paths on the reference machine
 blood check                     # type/effect check
-blood test                      # offline test suite (328 tests)
+blood test                      # offline test suite (344 tests)
 blood build bloodharness.main -o ./bloodharness
 
-./bloodharness --version        # bloodharness 0.2.1
+./bloodharness --version        # bloodharness 0.2.2
 ./bloodharness stats --json     # harness overhead
 ```
 
@@ -408,7 +406,7 @@ bloodharness [options] [command]
   init                      generate AGENTS.md from the repo (built-in /init)
   login openai [--device]   sign in with OpenAI OAuth (ChatGPT/Codex)
   logout [provider]         remove stored credentials
-  models [--json]           list known models
+  models [--json] [--refresh]  list models (live when credentials exist; --refresh bypasses cache)
   stats [--json]            report harness overhead tokens
   session list [--json] [--all]  list saved sessions for this folder (--all: every folder)
   session export <id> [path]  export a session JSONL to stdout or a file
@@ -416,7 +414,7 @@ bloodharness [options] [command]
   agent list [--json]       list discovered agents
   mcp list [--json]         list configured MCP servers and tool counts
   mcp test <name>           connect to an MCP server and list its tools
-  --version, -v             print "bloodharness 0.2.1"
+  --version, -v             print "bloodharness 0.2.2"
   --help, -h                help text
 
 options (before or after the command):
@@ -429,6 +427,7 @@ options (before or after the command):
   --no-commands                                  --no-hooks
   --base-url <url>                               --theme <blood|plain>
   --reasoning <none|low|medium|high|max>         --hide-thinking
+  --refresh                                      (with models) bypass the 24 h model cache
   --continue, -c                                 --resume [id]
   --session <id>                                 --fork <id>
   --all                                          (with session list)
@@ -436,6 +435,23 @@ options (before or after the command):
 
 Exit codes: `0` on success; `1` for invalid arguments, provider/auth errors, an aborted turn
 or a failed command (the message goes to stderr as `error: <message>`).
+
+### Models
+
+`bloodharness models [--json] [--refresh]` lists the models for the active provider. When
+credentials exist it fetches the live list from the provider — OpenAI-compatible
+`GET /models`, Anthropic `GET /v1/models`, Codex
+`GET /backend-api/codex/models?client_version=<VERSION>` — caches it for 24 h in
+`~/.config/bloodharness/models-cache.json`, and falls back to the cache then the built-in
+catalog on failure. `--refresh` bypasses the cache. Without credentials it uses the built-in
+catalog directly. Human output appends `reasoning: low, medium, high` when the model reports
+supported levels; JSON entries include `displayName`, `description` and `reasoningLevels`
+(empty = unknown).
+
+In the REPL, `/models` uses the cached live list (fetching on first call, falling back to
+the catalog), `/models refresh` refetches, and `/models <n>` selects from the live list and
+applies its context window. `/reasoning` prints `reasoning: high (supported: low, medium,
+high)` when the current model reports levels; setting an unlisted effort is still allowed.
 
 ### Headless output
 
@@ -475,9 +491,9 @@ closes each turn. Ctrl-C clears the line or aborts the running turn; Ctrl-D exit
 |---|---|
 | `/help` | list the slash commands and custom commands |
 | `/model [id]` | show or change the model (rebuilds the prompt, records a `model_change`) |
-| `/models [n]` | list models for the provider, or select one by number |
+| `/models [n\|refresh]` | list models for the provider (live list when credentials exist), `refresh` refetches, or select one by number from the live list |
 | `/provider [name]` | show or change the provider |
-| `/reasoning [level]` | show or set reasoning effort (`none\|low\|medium\|high\|max`); sent as `reasoning_effort` (OpenAI), `thinking.budget_tokens` (Anthropic) or `reasoning.effort` (Codex) |
+| `/reasoning [level]` | show or set reasoning effort (`none\|low\|medium\|high\|max`); sent as `reasoning_effort` (OpenAI), `thinking.budget_tokens` (Anthropic) or `reasoning.effort` (Codex); shows `reasoning: <current> (supported: ...)` when the model reports levels, and setting an unlisted effort is still allowed |
 | `/thinking [on\|off]` | show or hide streamed model thinking (dim by default; hidden thinking stays in history) |
 | `/new` | start a new session |
 | `/sessions [n\|--all]` | list sessions for this folder (newest first: number, id, updated, messages, cwd, preview) or resume one by number; `--all` lists every folder |
@@ -533,6 +549,7 @@ and exits 1 with `session picker requires an interactive terminal; pass --resume
 | `~/.config/bloodharness/skills/` | global skills (`<id>.md` or `<id>/SKILL.md`) |
 | `~/.config/bloodharness/commands/` | global markdown custom commands |
 | `~/.config/bloodharness/agents/` | global markdown agents |
+| `~/.config/bloodharness/models-cache.json` | live model list cache (24 h TTL, keyed by provider + base URL) |
 | `~/.local/share/bloodharness/sessions/<id>.jsonl` (`$XDG_DATA_HOME`) | session trees |
 
 On Windows, when `XDG_CONFIG_HOME`/`XDG_DATA_HOME` are unset, config and `auth.json` live
@@ -932,6 +949,7 @@ flowchart TD
     MODE --> MCP["mcp: stdio JSON-RPC client, tool discovery, execute"]
     MODE --> HOOKS["hooks: before/after tool, prompt, start, compaction"]
     MODE --> AGENTS["agents: markdown/config agents, permissions, filtering"]
+    MODE --> MODELS["models: live model discovery, 24 h cache, catalog fallback"]
     AGENT --> CTX["context: token estimate, cut, summary"]
     AGENT --> PROV["provider: HttpProvider.stream"]
     PROV --> AUTH["auth: auth.json → env → OAuth refresh"]
@@ -971,6 +989,7 @@ session format and compaction rules.
 | `mcp` | MCP config, JSON-RPC framing, stdio transport, tool naming, discovery, execution |
 | `hooks` | hook config, tool matching, payloads, process capture, exit-code semantics |
 | `agents` | markdown/config agents, built-ins, permissions, tool filtering |
+| `models` | live model discovery per provider, 24 h cache, catalog fallback, reasoning levels |
 | `provider` | `Provider` service, `StubProvider`, `HttpProvider` (HTTP + SSE + auth) |
 | `wire_openai` | Chat Completions request builder + SSE parser |
 | `wire_anthropic` | Messages request builder + SSE parser |
@@ -990,7 +1009,7 @@ session format and compaction rules.
 The test suite is fully offline: providers are exercised through `StubProvider`, the
 in-process loopback `http.App` test server and `http.Client.Stub`, filesystem needs through
 `MemFs`/`TempDir`, and time/randomness through Blood's test layers. No network, no real API
-keys. `blood test` runs **328 tests** (all passing in both debug and `--release` builds).
+keys. `blood test` runs **344 tests** (all passing in both debug and `--release` builds).
 
 ```sh
 source ./env.sh
@@ -1033,8 +1052,9 @@ local scripted mock server. Blood language gotchas we hit building this are coll
   complete, non-empty summary; a failed summary leaves the original context intact.
 - **In parallel tool execution, `read` and `ls` are the parallel ones.** `grep`, `glob` and
   mutating tools run sequentially in call order.
-- **Anthropic/OpenAI model catalogues are static** (a small built-in list for `models`);
-  any model id is still accepted with `--model`.
+- **Live model discovery needs credentials and network.** Without credentials `models` uses
+  the built-in catalog; live fetches have a 5 s timeout and fall back to the 24 h cache then
+  the catalog. Any model id is still accepted with `--model`.
 - **Codex OAuth uses the public CLI client id** and the fixed `auth.openai.com` /
   `chatgpt.com` endpoints; for a local mock, seed `auth.json` with a fresh credential and
   override the base URL with `--base-url`.

@@ -56,6 +56,7 @@ flowchart TD
 | `src/hooks.blood` | `bloodharness.hooks` | hook config, tool matching, env/stdin payloads, process capture, exit-code semantics |
 | `src/agents.blood` | `bloodharness.agents` | markdown/config agents, built-in `general`/`explore`, permissions, tool filtering |
 | `src/config.blood` | `bloodharness.config` | CLI parsing, `config.json`, paths, model catalog, defaults, feature switches |
+| `src/models.blood` | `bloodharness.models` | live model discovery per provider, 24 h cache, catalog fallback, reasoning levels |
 | `src/theme.blood` | `bloodharness.theme` | blood-red palette, Caphar mascot, banner, diff/tool/usage lines, streaming markdown |
 | `src/provider.blood` | `bloodharness.provider` | `Provider` service, `StubProvider`, `HttpProvider`, retry/backoff helpers, HTTP error classification |
 | `src/wire_openai.blood` | `bloodharness.wire_openai` | Chat Completions request builder + SSE parser |

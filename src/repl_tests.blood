@@ -175,7 +175,7 @@ test "repl runs a turn and quits" {
         assert code == 0
         let out = std.sys.Stdio.Capture.stdout_text()?
         let err = std.sys.Stdio.Capture.stderr_text()?
-        assert out.contains("bloodharness  v0.2.1")
+        assert out.contains("bloodharness  v0.2.2")
         assert out.contains("Caphar the capybara")
         assert out.contains("model:")
         assert out.contains("session:")
@@ -252,7 +252,7 @@ test "repl exits on EOF" {
         let code = bloodharness.repl.run(base_cfg(["--no-context-files"]))
         assert code == 0
         let out = std.sys.Stdio.Capture.stdout_text()?
-        assert out.contains("bloodharness  v0.2.1")
+        assert out.contains("bloodharness  v0.2.2")
     }
 }
 

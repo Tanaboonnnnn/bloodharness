@@ -393,6 +393,36 @@ patterns where they help.
 - `ProviderOptions` and `AgentOptions` gained fields (`reasoning_effort`; `permission`,
   `permission_rules`, `interactive`); any struct literal constructing them must set them.
 
+### Live model discovery (v0.2.2)
+
+- `src/models.blood` (`bloodharness.models`) owns discovery: `fetch_models(provider, base_url,
+  auth)` with a 5 s timeout on connect/headers/total/idle, and `list_models(provider, base_url,
+  refresh)` which resolves credentials via `auth.resolve`, reads/writes the cache, and falls
+  back to stale cache then the static catalog. No credentials → static catalog directly.
+- Endpoints: OpenAI-compatible `GET {base_url}/models` (`Authorization: Bearer`), Anthropic
+  `GET {base_url}/v1/models` (`x-api-key` + `anthropic-version: 2023-06-01`), Codex
+  `GET https://chatgpt.com/backend-api/codex/models?client_version=<VERSION>`
+  (`Authorization: Bearer` + `chatgpt-account-id`). Bases ending in `/v1` or `/models` are
+  not doubled. Codex keeps `visibility` missing/empty/`list`/`visible`, reads
+  `supported_reasoning_levels` as `{effort, description}` objects or plain strings (deduped in
+  order), and accepts `models[]` or `data[]`.
+- Cache: `<config_dir>/models-cache.json` (`ModelsCache { entries: [CacheEntry { provider,
+  baseUrl, fetchedAtMs, models }] }`), 24 h TTL (`CACHE_TTL_MS`), keyed by provider +
+  effective base URL. `--refresh` / `/models refresh` bypasses a fresh cache; a failed fetch
+  falls back to stale cache, then the static catalog.
+- `ModelInfo` gained `display_name`, `description`, `reasoning_levels: Vec<str>` (defaults
+  `""`, `""`, `[]`); live entries enrich context/max_output/reasoning from the static catalog
+  when the id matches, else 128000 / 8192 / false. CLI `models [--json] [--refresh]` appends
+  `reasoning: low, medium, high` when levels are known; JSON includes `displayName`,
+  `description`, `reasoningLevels` (empty = unknown). REPL `/models [n|refresh]` selects from
+  the live list and applies its context window; `/reasoning` prints
+  `reasoning: <current> (supported: low, medium, high)` when levels are known, and setting an
+  unlisted effort is still allowed.
+- `Command.Models` is `{ json, refresh }`, `CliArgs` gained `refresh`; `repl.handle_slash`
+  needs `http.Client` for `/models` and `/reasoning`. Tests stub `http.Client.Stub` (path
+  matching ignores `?client_version=`) and `std.sys.Clock.Fixed`; TTL expiry is tested through
+  pure `cache_get(..., now_ms, ttl_ms)`.
+
 ### Version bump
 
 - `VERSION` lives in `src/types.blood`; `package.blood` carries the package version. Tests

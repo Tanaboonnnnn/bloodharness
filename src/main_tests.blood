@@ -35,7 +35,7 @@ test "stats json reports overhead under 1200 tokens" {
 }
 
 test "version and help text" {
-    assert bloodharness.config.version_text() == "bloodharness 0.2.1"
+    assert bloodharness.config.version_text() == "bloodharness 0.2.2"
     assert bloodharness.config.help_text().contains("usage: bloodharness")
 }
 
