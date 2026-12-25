@@ -67,6 +67,7 @@ configured.*
 - [Screenshot](#screenshot)
 - [What it is](#what-it-is)
 - [Token efficiency & footprint](#token-efficiency--footprint)
+- [Benchmarks](#benchmarks)
 - [Features](#features)
 - [Install](#install)
 - [Quick start](#quick-start)
@@ -147,6 +148,14 @@ What makes the numbers small:
   returns 100 matches with 500-char lines.
 - **Compaction instead of context bloat.** One structured summary replaces old turns; the
   originals stay in the session file.
+
+## Benchmarks
+
+The full, reproducible benchmark document is [docs/benchmarks.md](docs/benchmarks.md):
+fixed context overhead across configurations, startup, peak RSS, binary/source/test counts,
+scripted 4-step task token accounting, compaction, tool-output caps, a feature matrix and a
+labelled comparison against pi, minimax-code, opencode and Claude Code — including what we
+cannot claim yet (no real-model eval on this device).
 
 ## Features
 
