@@ -182,6 +182,9 @@ test "repl runs a turn and quits" {
         assert out.contains("hi there")
         assert out.contains("in 0 · out 0 · cache 0 · ctx ")
         assert out.contains("0 tools")
+        assert out.contains("░")
+        assert out.contains("0% ")
+        assert out.contains("/128,000")
         assert out.contains("> ")
         assert !out.contains("╭")
         assert err == ""
@@ -204,6 +207,29 @@ test "repl tty banner uses blood-red ANSI" {
         assert out.contains("╯")
         assert out.contains("\x1b[1A\r\x1b[2K")
         assert out.contains("/quit")
+        assert out.contains("ctx")
+        assert out.contains("█")
+        assert out.contains("░")
+        assert out.contains("messages")
+        assert out.contains("session ")
+    }
+}
+
+test "repl tty status line shows context bar and updates after a turn" {
+    provide { bloodharness.provider.StubProvider(bloodharness.provider.StubReply.text("hi there")), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+        set_env()
+        std.sys.Stdio.Capture.set_tty(true)
+        std.sys.Stdio.Capture.feed_text("hello\n/quit\n")
+        let code = bloodharness.repl.run(base_cfg(["--no-context-files"]))
+        assert code == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("0 messages")
+        assert out.contains("2 messages")
+        assert out.contains("ctx ")
+        assert out.contains("█")
+        assert out.contains("░")
+        assert out.contains("in 0 · out 0 · cache 0 · ctx ")
+        assert out.contains("0 tools")
     }
 }
 
@@ -346,6 +372,7 @@ test "repl new resume fork export" {
 test "repl compact summarizes and reports nothing to compact" {
     provide { ScriptedProvider(Vec.new(), "## Goal\nsummary"), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
         set_env()
+        std.sys.Stdio.Capture.set_tty(true)
         let seeded = seed_long_session(6, "x")?
         let sid = seeded.header.id.clone()
         std.sys.Stdio.Capture.feed_text("/compact\n/quit\n")
@@ -353,6 +380,17 @@ test "repl compact summarizes and reports nothing to compact" {
         assert code == 0
         let out = std.sys.Stdio.Capture.stdout_text()?
         assert out.contains("compacted: ")
+        assert out.contains("ctx")
+        assert out.contains("█")
+        assert out.contains("░")
+        let idx = out.find("compacted: ") ?? 0
+        let rest = out[(idx + 11)..].clone()
+        let arrow = rest.find(" → ") ?? 0
+        let after_rest = rest[(arrow + 5)..].clone()
+        let space = after_rest.find(" ") ?? 0
+        let after_num = std.text.parse_u64(after_rest[0..space].clone()) ?? 0
+        let formatted = bloodharness.theme.format_thousands(after_num)
+        assert out.contains("${formatted}/128,000")
         let opened = bloodharness.session.open(sid)?
         let compactions: u64 = 0
         for e in opened.entries {
@@ -369,6 +407,39 @@ test "repl compact summarizes and reports nothing to compact" {
         assert code == 0
         let err = std.sys.Stdio.Capture.stderr_text()?
         assert err.contains("nothing to compact")
+    }
+}
+
+test "repl auto-compaction updates the status line and footer" {
+    provide { ScriptedProvider(Vec.new(), "## Goal\nauto summary"), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+        set_env()
+        std.sys.Stdio.Capture.set_tty(true)
+        let seeded = seed_long_session(12, "z")?
+        let sid = seeded.header.id.clone()
+        std.sys.Stdio.Capture.feed_text("hello\n/quit\n")
+        let code = bloodharness.repl.run(base_cfg(["--no-context-files", "--resume", sid.clone()]))
+        assert code == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("compacted: ")
+        assert out.contains("ctx")
+        assert out.contains("█")
+        assert out.contains("░")
+        let idx = out.find("compacted: ") ?? 0
+        let rest = out[(idx + 11)..].clone()
+        let arrow = rest.find(" → ") ?? 0
+        let after_rest = rest[(arrow + 5)..].clone()
+        let space = after_rest.find(" ") ?? 0
+        let after_num = std.text.parse_u64(after_rest[0..space].clone()) ?? 0
+        let formatted = bloodharness.theme.format_thousands(after_num)
+        assert out.contains("${formatted}/128,000")
+        let opened = bloodharness.session.open(sid)?
+        let compactions: u64 = 0
+        for e in opened.entries {
+            if e.kind == "compaction" {
+                compactions += 1
+            }
+        }
+        assert compactions == 1
     }
 }
 

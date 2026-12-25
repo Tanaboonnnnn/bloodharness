@@ -26,7 +26,7 @@ pub const ROSE_256: str = "\x1b[38;5;217m"
 pub const BONE_256: str = "\x1b[38;5;255m"
 pub const ASH_256: str = "\x1b[38;5;245m"
 
-pub const MASCOT_ART: str = "     .-~~~-.    ♥\n   .'.-.   .-.'.\n  /  (●)   (●)  \\\n |    .------.   |\n |   (  .  .  )  |\n |    '--‿--'    |\n  \\    '----'   /\n   '-._______.-'\n     _|     |_"
+pub const MASCOT_ART: str = "   ▄█▄█▄   ██   ██     \n    ▀█▀  ███████████   \n         ████  ██  █   \n  ████████████████████▄\n███████████████████████\n▀▀████████████████████▀\n  ██████████████▄▄     \n  ████████████████     \n   ██  ██  ██  ██      \n   ██  ██  ██  ██      "
 
 pub enum ColorToken {
     Crimson,
@@ -100,16 +100,64 @@ pub fn bold_color(t: Theme, token: ColorToken, text: str) -> str {
 }
 
 fn pad_right(s: str, width: u64) -> str {
-    if s.len() >= width {
+    let count = std.text.char_count(s)
+    if count >= width {
         return s.clone()
     }
     let out = s.clone()
-    let i = s.len()
+    let i = count
     while i < width {
         out.push(" ")
         i += 1
     }
     out
+}
+
+pub const CONTEXT_BAR_WIDTH: u64 = 20
+
+pub fn format_thousands(n: u64) -> str {
+    let digits = "${n}"
+    let len = digits.len()
+    if len <= 3 {
+        return digits
+    }
+    let out = Vec.new<str>()
+    let i: u64 = 0
+    while i < len {
+        if i > 0 && (len - i) % 3 == 0 {
+            out.push(",")
+        }
+        out.push(digits[i..(i + 1)].clone())
+        i += 1
+    }
+    std.text.join(out, "")
+}
+
+pub fn context_bar(t: Theme, tokens: u64, window: u64) -> str {
+    let width = CONTEXT_BAR_WIDTH
+    let raw = if window > 0 { (tokens * width) / window } else { 0 }
+    let filled = if raw > width { width } else { raw }
+    if tokens > 0 && filled == 0 {
+        filled = 1
+    }
+    let empty = width - filled
+    let fill_text = if filled > 0 { paint(t, ColorToken.Crimson, std.text.repeat("█", filled)) } else { "" }
+    let empty_text = if empty > 0 { dim(t, paint(t, ColorToken.Ash, std.text.repeat("░", empty))) } else { "" }
+    "${fill_text}${empty_text}"
+}
+
+pub fn context_status(t: Theme, tokens: u64, window: u64, messages: u64, session_id: str) -> str {
+    let pct = if window > 0 { (tokens * 100) / window } else { 0 }
+    let bar = context_bar(t, tokens, window)
+    let nums = "${format_thousands(tokens)}/${format_thousands(window)}"
+    "  ${dim(t, "ctx")} ${bar} ${paint(t, ColorToken.Rose, "${pct}%")} ${dim(t, "${nums} · ${messages} messages · session ${session_id}")}"
+}
+
+pub fn usage_footer(t: Theme, input: u64, output: u64, cache_read: u64, context_tokens: u64, context_window: u64, tools: u64) -> str {
+    let pct = if context_window > 0 { (context_tokens * 100) / context_window } else { 0 }
+    let bar = context_bar(t, context_tokens, context_window)
+    let nums = "${format_thousands(context_tokens)}/${format_thousands(context_window)}"
+    "${dim(t, "in ${input} · out ${output} · cache ${cache_read} · ctx ")}${bar}${dim(t, " ${pct}% ${nums} · ${tools} tools")}"
 }
 
 pub fn mascot(t: Theme) -> str {
@@ -126,7 +174,7 @@ pub fn banner(t: Theme, version: str) -> str {
     let out = Vec.new<str>()
     let i: u64 = 0
     while i < art.len() {
-        let left = pad_right(art[i].clone(), 22)
+        let left = pad_right(art[i].clone(), 25)
         let painted = paint(t, ColorToken.Crimson, left)
         let mut_line = painted
         if i < right.len() {
@@ -216,10 +264,6 @@ pub fn tool_result_line(t: Theme, name: str, summary: str, is_error: bool) -> st
 
 pub fn error_line(t: Theme, text: str) -> str {
     "${bold_color(t, ColorToken.Crimson, "error:")} ${text}"
-}
-
-pub fn usage_line(t: Theme, text: str) -> str {
-    dim(t, text)
 }
 
 pub fn welcome(t: Theme, model: str, provider: str, cwd: str, session_id: str) -> str {

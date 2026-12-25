@@ -536,8 +536,10 @@ pub fn run(cfg: bloodharness.config.Config) -> u8 needs { bloodharness.provider.
     let exit_code: u8 = 0
     while running {
         if boxed {
-            let _ = write_out("${bloodharness.theme.box_top(t, box_w)}\n")
-            let _ = write_out("${bloodharness.theme.paint(t, .Arterial, "│ ")}${bloodharness.theme.prompt_marker(t)}")
+            let est = bloodharness.stats.estimate_request(state.options.system_prompt, state.options.tool_specs, state.messages)
+            let status = bloodharness.theme.context_status(t, est, state.options.context_window, state.messages.len(), state.session.header.id)
+            let _ = write_out("${bloodharness.theme.box_top(t, box_w)}\n\n${bloodharness.theme.box_bottom(t, box_w)}\n${status}\n")
+            let _ = write_out("\x1b[3A\r\x1b[2K${bloodharness.theme.paint(t, .Arterial, "│ ")}${bloodharness.theme.prompt_marker(t)}")
         } else {
             let _ = write_out(bloodharness.theme.prompt_marker(t))
         }
@@ -545,20 +547,20 @@ pub fn run(cfg: bloodharness.config.Config) -> u8 needs { bloodharness.provider.
         match input {
             .Eof => {
                 if boxed {
-                    let _ = write_out("\r\x1b[2K${bloodharness.theme.box_line(t, box_w, "")}\n${bloodharness.theme.box_bottom(t, box_w)}\n")
+                    let _ = write_out("\r\x1b[2K${bloodharness.theme.box_line(t, box_w, "")}\n\r\x1b[2K${bloodharness.theme.box_bottom(t, box_w)}\n\n")
                 }
                 running = false
             },
             .Interrupted => {
                 if boxed {
-                    let _ = write_out("\r\x1b[2K${bloodharness.theme.box_line(t, box_w, "")}\n${bloodharness.theme.box_bottom(t, box_w)}\n")
+                    let _ = write_out("\r\x1b[2K${bloodharness.theme.box_line(t, box_w, "")}\n\r\x1b[2K${bloodharness.theme.box_bottom(t, box_w)}\n\n")
                 } else {
                     let _ = write_out("\n")
                 }
             },
             .Line { text } => {
                 if boxed {
-                    let _ = write_out("\x1b[1A\r\x1b[2K${bloodharness.theme.box_line(t, box_w, text.clone())}\n${bloodharness.theme.box_bottom(t, box_w)}\n")
+                    let _ = write_out("\x1b[1A\r\x1b[2K${bloodharness.theme.box_line(t, box_w, text.clone())}\n\r\x1b[2K${bloodharness.theme.box_bottom(t, box_w)}\n\n")
                 }
                 let trimmed = text.trim()
                 if trimmed.is_empty() {
@@ -649,8 +651,8 @@ pub fn run(cfg: bloodharness.config.Config) -> u8 needs { bloodharness.provider.
                                 if !at_line_start {
                                     let _ = write_out("\n")
                                 }
-                                let footer = "in ${last_usage.input} · out ${last_usage.output} · cache ${last_usage.cache_read} · ctx ${last_context}/${context_window} · ${turn_tools} tools"
-                                let _ = write_out("${bloodharness.theme.usage_line(t, footer)}\n")
+                                let footer = bloodharness.theme.usage_footer(t, last_usage.input, last_usage.output, last_usage.cache_read, last_context, context_window, turn_tools)
+                                let _ = write_out("${footer}\n")
                                 at_line_start = true
                             },
                             .Done { .. } => (),

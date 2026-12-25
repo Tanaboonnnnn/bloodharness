@@ -11,8 +11,9 @@ test "plain theme emits no ansi" {
     let b = bloodharness.theme.banner(t, "0.1.0")
     assert b.contains("bloodharness")
     assert b.contains("Caphar")
-    assert b.contains("♥")
-    assert b.contains("(●)")
+    assert b.contains("█")
+    assert b.contains("▄")
+    assert b.contains("▀")
     assert !b.contains("\x1b[")
 }
 
@@ -32,13 +33,46 @@ test "blood theme uses truecolor and 256 fallback" {
 
 test "mascot art is a compact cute capybara" {
     let lines = std.text.lines(bloodharness.theme.MASCOT_ART)
-    assert lines.len() == 9
+    assert lines.len() == 10
     for line in lines {
-        assert line.len() <= 22
+        assert std.text.char_count(line) <= 24
     }
-    assert bloodharness.theme.MASCOT_ART.contains("(●)")
-    assert bloodharness.theme.MASCOT_ART.contains("♥")
-    assert !bloodharness.theme.MASCOT_ART.contains("(o   o)")
+    assert bloodharness.theme.MASCOT_ART.contains("█")
+    assert bloodharness.theme.MASCOT_ART.contains("▄")
+    assert bloodharness.theme.MASCOT_ART.contains("▀")
+    assert bloodharness.theme.MASCOT_ART.contains("▄█▄█▄")
+    assert !bloodharness.theme.MASCOT_ART.contains("(●)")
+}
+
+test "context bar and status line format" {
+    let t = bloodharness.theme.plain()
+    assert bloodharness.theme.format_thousands(0) == "0"
+    assert bloodharness.theme.format_thousands(927) == "927"
+    assert bloodharness.theme.format_thousands(15360) == "15,360"
+    assert bloodharness.theme.format_thousands(128000) == "128,000"
+    let bar = bloodharness.theme.context_bar(t, 15360, 128000)
+    assert std.text.char_count(bar) == 20
+    assert bar.contains("█")
+    assert bar.contains("░")
+    let status = bloodharness.theme.context_status(t, 15360, 128000, 8, "shot-repl")
+    assert status.contains("ctx ")
+    assert status.contains("12%")
+    assert status.contains("15,360/128,000")
+    assert status.contains("8 messages")
+    assert status.contains("session shot-repl")
+    let footer = bloodharness.theme.usage_footer(t, 196, 38, 1100, 927, 128000, 3)
+    assert footer.contains("in 196 · out 38 · cache 1100 · ctx ")
+    assert footer.contains("█")
+    assert footer.contains("░")
+    assert footer.contains("927/128,000")
+    assert footer.contains("3 tools")
+    let bt = bloodharness.theme.blood()
+    let bbar = bloodharness.theme.context_bar(bt, 15360, 128000)
+    assert bbar.contains("\x1b[38;2;220;20;60m")
+    assert bbar.contains("\x1b[2m")
+    let bstatus = bloodharness.theme.context_status(bt, 15360, 128000, 8, "shot-repl")
+    assert bstatus.contains("\x1b[38;2;220;20;60m")
+    assert bstatus.contains("\x1b[2m")
 }
 
 test "box drawing helpers return bordered strings" {
