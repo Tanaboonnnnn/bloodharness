@@ -254,7 +254,7 @@ Prebuilt Linux x86_64 binaries are attached to
 curl -fsSL https://raw.githubusercontent.com/Tanaboonnnnn/bloodharness/main/install.sh | sh
 ```
 
-The script downloads the latest release asset (`bloodharness-linux-x86_64`), installs it to
+The script downloads the current pinned distribution (`bloodharness-linux-x86_64`), installs it to
 `${BLOODHARNESS_INSTALL_DIR:-$HOME/.local/bin}/bloodharness`, runs `bloodharness --version`,
 and prints a PATH hint if that directory is not on your PATH. Pin a release with
 `sh install.sh --version v0.3.0`.
@@ -262,7 +262,7 @@ and prints a PATH hint if that directory is not on your PATH. Pin a release with
 Manual download:
 
 ```sh
-curl -fsSL -o bloodharness https://github.com/Tanaboonnnnn/bloodharness/releases/latest/download/bloodharness-linux-x86_64
+curl -fsSL -o bloodharness https://raw.githubusercontent.com/Tanaboonnnnn/bloodharness/375d971a99df47c403f53e02d0777644ae35df17/bloodharness-linux-x86_64
 chmod +x bloodharness
 mv bloodharness ~/.local/bin/
 ```

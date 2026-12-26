@@ -44,7 +44,7 @@ esac
 download() {
   url="$1"; out="$2"
   if command -v curl >/dev/null 2>&1; then
-    curl -fsSL -o "$out" "$url"
+    curl --retry 3 -fsSL -o "$out" "$url"
   elif command -v wget >/dev/null 2>&1; then
     wget -qO "$out" "$url"
   else
@@ -81,15 +81,19 @@ else
     echo "       Build from source instead: sh install.sh --from-source" >&2
     exit 1
   fi
-  if [ -n "$VERSION" ]; then
-    url="https://github.com/$REPO/releases/download/$VERSION/$ASSET"
+  if [ "${VERSION:-v0.3.0}" = "v0.3.0" ]; then
+    url="https://raw.githubusercontent.com/$REPO/375d971a99df47c403f53e02d0777644ae35df17/$ASSET"
   else
-    url="https://github.com/$REPO/releases/latest/download/$ASSET"
+    url="https://github.com/$REPO/releases/download/$VERSION/$ASSET"
   fi
   echo "Downloading $url"
   download "$url" "$TMP/bloodharness" || {
     echo "error: download failed (check that the release asset exists)" >&2; exit 1
   }
+fi
+
+if [ "$FROM_SOURCE" -eq 0 ] && [ "${VERSION:-v0.3.0}" = "v0.3.0" ]; then
+  printf "%s  %s\n" "3cc6ee24f07743ca4f30a06051a3854dfa631988c8fa8313cc04097abe0cc6b4" "$TMP/bloodharness" | sha256sum -c -
 fi
 
 mkdir -p "$INSTALL_DIR"
