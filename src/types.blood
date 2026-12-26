@@ -4,7 +4,7 @@
 
 namespace bloodharness.types
 
-pub const VERSION: str = "0.2.2"
+pub const VERSION: str = "0.3.0"
 pub const APP_NAME: str = "bloodharness"
 
 @derive(std.Json, Copy, Eq)

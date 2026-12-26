@@ -257,7 +257,7 @@ curl -fsSL https://raw.githubusercontent.com/Tanaboonnnnn/bloodharness/main/inst
 The script downloads the latest release asset (`bloodharness-linux-x86_64`), installs it to
 `${BLOODHARNESS_INSTALL_DIR:-$HOME/.local/bin}/bloodharness`, runs `bloodharness --version`,
 and prints a PATH hint if that directory is not on your PATH. Pin a release with
-`sh install.sh --version v0.2.2`.
+`sh install.sh --version v0.3.0`.
 
 Manual download:
 
@@ -325,7 +325,7 @@ blood check                     # type/effect check
 blood test                      # offline test suite (358 tests)
 blood build bloodharness.main -o ./bloodharness
 
-./bloodharness --version        # bloodharness 0.2.2
+./bloodharness --version        # bloodharness 0.3.0
 ./bloodharness stats --json     # harness overhead
 ```
 
@@ -419,7 +419,7 @@ bloodharness [options] [command]
   agent list [--json]       list discovered agents
   mcp list [--json]         list configured MCP servers and tool counts
   mcp test <name>           connect to an MCP server and list its tools
-  --version, -v             print "bloodharness 0.2.2"
+  --version, -v             print "bloodharness 0.3.0"
   --help, -h                help text
 
 options (before or after the command):
