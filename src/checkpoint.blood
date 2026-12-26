@@ -1,0 +1,119 @@
+// Explicit, in-memory undo group for built-in write/edit. Never reset the Git tree.
+namespace bloodharness.checkpoint
+
+pub struct Snapshot {
+    pub path: str,
+    pub before: Option<str>,
+    pub expected: Option<str>,
+    pub mode: u32,
+}
+
+pub struct Group {
+    pub active: bool = false,
+    pub files: Vec<Snapshot> = [],
+}
+
+fn locate(files: Vec<Snapshot>, path: str) -> Option<u64> {
+    for i in 0..files.len() {
+        if files[i].path == path { return .Some(i) }
+    }
+    .None
+}
+
+fn matches(path: str, expected: Option<str>) -> bool needs { std.sys.Fs } {
+    if !safe_parents(path) { return false }
+    let stat = try { std.sys.Fs.lstat(path)? } catch {
+        std.sys.IoError { kind, .. } => return kind == .NotFound && expected is .None,
+    }
+    if !(stat.kind is .File) || stat.nlink > 1 || stat.len > 2097152 { return false }
+    let .Some(text) = expected else { return false }
+    let disk = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => return false, std.Malformed { .. } => return false,
+    }
+    disk == text
+}
+
+pub fn prepare(mut group: Group, path: str) -> Option<str> needs { std.sys.Fs } {
+    if !safe_parents(path) { return .Some("checkpoint requires directories without symbolic links") }
+    if locate(group.files, path) is .Some(i) {
+        if matches(path, group.files[i].expected) { return .None }
+        return .Some("external change detected")
+    }
+    if group.files.len() >= 16 { return .Some("checkpoint limit of 16 files reached") }
+    let st: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(path)?) } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind != .NotFound { return .Some(kind.message()) }
+            .None
+        },
+    }
+    let value: Option<str> = .None
+    let mode: u32 = 384
+    if st is .Some(info) {
+        if !(info.kind is .File) || info.len > 2097152 || info.nlink > 1 { return .Some("checkpoint needs a regular text file up to 2 MiB without hard links") }
+        mode = info.mode.to_u32() % 512
+        value = try { .Some(std.sys.Fs.read_text(path)?) } catch {
+            std.sys.IoError { kind, .. } => return .Some(kind.message()),
+            std.Malformed { .. } => return .Some("invalid UTF-8"),
+        }
+    }
+    group.files.push(Snapshot { path: path.clone(), before: value.clone(), expected: value, mode: mode })
+    .None
+}
+
+pub fn record(mut group: Group, path: str) needs { std.sys.Fs } {
+    if locate(group.files, path) is .Some(i) {
+        let value: Option<str> = try { .Some(std.sys.Fs.read_text(path)?) } catch {
+            std.sys.IoError { .. } => .None, std.Malformed { .. } => .None,
+        }
+        group.files[i].expected = value
+    }
+}
+
+fn restore(s: Snapshot) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if s.before is .Some(old) {
+        let f = std.sys.AtomicFile.create(s.path, s.mode)?
+        try { std.sys.AtomicFile.write_all(f, std.bytes.of_str(old))? } catch {
+            e => {
+                std.sys.AtomicFile.abort(move f)
+                fail e
+            },
+        }
+        std.sys.AtomicFile.commit(move f)?
+    } else if s.expected is .Some(_) {
+        std.sys.Fs.remove(s.path)?
+    }
+}
+
+pub fn rollback(mut group: Group) -> str needs { std.sys.Fs } {
+    if !group.active { return "no active checkpoint" }
+    for s in group.files {
+        if !matches(s.path, s.expected) { return "rollback refused, file changed: ${s.path}" }
+    }
+    let count = group.files.len()
+    while !group.files.is_empty() {
+        let i = group.files.len() - 1
+        if !matches(group.files[i].path, group.files[i].expected) { return "rollback interrupted by external change" }
+        try { restore(group.files[i])? } catch {
+            std.sys.IoError { kind, .. } => return "rollback stopped at ${group.files[i].path}: ${kind.message()}",
+        }
+        let _ = try group.files.pop()
+    }
+    group.active = false
+    "restored ${count} files"
+}
+
+fn safe_parents(path: str) -> bool needs { std.sys.Fs } {
+    let cur = path.clone()
+    loop {
+        let parent = std.path.parent(cur) ?? ""
+        if parent.is_empty() || parent == cur { return true }
+        cur = parent.clone()
+        let st = try { std.sys.Fs.lstat(cur)? } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind == .NotFound { continue }
+                return false
+            },
+        }
+        if !(st.kind is .Dir) { return false }
+    }
+}

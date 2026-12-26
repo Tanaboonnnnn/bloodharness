@@ -68,6 +68,10 @@ flowchart TD
 | `src/context.blood` | `bloodharness.context` | compaction trigger, cut boundaries, summary prompt + call |
 | `src/agent.blood` | `bloodharness.agent` | outer/inner loop, retries, overflow recovery, tool execution, permissions, hooks, subagents, abort, events |
 | `src/repl.blood` | `bloodharness.repl` | interactive line-mode REPL, slash commands, session picker, streaming display |
+| `src/jobs.blood` | `bloodharness.jobs` | Linux inspection workers and token accounting |
+| `src/screen.blood` | `bloodharness.screen` | full-screen ANSI status and scrolling transcript |
+| `src/checkpoint.blood` | `bloodharness.checkpoint` | in-memory undo for built-in file changes |
+| `src/plugins.blood` | `bloodharness.plugins` | trusted local bundle loading |
 | `src/cli.blood` | `bloodharness.cli` | `-p/--print`, `exec [--json]`, `exec review`, `init`, `login`, `logout`, `models`, `session`, `skill`, `agent`, `mcp` |
 | `src/main.blood` | `bloodharness` | entry point, `--version`, `--help`, `stats`, MCP discovery/injection, `provide` block |
 
@@ -98,8 +102,8 @@ Every module has a sibling `src/<module>_tests.blood` with tests that run offlin
   logic runs against a fake queue in tests and a real `IoChild` in `connect_and_run`. Tool
   specs and server instructions travel through `cfg.tools` as encoded entries
   (`mcp__<server>__<tool>\u{1F}<json>`, `mcp-instructions\u{1F}<json>`), which `tools.specs`
-  and `prompt.mcp_instructions_section` parse. Each tool call spawns a fresh server
-  (initialize → initialized → tools/list → tools/call → close).
+  and `prompt.mcp_instructions_section` parse. `agent.run_live` borrows a pool of linear
+  connections across turns. Deferred search keeps server schemas outside the frozen prefix.
 - **Hooks** are config-driven shell commands with `_with` variants that take an injected
   `exec` closure for deterministic offline tests; real wrappers spawn `bash -c`. The agent
   runs `before_tool` in a pre-pass, `after_tool` after execution/parallel results,

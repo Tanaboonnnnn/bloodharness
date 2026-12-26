@@ -358,7 +358,7 @@ pub fn all_tools() -> Vec<str> {
 }
 
 pub fn is_builtin(name: str) -> bool {
-    if name == "skill" || name == "subagent" {
+    if name == "batch" || name == "repo_map" || name == "tool_search" || name == "skill" || name == "subagent" {
         return true
     }
     for t in all_tools() {
@@ -374,7 +374,7 @@ pub fn is_known(name: str) -> bool {
 }
 
 pub fn is_read_only(name: str) -> bool {
-    name == "read" || name == "grep" || name == "glob" || name == "ls" || name == "skill"
+    name == "read" || name == "grep" || name == "glob" || name == "ls" || name == "skill" || name == "batch" || name == "repo_map" || name == "tool_search"
 }
 
 pub fn requires_approval(name: str) -> bool {
@@ -802,6 +802,15 @@ fn schema(json: str) -> std.json.Value {
 }
 
 pub fn spec_for(name: str) -> Option<bloodharness.types.ToolSpec> {
+    if name == "batch" {
+        return .Some(bloodharness.types.ToolSpec { name: "batch", description: "Run up to 12 enabled inspection calls in order. Each has name and arguments. Optional contains filters matching lines.", parameters: schema(r#"{"type":"object","properties":{"calls":{"type":"array","minItems":1,"maxItems":12,"items":{"type":"object","properties":{"name":{"type":"string","enum":["read","grep","glob","ls","repo_map"]},"arguments":{"type":"object"},"contains":{"type":"string"}},"required":["name","arguments"]}}},"required":["calls"]}"#) })
+    }
+    if name == "repo_map" {
+        return .Some(bloodharness.types.ToolSpec { name: "repo_map", description: "Index repository declarations with path and line. Optional query filters paths or symbols.", parameters: schema(r#"{"type":"object","properties":{"query":{"type":"string"}}}"#) })
+    }
+    if name == "tool_search" {
+        return .Some(bloodharness.types.ToolSpec { name: "tool_search", description: "Find MCP schemas by query. Invoke a match by passing name and arguments instead.", parameters: schema(r#"{"type":"object","properties":{"query":{"type":"string"},"name":{"type":"string"},"arguments":{"type":"object"}}}"#) })
+    }
     if name == "read" {
         return .Some(bloodharness.types.ToolSpec { name: "read", description: READ_DESC.clone(), parameters: schema(READ_PARAMS) })
     }
@@ -838,7 +847,7 @@ pub fn specs(enabled: Vec<str>) -> Vec<bloodharness.types.ToolSpec> {
     for name in enabled {
         if spec_for(name) is .Some(spec) {
             out.push(spec)
-        } else if bloodharness.mcp.parse_tool_entry(name) is .Some(spec) {
+        } else if !enabled.contains("tool_search") && bloodharness.mcp.parse_tool_entry(name) is .Some(spec) {
             out.push(spec)
         } else if parse_custom_entry(name) is .Some(spec) {
             out.push(spec)
@@ -1180,6 +1189,7 @@ pub fn execute_with_custom(call: bloodharness.types.ToolCall, cwd: str, readonly
         }
         return ToolCallOutcome.err("unknown skill: ${bloodharness.skills.resolve_id(id)}")
     }
+    if call.name == "repo_map" { return repo_map(cwd, opt_str(args, "query") ?? "") }
     if call.name == "read" {
         return read_file(opt_str(args, "path") ?? "", opt_u64(args, "offset"), opt_u64(args, "limit"), cwd)
     }
@@ -1510,6 +1520,10 @@ fn run_bash_captured(cmd: std.sys.Command, timeout_secs: u64) -> ToolCallOutcome
 }
 
 pub fn run_bash(command: str, timeout_s: Option<u64>, cwd: str) -> ToolCallOutcome needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    run_shell(command, timeout_s, cwd, false)
+}
+
+pub fn run_shell(command: str, timeout_s: Option<u64>, cwd: str, sandbox: bool) -> ToolCallOutcome needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
     let timeout_secs: u64 = match timeout_s {
         .Some(t) => if t == 0 { 120 } else { std.num.min<u64>(t, 600) },
         .None => 120,
@@ -1518,7 +1532,16 @@ pub fn run_bash(command: str, timeout_s: Option<u64>, cwd: str) -> ToolCallOutco
     let os = bloodharness.platform.host_os()
     let label = bloodharness.platform.shell_label(os)
     let comspec = std.sys.Env.var_non_empty("COMSPEC")
-    let cmd = bloodharness.platform.shell_command(os, comspec, command)
+    let cmd = if sandbox {
+        let argv: Vec<str> = ["/usr/bin/bwrap", "--die-with-parent", "--new-session", "--unshare-all",
+            "--clearenv", "--setenv", "PATH", "/usr/bin:/bin", "--setenv", "HOME", "/tmp",
+            "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib",
+            "--symlink", "usr/lib64", "/lib64", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
+            "--bind", cwd.clone(), "/work", "--chdir", "/work", "--", "/bin/bash", "--noprofile", "--norc", "-c", command.clone()]
+        let confined = std.sys.argv_command(argv)
+        confined.env = .Some(["PATH=/usr/bin:/bin"])
+        confined
+    } else { bloodharness.platform.shell_command(os, comspec, command) }
     std.sys.in_dir(mut cmd, cwd)
     // One second of grace past our own wait deadline so buffered partial output can still be
     // drained before the command budget expires and kills the pipes.
@@ -1949,4 +1972,50 @@ pub fn list_dir(path: Option<str>, limit: Option<u64>, cwd: str) -> ToolCallOutc
         text.push("\n[${shown.len()} entries shown; refine the path or raise limit]")
     }
     ToolCallOutcome.ok(text)
+}
+
+// Bounded declaration index. Rebuild on demand so edits are visible immediately.
+pub fn repo_map(cwd: str, query: str) -> ToolCallOutcome needs { std.sys.Fs, std.sys.Env } {
+    let opts = walk.Options.new([cwd.clone()])
+    opts.gitignore = walk.GitIgnorePolicy.Always
+    opts.hidden = false
+    opts.sorted = true
+    let w = walk.Walk.new(opts)
+    let hits = Vec.new<str>()
+    let scanned: u64 = 0
+    let needle = std.text.lower(query.trim())
+    loop {
+        let .Some(e) = w.next() else { break }
+        if !(e.kind is std.sys.FileKind.File) { continue }
+        if scanned >= 3000 || hits.len() >= 200 {
+            hits.push("[index limit reached]")
+            break
+        }
+        let file = display_path(e.path, cwd)
+        let source = false
+        for suffix in [".blood", ".rs", ".go", ".ts", ".js", ".tsx", ".jsx", ".py", ".java", ".kt", ".swift", ".rb"] {
+            if file.ends_with(suffix) { source = true }
+        }
+        if !source { continue }
+        scanned += 1
+        let st = try { std.sys.Fs.stat(e.path)? } catch { std.sys.IoError { .. } => continue }
+        if st.len > 524288 { continue }
+        let body = try { std.sys.Fs.read_text(e.path)? } catch { std.sys.IoError { .. } => continue, std.Malformed { .. } => continue }
+        let n: u64 = 0
+        for raw in body.lines() {
+            n += 1
+            let line = raw.trim()
+            if line.is_empty() || line.len() > 2048 { continue }
+            let declaration = false
+            for prefix in ["fn ", "pub fn ", "priv fn ", "struct ", "pub struct ", "enum ", "pub enum ", "service ", "pub service ", "trait ", "def ", "async def ", "class ", "export class ", "func ", "function ", "export function ", "export async function ", "interface ", "export interface ", "type ", "pub type ", "fun "] {
+                if line.starts_with(prefix) { declaration = true; break }
+            }
+            if !declaration { continue }
+            let sig = truncate_chars(line, 160)
+            let item = "${file}:${n} ${sig}"
+            if needle.is_empty() || std.text.lower(item).contains(needle) { hits.push(item) }
+            if hits.len() >= 200 { break }
+        }
+    }
+    ToolCallOutcome.ok(std.text.join(hits, "\n"))
 }

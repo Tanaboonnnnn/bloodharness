@@ -4,10 +4,10 @@
 
 <p align="center">
   <a href="https://blood-lang.org"><img src="https://img.shields.io/badge/language-Blood%200.0.22-b91c1c?style=for-the-badge" alt="Language: Blood 0.0.22"></a>
-  <a href="#testing--verification"><img src="https://img.shields.io/badge/tests-351%20offline-16a34a?style=for-the-badge" alt="Tests: 351 offline"></a>
+  <a href="#testing--verification"><img src="https://img.shields.io/badge/tests-358%20offline-16a34a?style=for-the-badge" alt="Tests: 358 offline"></a>
   <a href="#what-it-is"><img src="https://img.shields.io/badge/pure-Blood-991b1b?style=for-the-badge" alt="Pure Blood"></a>
   <a href="#token-efficiency--footprint"><img src="https://img.shields.io/badge/overhead-859%20tokens-b22234?style=for-the-badge" alt="Overhead: 859 tokens"></a>
-  <a href="#token-efficiency--footprint"><img src="https://img.shields.io/badge/binary-5.16%20MB-7f1d1d?style=for-the-badge" alt="Binary: 5.16 MB"></a>
+  <a href="#token-efficiency--footprint"><img src="https://img.shields.io/badge/binary-5.78%20MB-7f1d1d?style=for-the-badge" alt="Binary: 5.78 MB"></a>
   <a href="#token-efficiency--footprint"><img src="https://img.shields.io/badge/startup-4%20ms-1d4ed8?style=for-the-badge" alt="Startup: ~4 ms"></a>
   <a href="#token-efficiency--footprint"><img src="https://img.shields.io/badge/RSS-6%20MB-1d4ed8?style=for-the-badge" alt="RSS: 6 MB"></a>
 </p>
@@ -17,8 +17,10 @@
 **bloodharness** is a terminal coding agent — a REPL plus a headless `exec`/`-p` mode — written
 entirely in [Blood](https://blood-lang.org) (compiler 0.0.22). It talks to OpenAI-compatible
 and Anthropic-style APIs, supports a real OpenAI Codex (ChatGPT subscription) OAuth login, and
-ships as one native binary with no runtime dependencies. Every line in this repository is
+ships as one native binary with no language runtime dependencies. Every line in this repository is
 Blood: there is no C, Rust, JavaScript or Python in the source tree.
+
+Try the [workbench features](docs/workbench.md) with `bloodharness --tui --tools grep,glob,ls,batch,repo_map,tool_search`. Linux shell isolation requires bubblewrap.
 
 v0.2 adds the surfaces that make it a full harness: **skills** (`SKILL.md` discovery and a
 `skill` tool), **markdown custom commands** (`/deploy`, built-in `/init` and `/review`), an
@@ -132,10 +134,10 @@ soft target:
 | Harness overhead (MCP, 2 mock tools) | — | **1,029 tokens** (prompt 351 + tools 569 + mcp 109, 5 tools) | mock MCP server with `echo` + `add` and instructions |
 | Harness overhead (1 skill + MCP) | — | **1,185 tokens** (prompt 444 including skills 82 + tools 632 + mcp 109, 6 tools) | both configured |
 | Harness overhead (`--tools all`, 8 tools) | — | **1,280 tokens** (prompt 347 + tools 933) | `--tools all` then `stats --json` |
-| Binary size | — | **~5.16 MB** (5,161,648 bytes) | `ls -l ./bloodharness` |
+| Binary size | — | **~5.78 MB** (5,778,816 bytes, Linux x86-64 workbench build) | `ls -l ./bloodharness` |
 | Startup (`--version`, median) | ≤ 50 ms | **~4 ms** (1.2–4.5 ms across runs, median of 5) | wall time of `./bloodharness --version` |
 | Peak RSS (headless `exec` vs. a local mock) | ≤ 25 MB | **~6 MB** (6.0–6.1 MB) | `wait4` `ru_maxrss` on the `exec` process |
-| Offline tests | — | **351** | `blood test` |
+| Offline tests | — | **358** | `blood test` |
 
 What makes the numbers small:
 
@@ -320,7 +322,7 @@ Working from a source checkout requires Blood 0.0.22 and Clang 16+.
 ```sh
 source ./env.sh                 # toolchain paths on the reference machine
 blood check                     # type/effect check
-blood test                      # offline test suite (351 tests)
+blood test                      # offline test suite (358 tests)
 blood build bloodharness.main -o ./bloodharness
 
 ./bloodharness --version        # bloodharness 0.2.2
@@ -762,12 +764,9 @@ default to `{"type":"object","properties":{}}`.
   a config error. `cwd` sets the child's working directory. `disabled: true` skips the server.
 - `timeout_ms` (or numeric `timeout`) overrides `startup_ms` and `catalog_ms` for that
   server; `exec_ms` is global (default 10 minutes). Each read/write exchange gets the full
-  timeout, bounded by a child backstop of startup + catalog + exec + 5 s.
-- **Fresh server per tool call.** Each `mcp__...` call spawns the server, runs
-  initialize → initialized → tools/list → tools/call, and closes it (close stdin → 2 s grace
-  → SIGTERM → 2 s → kill the process group). This keeps at most one child alive at a time on
-  small machines, but means stateful MCP servers do not retain session state across calls and
-  each call pays server startup.
+  timeout. Discovery uses a temporary process. The agent keeps a separate stdio connection
+  per active server and reuses its handshake and catalog until shutdown, reset or failure.
+  Use `--tools tool_search` to fetch schemas on demand and `/mcp reload` to refresh.
 - **Permissions:** MCP tools require approval like `bash`/`edit`/`write` (`--yolo` allows,
   `--readonly` denies with `read-only mode: <name> is disabled`). `--no-mcp` or
   `mcp.enabled: false` disables discovery, tools and the prompt section, and refuses
@@ -1017,7 +1016,7 @@ session format and compaction rules.
 The test suite is fully offline: providers are exercised through `StubProvider`, the
 in-process loopback `http.App` test server and `http.Client.Stub`, filesystem needs through
 `MemFs`/`TempDir`, and time/randomness through Blood's test layers. No network, no real API
-keys. `blood test` runs **351 tests**.
+keys. `blood test` runs **358 tests**.
 
 ```sh
 source ./env.sh
@@ -1048,16 +1047,13 @@ local scripted mock server. Blood language gotchas we hit building this are coll
 
 ## Limitations & roadmap
 
-- **Line-mode REPL, not a full-screen TUI.** The prompt, streaming output and slash commands
-  run in a plain terminal with ANSI colour; there are no panes or mouse support.
-- **MCP servers are spawned per tool call.** Stateful MCP servers do not retain session state
-  across calls, and each call pays server startup; at most one child is alive at a time.
+- **Terminal UI** uses ANSI scroll regions with line input. Mouse interaction and split panes remain open.
+- **Isolation** applies to shell tools in `--sandbox` only. See [scope and limitations](docs/workbench.md).
 - **Context estimates** use UTF-8 bytes divided by four. The agent adds any observed
   undercount within a tool loop. Very large prompts can still require smaller inputs.
   A tool batch shares up to one third of the input space left after the fixed prefix.
   Bounded results enter the transcript. JSON tool events retain the original tool output.
-- **Subagents are synchronous and depth-1.** A child runs to completion before the parent
-  continues; nested subagents are refused.
+- **Model-initiated subagents** run synchronously at depth one. Linux users can launch parallel inspection workers with `/parallel`.
 - **Model-assisted compaction.** The summary is only persisted when the model returns a
   complete, non-empty summary; a failed summary leaves the original context intact.
 - **In parallel tool execution, `read` and `ls` are the parallel ones.** `grep`, `glob` and

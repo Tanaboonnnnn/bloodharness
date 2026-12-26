@@ -51,7 +51,7 @@ pub fn cmd_stats(cfg: bloodharness.config.Config, json: bool) -> u8 needs { std.
             has_subagent = true
         }
     }
-    if !has_subagent {
+    if !cfg.sandbox && !has_subagent && cfg.workflow != "plan" && cfg.workflow != "verify" {
         effective.push("subagent")
     }
     let agents = bloodharness.agents.discover_with(cfg.cwd, cfg.agents.agents)
@@ -63,8 +63,9 @@ pub fn cmd_stats(cfg: bloodharness.config.Config, json: bool) -> u8 needs { std.
         prompt_tools.push(e.clone())
     }
     let prompt = bloodharness.prompt.base_prompt_with_agents(cfg.model, cfg.provider, cfg.cwd, prompt_tools, catalog, agents)
+    bloodharness.repl.apply_workflow(cfg, mut prompt)
     let specs = bloodharness.tools.specs(effective)
-    let mcp_specs = bloodharness.tools.specs(mcp_entries)
+    let mcp_specs = if effective.contains("tool_search") { Vec.new<bloodharness.types.ToolSpec>() } else { bloodharness.tools.specs(mcp_entries) }
     let s = bloodharness.stats.compute_with_features(prompt, specs, mcp_specs, catalog, skill_count)
     if json {
         write_line(bloodharness.stats.to_json(s))
@@ -74,9 +75,16 @@ pub fn cmd_stats(cfg: bloodharness.config.Config, json: bool) -> u8 needs { std.
     0
 }
 
-pub fn run() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Signals, std.tasks.Tasks, http.Client, http.App, bloodharness.oauth.CallbackControl, bloodharness.provider.Provider } {
+pub fn run() -> u8 needs { std.sys.Tty, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Signals, std.tasks.Tasks, http.Client, http.App, bloodharness.oauth.CallbackControl, bloodharness.provider.Provider } {
     let args = std.os.args()
     let cfg = bloodharness.config.load_config(args)
+    let manifests = cfg.plugins.clone()
+    for path in manifests {
+        if bloodharness.plugins.load(mut cfg, path) is .Some(err) {
+            std.sys.Stdio.eprintln("plugin ${path}: ${err}")
+            return 1
+        }
+    }
     for err in cfg.hooks.errors {
         std.sys.Stdio.eprintln("hooks config: ${err}")
     }

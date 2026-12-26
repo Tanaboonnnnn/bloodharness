@@ -168,7 +168,7 @@ test "tool and result summaries" {
 }
 
 test "repl runs a turn and quits" {
-    provide { bloodharness.provider.StubProvider(bloodharness.provider.StubReply.text("hi there")), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+    provide { bloodharness.provider.StubProvider(bloodharness.provider.StubReply.text("hi there")), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Tty.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
         set_env()
         std.sys.Stdio.Capture.feed_text("hello\n/quit\n")
         let code = bloodharness.repl.run(base_cfg(["--no-context-files"]))
@@ -192,7 +192,7 @@ test "repl runs a turn and quits" {
 }
 
 test "repl tty banner uses blood-red ANSI" {
-    provide { bloodharness.provider.StubProvider(bloodharness.provider.StubReply.text("x")), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+    provide { bloodharness.provider.StubProvider(bloodharness.provider.StubReply.text("x")), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Tty.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
         set_env()
         std.sys.Stdio.Capture.set_tty(true)
         std.sys.Stdio.Capture.feed_text("/quit\n")
@@ -216,7 +216,7 @@ test "repl tty banner uses blood-red ANSI" {
 }
 
 test "repl tty status line shows context bar and updates after a turn" {
-    provide { bloodharness.provider.StubProvider(bloodharness.provider.StubReply.text("hi there")), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+    provide { bloodharness.provider.StubProvider(bloodharness.provider.StubReply.text("hi there")), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Tty.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
         set_env()
         std.sys.Stdio.Capture.set_tty(true)
         std.sys.Stdio.Capture.feed_text("hello\n/quit\n")
@@ -234,7 +234,7 @@ test "repl tty status line shows context bar and updates after a turn" {
 }
 
 test "repl tty closes the input box on EOF" {
-    provide { bloodharness.provider.StubProvider(bloodharness.provider.StubReply.text("x")), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+    provide { bloodharness.provider.StubProvider(bloodharness.provider.StubReply.text("x")), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Tty.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
         set_env()
         std.sys.Stdio.Capture.set_tty(true)
         let code = bloodharness.repl.run(base_cfg(["--no-context-files"]))
@@ -247,7 +247,7 @@ test "repl tty closes the input box on EOF" {
 }
 
 test "repl exits on EOF" {
-    provide { bloodharness.provider.StubProvider(bloodharness.provider.StubReply.text("x")), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+    provide { bloodharness.provider.StubProvider(bloodharness.provider.StubReply.text("x")), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Tty.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
         set_env()
         let code = bloodharness.repl.run(base_cfg(["--no-context-files"]))
         assert code == 0
@@ -257,7 +257,7 @@ test "repl exits on EOF" {
 }
 
 test "repl unknown slash command prints an error" {
-    provide { bloodharness.provider.StubProvider(bloodharness.provider.StubReply.text("x")), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+    provide { bloodharness.provider.StubProvider(bloodharness.provider.StubReply.text("x")), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Tty.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
         set_env()
         std.sys.Stdio.Capture.feed_text("/bogus\n/quit\n")
         let code = bloodharness.repl.run(base_cfg(["--no-context-files"]))
@@ -271,7 +271,7 @@ test "repl permission prompt denies then allows a write" {
     let replies = Vec.new<bloodharness.provider.StubReply>()
     replies.push(bloodharness.provider.StubReply.tool_call("c1", "write", "{\"path\":\"out.txt\",\"content\":\"hi\"}"))
     replies.push(bloodharness.provider.StubReply.text("done"))
-    provide { ScriptedProvider(replies.clone(), ""), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+    provide { ScriptedProvider(replies.clone(), ""), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Tty.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
         set_env()
         std.sys.Stdio.Capture.feed_text("write it\nn\n/quit\n")
         let code = bloodharness.repl.run(base_cfg(["--no-context-files"]))
@@ -282,7 +282,7 @@ test "repl permission prompt denies then allows a write" {
         assert out.contains("user denied write")
         assert !std.sys.Fs.exists("/work/out.txt")?
     }
-    provide { ScriptedProvider(replies.clone(), ""), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+    provide { ScriptedProvider(replies.clone(), ""), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Tty.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
         set_env()
         std.sys.Stdio.Capture.feed_text("write it\ny\n/quit\n")
         let code = bloodharness.repl.run(base_cfg(["--no-context-files"]))
@@ -298,7 +298,7 @@ test "repl yolo skips approval and readonly denies mutating" {
     let replies = Vec.new<bloodharness.provider.StubReply>()
     replies.push(bloodharness.provider.StubReply.tool_call("c1", "write", "{\"path\":\"out.txt\",\"content\":\"hi\"}"))
     replies.push(bloodharness.provider.StubReply.text("done"))
-    provide { ScriptedProvider(replies.clone(), ""), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+    provide { ScriptedProvider(replies.clone(), ""), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Tty.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
         set_env()
         std.sys.Stdio.Capture.feed_text("go\n/quit\n")
         let code = bloodharness.repl.run(base_cfg(["--no-context-files", "--yolo"]))
@@ -307,7 +307,7 @@ test "repl yolo skips approval and readonly denies mutating" {
         assert err == ""
         assert std.sys.Fs.exists("/work/out.txt")?
     }
-    provide { ScriptedProvider(replies.clone(), ""), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+    provide { ScriptedProvider(replies.clone(), ""), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Tty.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
         set_env()
         std.sys.Stdio.Capture.feed_text("go\n/quit\n")
         let code = bloodharness.repl.run(base_cfg(["--no-context-files", "--readonly"]))
@@ -319,7 +319,7 @@ test "repl yolo skips approval and readonly denies mutating" {
 }
 
 test "repl slash commands model provider context help" {
-    provide { bloodharness.provider.StubProvider(bloodharness.provider.StubReply.text("x")), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+    provide { bloodharness.provider.StubProvider(bloodharness.provider.StubReply.text("x")), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Tty.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
         set_env()
         std.sys.Stdio.Capture.feed_text("/help\n/model\n/model gpt-4o\n/provider\n/provider anthropic\n/provider bogus\n/context\n/quit\n")
         let code = bloodharness.repl.run(base_cfg(["--no-context-files"]))
@@ -347,7 +347,7 @@ test "repl slash commands model provider context help" {
 }
 
 test "repl new resume fork export" {
-    provide { bloodharness.provider.StubProvider(bloodharness.provider.StubReply.text("x")), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+    provide { bloodharness.provider.StubProvider(bloodharness.provider.StubReply.text("x")), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Tty.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
         set_env()
         let seeded = bloodharness.session.create("/work", "openai", "gpt-5.2")?
         let sid = seeded.header.id.clone()
@@ -370,7 +370,7 @@ test "repl new resume fork export" {
 }
 
 test "repl compact summarizes and reports nothing to compact" {
-    provide { ScriptedProvider(Vec.new(), "## Goal\nsummary"), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+    provide { ScriptedProvider(Vec.new(), "## Goal\nsummary"), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Tty.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
         set_env()
         std.sys.Stdio.Capture.set_tty(true)
         let seeded = seed_long_session(6, "x")?
@@ -400,7 +400,7 @@ test "repl compact summarizes and reports nothing to compact" {
         }
         assert compactions == 1
     }
-    provide { ScriptedProvider(Vec.new(), "## Goal\nsummary"), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+    provide { ScriptedProvider(Vec.new(), "## Goal\nsummary"), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Tty.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
         set_env()
         std.sys.Stdio.Capture.feed_text("/compact\n/quit\n")
         let code = bloodharness.repl.run(base_cfg(["--no-context-files"]))
@@ -411,7 +411,7 @@ test "repl compact summarizes and reports nothing to compact" {
 }
 
 test "repl auto-compaction updates the status line and footer" {
-    provide { ScriptedProvider(Vec.new(), "## Goal\nauto summary"), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+    provide { ScriptedProvider(Vec.new(), "## Goal\nauto summary"), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Tty.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
         set_env()
         std.sys.Stdio.Capture.set_tty(true)
         let seeded = seed_long_session(12, "z")?
@@ -444,7 +444,7 @@ test "repl auto-compaction updates the status line and footer" {
 }
 
 test "repl compact passes instructions to the summary prompt" {
-    provide { SummaryEchoProvider(bloodharness.provider.StubReply.text("unused")), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+    provide { SummaryEchoProvider(bloodharness.provider.StubReply.text("unused")), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Tty.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
         set_env()
         let seeded = seed_long_session(6, "y")?
         let sid = seeded.header.id.clone()
@@ -465,7 +465,7 @@ test "repl compact passes instructions to the summary prompt" {
 }
 
 test "repl aborts a turn on SIGINT and keeps running" {
-    provide { AbortProvider, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+    provide { AbortProvider, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Tty.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
         set_env()
         std.sys.Stdio.Capture.feed_text("hello\n/quit\n")
         let code = bloodharness.repl.run(base_cfg(["--no-context-files"]))
@@ -531,7 +531,7 @@ priv fn last_user_text() -> str needs { std.sys.Fs, std.sys.Env } {
 }
 
 test "repl skills lists and loads a skill into the next prompt" {
-    provide { bloodharness.provider.StubProvider(bloodharness.provider.StubReply.text("hi there")), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+    provide { bloodharness.provider.StubProvider(bloodharness.provider.StubReply.text("hi there")), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Tty.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
         set_env()
         write_mem_file("/work/.bloodharness/skills/release/SKILL.md", "---\nname: Release\ndescription: Ship releases\n---\nRun the release script.")
         write_mem_file("/work/.bloodharness/skills/quiet.md", "---\nname: Quiet\ndescription: Hidden skill\ndisable-model-invocation: true\n---\nquiet body")
@@ -551,7 +551,7 @@ test "repl skills lists and loads a skill into the next prompt" {
 }
 
 test "repl skills unknown and disabled" {
-    provide { bloodharness.provider.StubProvider(bloodharness.provider.StubReply.text("x")), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+    provide { bloodharness.provider.StubProvider(bloodharness.provider.StubReply.text("x")), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Tty.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
         set_env()
         std.sys.Stdio.Capture.feed_text("/skills\n/skills nope\n/quit\n")
         let code = bloodharness.repl.run(base_cfg(["--no-context-files"]))
@@ -561,7 +561,7 @@ test "repl skills unknown and disabled" {
         assert out.contains("no skills found")
         assert err.contains("unknown skill: nope")
     }
-    provide { bloodharness.provider.StubProvider(bloodharness.provider.StubReply.text("x")), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+    provide { bloodharness.provider.StubProvider(bloodharness.provider.StubReply.text("x")), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Tty.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
         set_env()
         std.sys.Stdio.Capture.feed_text("/skills\n/quit\n")
         let code = bloodharness.repl.run(base_cfg(["--no-context-files", "--no-skills"]))
@@ -572,7 +572,7 @@ test "repl skills unknown and disabled" {
 }
 
 test "repl custom commands dispatch and override builtins" {
-    provide { bloodharness.provider.StubProvider(bloodharness.provider.StubReply.text("ok")), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+    provide { bloodharness.provider.StubProvider(bloodharness.provider.StubReply.text("ok")), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Tty.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
         set_env()
         write_mem_file("/work/.bloodharness/commands/deploy.md", "---\ndescription: Deploy the app\n---\nDeploy $$ARGUMENTS now")
         write_mem_file("/work/.bloodharness/commands/help.md", "---\ndescription: Custom help\n---\nCustom help prompt")
@@ -593,7 +593,7 @@ test "repl custom commands dispatch and override builtins" {
         }
         assert saw_deploy
     }
-    provide { bloodharness.provider.StubProvider(bloodharness.provider.StubReply.text("ok")), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+    provide { bloodharness.provider.StubProvider(bloodharness.provider.StubReply.text("ok")), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Tty.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
         set_env()
         write_mem_file("/work/.bloodharness/commands/deploy.md", "---\ndescription: Deploy the app\n---\nDeploy $$ARGUMENTS now")
         std.sys.Stdio.Capture.feed_text("/help\n/quit\n")
@@ -608,7 +608,7 @@ test "repl custom commands dispatch and override builtins" {
 }
 
 test "repl builtin init and review commands" {
-    provide { bloodharness.provider.StubProvider(bloodharness.provider.StubReply.text("ok")), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+    provide { bloodharness.provider.StubProvider(bloodharness.provider.StubReply.text("ok")), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Tty.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
         set_env()
         std.sys.Stdio.Capture.feed_text("/init\n/review\n/quit\n")
         let code = bloodharness.repl.run(base_cfg(["--no-context-files"]))
@@ -633,7 +633,7 @@ test "repl builtin init and review commands" {
 }
 
 test "repl no-commands disables custom and builtin command dispatch" {
-    provide { bloodharness.provider.StubProvider(bloodharness.provider.StubReply.text("ok")), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+    provide { bloodharness.provider.StubProvider(bloodharness.provider.StubReply.text("ok")), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Tty.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
         set_env()
         write_mem_file("/work/.bloodharness/commands/deploy.md", "---\ndescription: Deploy the app\n---\nDeploy now")
         std.sys.Stdio.Capture.feed_text("/deploy\n/init\n/help\n/quit\n")
@@ -649,7 +649,7 @@ test "repl no-commands disables custom and builtin command dispatch" {
 }
 
 test "repl mcp slash lists servers and reloads" {
-    provide { bloodharness.provider.StubProvider(bloodharness.provider.StubReply.text("ok")), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+    provide { bloodharness.provider.StubProvider(bloodharness.provider.StubReply.text("ok")), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Tty.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
         set_env()
         let cfg = cfg_with_mcp(["--no-context-files"], "{\"servers\":{\"mock\":{\"command\":[\"python3\",\"s.py\"]},\"off\":{\"command\":[\"x\"],\"disabled\":true}}}")
         std.sys.Stdio.Capture.feed_text("/mcp\n/quit\n")
@@ -660,7 +660,7 @@ test "repl mcp slash lists servers and reloads" {
         assert out.contains("mock  error  0 tools")
         assert out.contains("off  disabled  0 tools")
     }
-    provide { bloodharness.provider.StubProvider(bloodharness.provider.StubReply.text("ok")), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+    provide { bloodharness.provider.StubProvider(bloodharness.provider.StubReply.text("ok")), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Tty.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
         set_env()
         let cfg = cfg_with_mcp(["--no-context-files"], "{\"servers\":{\"mock\":{\"command\":[\"python3\",\"s.py\"]}}}")
         let schema = std.json.Value.parse("{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"}}}")?
@@ -682,7 +682,7 @@ test "repl mcp slash lists servers and reloads" {
         assert out.contains("reloaded MCP: 0 tools from 1 servers")
         assert err.contains("mcp: server mock: spawn failed: native process spawn is not available")
     }
-    provide { bloodharness.provider.StubProvider(bloodharness.provider.StubReply.text("ok")), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+    provide { bloodharness.provider.StubProvider(bloodharness.provider.StubReply.text("ok")), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Tty.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
         set_env()
         std.sys.Stdio.Capture.feed_text("/mcp\n/quit\n")
         let code = bloodharness.repl.run(base_cfg(["--no-context-files"]))
@@ -690,7 +690,7 @@ test "repl mcp slash lists servers and reloads" {
         let out = std.sys.Stdio.Capture.stdout_text()?
         assert out.contains("no MCP servers configured")
     }
-    provide { bloodharness.provider.StubProvider(bloodharness.provider.StubReply.text("ok")), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+    provide { bloodharness.provider.StubProvider(bloodharness.provider.StubReply.text("ok")), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Tty.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
         set_env()
         std.sys.Stdio.Capture.feed_text("/mcp\n/quit\n")
         let code = bloodharness.repl.run(base_cfg(["--no-context-files", "--no-mcp"]))
@@ -701,7 +701,7 @@ test "repl mcp slash lists servers and reloads" {
 }
 
 test "repl agents lists and shows details" {
-    provide { bloodharness.provider.StubProvider(bloodharness.provider.StubReply.text("ok")), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+    provide { bloodharness.provider.StubProvider(bloodharness.provider.StubReply.text("ok")), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Tty.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
         set_env()
         write_mem_file("/work/.bloodharness/agents/reviewer.md", "---\ndescription: Reviews diffs\nmodel: gpt-4o\npermissions: read, grep\n---\nReview carefully.")
         std.sys.Stdio.Capture.feed_text("/agents\n/agents reviewer\n/agents nope\n/help\n/quit\n")
@@ -785,7 +785,7 @@ priv layer BtwProvider: bloodharness.provider.Provider {
 }
 
 test "repl undo and redo move the session leaf" {
-    provide { bloodharness.provider.StubProvider(bloodharness.provider.StubReply.text("answer")), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+    provide { bloodharness.provider.StubProvider(bloodharness.provider.StubReply.text("answer")), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Tty.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
         set_env()
         std.sys.Stdio.Capture.feed_text("hello\n/undo\n/redo\n/undo\n/undo\n/redo\n/quit\n")
         let code = bloodharness.repl.run(base_cfg(["--no-context-files"]))
@@ -809,7 +809,7 @@ test "repl undo and redo move the session leaf" {
 }
 
 test "repl undo and redo persist across resume" {
-    provide { bloodharness.provider.StubProvider(bloodharness.provider.StubReply.text("x")), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+    provide { bloodharness.provider.StubProvider(bloodharness.provider.StubReply.text("x")), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Tty.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
         set_env()
         let seeded = bloodharness.session.create("/work", "openai", "gpt-5.2")?
         let sid = seeded.header.id.clone()
@@ -836,7 +836,7 @@ test "repl undo and redo persist across resume" {
 }
 
 test "repl models lists and selects by number" {
-    provide { bloodharness.provider.StubProvider(bloodharness.provider.StubReply.text("x")), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+    provide { bloodharness.provider.StubProvider(bloodharness.provider.StubReply.text("x")), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Tty.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
         set_env()
         std.sys.Stdio.Capture.feed_text("/models\n/models 3\n/models\n/models 99\n/quit\n")
         let code = bloodharness.repl.run(base_cfg(["--no-context-files"]))
@@ -865,7 +865,7 @@ test "repl stats reports turns tokens context and overhead" {
     let replies = Vec.new<bloodharness.provider.StubReply>()
     let usage = bloodharness.types.Usage { input: 10, output: 5, cache_read: 2, cache_write: 1, total: 18 }
     replies.push(bloodharness.provider.StubReply.text("hi").with_usage(usage))
-    provide { ScriptedProvider(replies, ""), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+    provide { ScriptedProvider(replies, ""), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Tty.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
         set_env()
         std.sys.Stdio.Capture.feed_text("hello\n/stats\n/quit\n")
         let code = bloodharness.repl.run(base_cfg(["--no-context-files"]))
@@ -886,7 +886,7 @@ test "repl stats reports turns tokens context and overhead" {
 }
 
 test "repl theme switches at runtime" {
-    provide { bloodharness.provider.StubProvider(bloodharness.provider.StubReply.text("x")), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+    provide { bloodharness.provider.StubProvider(bloodharness.provider.StubReply.text("x")), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Tty.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
         set_env()
         std.sys.Stdio.Capture.set_tty(true)
         std.sys.Stdio.Capture.feed_text("/theme\n/theme plain\n/theme\n/theme neon\n/quit\n")
@@ -903,7 +903,7 @@ test "repl theme switches at runtime" {
         assert after.contains("> ")
         assert !after.contains("❯ ")
     }
-    provide { bloodharness.provider.StubProvider(bloodharness.provider.StubReply.text("x")), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+    provide { bloodharness.provider.StubProvider(bloodharness.provider.StubReply.text("x")), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Tty.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
         set_env()
         std.sys.Stdio.Capture.feed_text("/theme\n/quit\n")
         let code = bloodharness.repl.run(base_cfg(["--no-context-files"]))
@@ -913,7 +913,7 @@ test "repl theme switches at runtime" {
 }
 
 test "repl btw answers without tools or session history" {
-    provide { BtwProvider, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+    provide { BtwProvider, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Tty.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
         set_env()
         std.sys.Stdio.Capture.feed_text("/btw what is 2+2?\n/btw\n/quit\n")
         let code = bloodharness.repl.run(base_cfg(["--no-context-files"]))
@@ -929,7 +929,7 @@ test "repl btw answers without tools or session history" {
 }
 
 test "repl tasks lists subagent calls" {
-    provide { bloodharness.provider.StubProvider(bloodharness.provider.StubReply.text("x")), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+    provide { bloodharness.provider.StubProvider(bloodharness.provider.StubReply.text("x")), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Tty.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
         set_env()
         let seeded = bloodharness.session.create("/work", "openai", "gpt-5.2")?
         let sid = seeded.header.id.clone()
@@ -945,7 +945,7 @@ test "repl tasks lists subagent calls" {
         assert out.contains("1. explore  find files")
         assert out.contains("all done")
     }
-    provide { bloodharness.provider.StubProvider(bloodharness.provider.StubReply.text("x")), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+    provide { bloodharness.provider.StubProvider(bloodharness.provider.StubReply.text("x")), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Tty.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
         set_env()
         std.sys.Stdio.Capture.feed_text("/tasks\n/quit\n")
         let code = bloodharness.repl.run(base_cfg(["--no-context-files"]))
@@ -955,7 +955,7 @@ test "repl tasks lists subagent calls" {
 }
 
 test "repl diff shows working tree changes and non-repo" {
-    provide { bloodharness.provider.StubProvider(bloodharness.provider.StubReply.text("x")), std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+    provide { bloodharness.provider.StubProvider(bloodharness.provider.StubReply.text("x")), std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Tty.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
         let t = std.r#test.TempDir.with_prefix("bh-diff")?
         defer std.r#test.TempDir.close(move t)?
         std.sys.Env.Test.set("HOME", t.path())
@@ -978,7 +978,7 @@ test "repl diff shows working tree changes and non-repo" {
         assert code2 == 0
         assert std.sys.Stdio.Capture.stdout_text()?.contains("no changes in working tree")
     }
-    provide { bloodharness.provider.StubProvider(bloodharness.provider.StubReply.text("x")), std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+    provide { bloodharness.provider.StubProvider(bloodharness.provider.StubReply.text("x")), std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Tty.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
         let t = std.r#test.TempDir.with_prefix("bh-norepo")?
         defer std.r#test.TempDir.close(move t)?
         std.sys.Env.Test.set("HOME", t.path())
@@ -992,7 +992,7 @@ test "repl diff shows working tree changes and non-repo" {
 }
 
 test "repl sessions lists current folder and resumes by number" {
-    provide { bloodharness.provider.StubProvider(bloodharness.provider.StubReply.text("x")), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+    provide { bloodharness.provider.StubProvider(bloodharness.provider.StubReply.text("x")), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Tty.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
         set_env()
         let a = bloodharness.session.create("/work", "openai", "gpt-5.2")?
         let aid = a.header.id.clone()
@@ -1023,7 +1023,7 @@ test "repl sessions lists current folder and resumes by number" {
 }
 
 test "repl resume by number and cross-folder note" {
-    provide { bloodharness.provider.StubProvider(bloodharness.provider.StubReply.text("x")), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+    provide { bloodharness.provider.StubProvider(bloodharness.provider.StubReply.text("x")), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Tty.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
         set_env()
         let a = bloodharness.session.create("/work", "openai", "gpt-5.2")?
         let aid = a.header.id.clone()
@@ -1049,7 +1049,7 @@ test "repl resume by number and cross-folder note" {
 }
 
 test "repl resume picker reads a number from stdin" {
-    provide { bloodharness.provider.StubProvider(bloodharness.provider.StubReply.text("x")), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+    provide { bloodharness.provider.StubProvider(bloodharness.provider.StubReply.text("x")), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Tty.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
         set_env()
         let a = bloodharness.session.create("/work", "openai", "gpt-5.2")?
         let aid = a.header.id.clone()
@@ -1063,7 +1063,7 @@ test "repl resume picker reads a number from stdin" {
         assert out.contains("> ")
         assert out.contains("session: ${aid}")
     }
-    provide { bloodharness.provider.StubProvider(bloodharness.provider.StubReply.text("x")), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+    provide { bloodharness.provider.StubProvider(bloodharness.provider.StubReply.text("x")), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Tty.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
         set_env()
         let a = bloodharness.session.create("/work", "openai", "gpt-5.2")?
         let _ = bloodharness.session.append_message(mut a, bloodharness.types.Message.user("pick me"))?
@@ -1072,7 +1072,7 @@ test "repl resume picker reads a number from stdin" {
         assert code == 1
         assert std.sys.Stdio.Capture.stderr_text()?.contains("invalid session number: 99")
     }
-    provide { bloodharness.provider.StubProvider(bloodharness.provider.StubReply.text("x")), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+    provide { bloodharness.provider.StubProvider(bloodharness.provider.StubReply.text("x")), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Tty.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
         set_env()
         let a = bloodharness.session.create("/work", "openai", "gpt-5.2")?
         let aid = a.header.id.clone()
@@ -1082,7 +1082,7 @@ test "repl resume picker reads a number from stdin" {
         assert code == 0
         assert std.sys.Stdio.Capture.stdout_text()?.contains("session: ${aid}")
     }
-    provide { bloodharness.provider.StubProvider(bloodharness.provider.StubReply.text("x")), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+    provide { bloodharness.provider.StubProvider(bloodharness.provider.StubReply.text("x")), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Tty.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
         set_env()
         let b = bloodharness.session.create("/other", "openai", "gpt-5.2")?
         let _ = bloodharness.session.append_message(mut b, bloodharness.types.Message.user("other"))?
@@ -1120,7 +1120,7 @@ priv layer EffortEchoProvider: bloodharness.provider.Provider {
 }
 
 test "repl reasoning slash shows sets and rejects" {
-    provide { EffortEchoProvider, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+    provide { EffortEchoProvider, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Tty.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
         set_env()
         std.sys.Stdio.Capture.feed_text("/reasoning\n/reasoning high\n/reasoning\nhello\n/reasoning bogus\n/quit\n")
         let code = bloodharness.repl.run(base_cfg(["--no-context-files"]))
@@ -1136,7 +1136,7 @@ test "repl reasoning slash shows sets and rejects" {
 }
 
 test "repl reasoning flag sets initial effort and none clears it" {
-    provide { EffortEchoProvider, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+    provide { EffortEchoProvider, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Tty.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
         set_env()
         std.sys.Stdio.Capture.feed_text("/reasoning\nhello\n/reasoning none\nhello\n/quit\n")
         let code = bloodharness.repl.run(base_cfg(["--no-context-files", "--reasoning", "medium"]))
@@ -1163,7 +1163,7 @@ test "build options carries reasoning effort into provider options" {
 test "repl shows thinking by default and thinking off hides it" {
     let reply = bloodharness.provider.StubReply.text("visible answer")
     reply.thinking = "secret thought"
-    provide { bloodharness.provider.StubProvider(reply), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+    provide { bloodharness.provider.StubProvider(reply), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Tty.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
         set_env()
         std.sys.Stdio.Capture.feed_text("hello\n/thinking off\nhello\n/thinking\n/thinking bogus\n/quit\n")
         let code = bloodharness.repl.run(base_cfg(["--no-context-files"]))
@@ -1191,7 +1191,7 @@ test "repl shows thinking by default and thinking off hides it" {
 test "repl hide-thinking flag hides thinking until toggled on" {
     let reply = bloodharness.provider.StubReply.text("visible answer")
     reply.thinking = "secret thought"
-    provide { bloodharness.provider.StubProvider(reply), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+    provide { bloodharness.provider.StubProvider(reply), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Tty.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
         set_env()
         std.sys.Stdio.Capture.feed_text("hello\n/thinking\n/thinking on\nhello\n/quit\n")
         let code = bloodharness.repl.run(base_cfg(["--no-context-files", "--hide-thinking"]))
@@ -1204,7 +1204,7 @@ test "repl hide-thinking flag hides thinking until toggled on" {
 }
 
 test "repl permission slash shows and sets mode" {
-    provide { bloodharness.provider.StubProvider(bloodharness.provider.StubReply.text("x")), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+    provide { bloodharness.provider.StubProvider(bloodharness.provider.StubReply.text("x")), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Tty.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
         set_env()
         std.sys.Stdio.Capture.feed_text("/permission\n/permission auto\n/permission\n/permission bogus\n/quit\n")
         let code = bloodharness.repl.run(base_cfg(["--no-context-files"]))
@@ -1222,7 +1222,7 @@ test "repl permission auto prints review line and allows write" {
     let replies = Vec.new<bloodharness.provider.StubReply>()
     replies.push(bloodharness.provider.StubReply.tool_call("c1", "write", "{\"path\":\"out.txt\",\"content\":\"hi\"}"))
     replies.push(bloodharness.provider.StubReply.text("done"))
-    provide { ScriptedProvider(replies, ""), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+    provide { ScriptedProvider(replies, ""), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Tty.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
         set_env()
         std.sys.Stdio.Capture.feed_text("go\n/quit\n")
         let code = bloodharness.repl.run(base_cfg(["--no-context-files", "--permission", "auto"]))
@@ -1240,7 +1240,7 @@ test "repl permission slash readonly and full at runtime" {
     let replies = Vec.new<bloodharness.provider.StubReply>()
     replies.push(bloodharness.provider.StubReply.tool_call("c1", "write", "{\"path\":\"out.txt\",\"content\":\"hi\"}"))
     replies.push(bloodharness.provider.StubReply.text("done"))
-    provide { ScriptedProvider(replies.clone(), ""), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+    provide { ScriptedProvider(replies.clone(), ""), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Tty.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
         set_env()
         std.sys.Stdio.Capture.feed_text("/permission readonly\ngo\n/quit\n")
         let code = bloodharness.repl.run(base_cfg(["--no-context-files"]))
@@ -1250,7 +1250,7 @@ test "repl permission slash readonly and full at runtime" {
         assert out.contains("read-only mode: write is disabled")
         assert !std.sys.Fs.exists("/work/out.txt")?
     }
-    provide { ScriptedProvider(replies.clone(), ""), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+    provide { ScriptedProvider(replies.clone(), ""), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Tty.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
         set_env()
         std.sys.Stdio.Capture.feed_text("/permission full\ngo\n/quit\n")
         let code = bloodharness.repl.run(base_cfg(["--no-context-files"]))
@@ -1268,7 +1268,7 @@ test "repl permission auto risky bash prompts and denies" {
     let replies = Vec.new<bloodharness.provider.StubReply>()
     replies.push(bloodharness.provider.StubReply.tool_call("c1", "bash", "{\"command\":\"rm -rf /tmp/x\"}"))
     replies.push(bloodharness.provider.StubReply.text("done"))
-    provide { ScriptedProvider(replies, ""), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+    provide { ScriptedProvider(replies, ""), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Tty.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
         set_env()
         std.sys.Stdio.Capture.feed_text("go\nn\n/quit\n")
         let code = bloodharness.repl.run(base_cfg(["--no-context-files", "--permission", "auto"]))
@@ -1279,4 +1279,21 @@ test "repl permission auto risky bash prompts and denies" {
         assert out.contains("user denied bash")
         assert err.contains("allow bash? [y/N/a] ")
     }
+}
+
+test "inspection modes disable executable extensions and writes" {
+    for mode in ["plan", "verify"] {
+        let cfg = base_cfg(["--mode", mode.clone(), "--yolo", "--token-budget", "5000"])
+        assert cfg.readonly && !cfg.yolo && cfg.no_hooks && !cfg.mcp.enabled
+        assert cfg.tools.contains("batch") && cfg.tools.contains("repo_map") && !cfg.tools.contains("bash")
+        assert cfg.token_budget == 5000
+    }
+}
+
+test "plugin bundles reject duplicate names" {
+    let cfg = base_cfg([])
+    let p = "{\"name\":\"fixture\",\"version\":\"1\",\"tools\":{\"ping\":{\"description\":\"ping\",\"command\":[\"echo\",\"pong\"]}}}"
+    assert bloodharness.plugins.install(mut cfg, p) is .None
+    assert bloodharness.tools.is_custom_tool("ping", cfg.custom_tools.tools)
+    assert bloodharness.plugins.install(mut cfg, p) is .Some(_)
 }

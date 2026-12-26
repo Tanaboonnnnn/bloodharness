@@ -426,3 +426,11 @@ test "stats split mcp tools" {
     let s2 = bloodharness.stats.compute("hello", builtin)
     assert s2.mcp_tool_count == 0 && s2.mcp_tools_bytes == 0 && s2.mcp_tools_tokens == 0
 }
+
+test "deferred catalog leaves only the search schema" {
+    let entries = Vec.new<str>()
+    entries.push("tool_search")
+    entries.push(bloodharness.mcp.tool_entry(sample_tool()))
+    let specs = bloodharness.tools.specs(entries)
+    assert specs.len() == 1 && specs[0].name == "tool_search"
+}

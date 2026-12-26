@@ -25,7 +25,7 @@ fn write_out(text: str) -> bool needs { std.sys.Stdio } {
     }
 }
 
-pub fn run(cfg: bloodharness.config.Config) -> u8 needs { bloodharness.provider.Provider, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Signals, std.tasks.Tasks, http.Client, http.App, bloodharness.oauth.CallbackControl, std.sys.Net, std.sys.Poll } {
+pub fn run(cfg: bloodharness.config.Config) -> u8 needs { std.sys.Tty, bloodharness.provider.Provider, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Signals, std.tasks.Tasks, http.Client, http.App, bloodharness.oauth.CallbackControl, std.sys.Net, std.sys.Poll } {
     let cmd = cfg.command.clone()
     match cmd {
         .Print { prompt } => cmd_print(cfg, prompt),

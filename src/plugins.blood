@@ -1,0 +1,55 @@
+// Local manifest bundles. No auto-loading from untrusted worktrees.
+namespace bloodharness.plugins
+
+@derive(std.Json)
+pub struct Manifest {
+    pub name: str,
+    pub version: str,
+    pub tools: Option<std.json.Value>,
+    pub hooks: Option<std.json.Value>,
+    pub agents: Option<std.json.Value>,
+}
+
+pub fn install(mut cfg: bloodharness.config.Config, text: str) -> Option<str> {
+    let p = try { std.json.decode<Manifest>(text)? } catch {
+        std.json.Bad { .. } => return .Some("invalid manifest (name and version required)"),
+    }
+    if p.name.trim().is_empty() || p.version.trim().is_empty() { return .Some("missing name or version") }
+    if p.tools is .Some(v) && !v.is_object() { return .Some("expected tools object") }
+    let tools = bloodharness.tools.parse_custom_tools(p.tools)
+    let hooks = bloodharness.hooks.parse_config(p.hooks)
+    let agents = bloodharness.agents.parse_config(p.agents)
+    for err in tools.errors { return .Some(err.clone()) }
+    for err in hooks.errors { return .Some(err.clone()) }
+    for err in agents.errors { return .Some(err.clone()) }
+    for t in tools.tools {
+        if bloodharness.tools.is_custom_tool(t.name, cfg.custom_tools.tools) { return .Some("duplicate tool ${t.name}") }
+    }
+    for a in agents.agents {
+        if bloodharness.agents.find(cfg.agents.agents, a.name) is .Some(_) || bloodharness.agents.find(bloodharness.agents.builtin_agents(), a.name) is .Some(_) {
+            return .Some("duplicate agent ${a.name}")
+        }
+    }
+    for t in tools.tools {
+        cfg.tools.push(bloodharness.tools.custom_entry(t))
+        cfg.custom_tools.tools.push(t.clone())
+    }
+    for a in agents.agents { cfg.agents.agents.push(a.clone()) }
+    if !cfg.no_hooks {
+        for h in hooks.before_tool { cfg.hooks.before_tool.push(h.clone()) }
+        for h in hooks.after_tool { cfg.hooks.after_tool.push(h.clone()) }
+        for h in hooks.before_prompt { cfg.hooks.before_prompt.push(h.clone()) }
+        for h in hooks.on_start { cfg.hooks.on_start.push(h.clone()) }
+        for h in hooks.on_compaction { cfg.hooks.on_compaction.push(h.clone()) }
+    }
+    .None
+}
+
+pub fn load(mut cfg: bloodharness.config.Config, path: str) -> Option<str> needs { std.sys.Fs } {
+    if cfg.sandbox || cfg.workflow == "plan" || cfg.workflow == "verify" { return .Some("plugins disabled by selected mode") }
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind, .. } => return .Some(kind.message()),
+        std.Malformed { .. } => return .Some("invalid UTF-8"),
+    }
+    install(mut cfg, text)
+}

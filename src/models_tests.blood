@@ -277,7 +277,7 @@ test "cli models prints reasoning levels when known" {
 }
 
 test "repl models refresh and reasoning supported levels" {
-    provide { bloodharness.provider.StubProvider(bloodharness.provider.StubReply.text("x")), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+    provide { bloodharness.provider.StubProvider(bloodharness.provider.StubReply.text("x")), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Tty.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
         set_env()
         bloodharness.auth.set_credential(.OpenAiCodex, bloodharness.auth.StoredCredential.oauth("at-1", "rt-1", 9_999_999_999_999, "acct_1", "client"))?
         http.ClientStubCtrl.on_get("/backend-api/codex/models", 200, "{\"models\":[{\"slug\":\"gpt-5.3-codex\",\"visibility\":\"list\",\"supported_reasoning_levels\":[{\"effort\":\"low\"},{\"effort\":\"medium\"},{\"effort\":\"high\"}]},{\"slug\":\"gpt-5.2-codex\",\"visibility\":\"list\",\"supported_reasoning_levels\":[\"low\",\"high\"]}]}")

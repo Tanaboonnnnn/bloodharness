@@ -12,6 +12,8 @@
 namespace bloodharness.agent
 
 pub struct AgentOptions {
+    pub token_budget: u64 = 0,
+    pub sandbox: bool = false,
     pub cwd: str,
     pub max_turns: u64,
     pub yolo: bool,
@@ -60,6 +62,7 @@ pub enum Approval {
 }
 
 pub struct AgentState {
+    pub checkpoint: bloodharness.checkpoint.Group = bloodharness.checkpoint.Group {},
     pub messages: Vec<bloodharness.types.Message>,
     pub entry_ids: Vec<str>,
     pub session: bloodharness.session.Session,
@@ -140,6 +143,13 @@ fn input_limit(state: AgentState) -> u64 {
 }
 
 pub fn run_turn(move state: AgentState, user_text: str, on_event: AgentEvent -> (), approve: bloodharness.types.ToolCall -> Approval) -> AgentState needs { bloodharness.provider.Provider, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks } {
+    let pool = Vec.new_linear<bloodharness.mcp.Connection>()
+    let next = run_live(move state, user_text, mut pool, on_event, approve)
+    bloodharness.mcp.shutdown(move pool)
+    next
+}
+
+pub fn run_live(move state: AgentState, user_text: str, mut pool: Vec<bloodharness.mcp.Connection>, on_event: AgentEvent -> (), approve: bloodharness.types.ToolCall -> Approval) -> AgentState needs { bloodharness.provider.Provider, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks } {
     if state.aborted {
         on_event(AgentEvent.Done { stop: .Aborted })
         return state
@@ -169,6 +179,11 @@ pub fn run_turn(move state: AgentState, user_text: str, on_event: AgentEvent -> 
     let correction: u64 = 0
     let stop: Option<bloodharness.types.StopReason> = .None
     while stop is .None {
+        if state.options.token_budget > 0 && state.total_usage.total_tokens() >= state.options.token_budget {
+            on_event(AgentEvent.Error { message: "session token budget exhausted" })
+            stop = .Some(.Error)
+            break
+        }
         if state.turn >= state.options.max_turns {
             on_event(AgentEvent.Error { message: "max turns reached (${state.options.max_turns})" })
             stop = .Some(.Error)
@@ -208,6 +223,19 @@ pub fn run_turn(move state: AgentState, user_text: str, on_event: AgentEvent -> 
             break
         }
 
+        let request_options = provider_options(state)
+        if state.options.token_budget > 0 {
+            let spent = state.total_usage.total_tokens()
+            let remaining = if spent >= state.options.token_budget { 0 } else { state.options.token_budget - spent }
+            if context_tokens >= remaining {
+                on_event(AgentEvent.Error { message: "estimated input exceeds remaining token budget" })
+                stop = .Some(.Error)
+                break
+            }
+            if request_options.max_tokens > remaining - context_tokens {
+                request_options.max_tokens = remaining - context_tokens
+            }
+        }
         state.turn += 1
         on_event(AgentEvent.TurnStart { turn: state.turn })
 
@@ -227,7 +255,7 @@ pub fn run_turn(move state: AgentState, user_text: str, on_event: AgentEvent -> 
                 system: state.options.system_prompt.clone(),
                 messages: state.messages.clone(),
                 tools: state.options.tool_specs.clone(),
-                options: provider_options(state),
+                options: request_options.clone(),
             }
             let sa = stream_attempt(req, watcher, source, { ev => on_event(ev) })
             if sa.failure is .None && sa.result is .Some(res) {
@@ -321,7 +349,10 @@ pub fn run_turn(move state: AgentState, user_text: str, on_event: AgentEvent -> 
         state.total_usage = new_total
         on_event(AgentEvent.Usage { usage: usage.clone(), context_tokens: context_tokens, source: "main" })
 
-        let calls = assistant_msg.tool_calls()
+        let calls = Vec.new<bloodharness.types.ToolCall>()
+        for original in assistant_msg.tool_calls() {
+            calls.push(resolve_search(original, state.options.enabled_tools))
+        }
         for c in calls {
             on_event(AgentEvent.ToolCall { id: c.id.clone(), name: c.name.clone(), arguments: c.arguments.clone() })
         }
@@ -449,7 +480,20 @@ pub fn run_turn(move state: AgentState, user_text: str, on_event: AgentEvent -> 
                         },
                     }
                     if allowed {
-                        let out = if c.name == "subagent" {
+                        let out = if state.options.sandbox {
+                            let args = parse_args(c) ?? std.json.Value.Null
+                            if c.name == "bash" {
+                                bloodharness.tools.run_shell(arg_str(args, "command") ?? "", arg_u64(args, "timeout"), cwd, true)
+                            } else { bloodharness.tools.ToolCallOutcome.err("sandbox only permits isolated bash") }
+                        } else if bloodharness.mcp.is_tool_name(c.name) {
+                            bloodharness.mcp.execute_live(c.name, parse_args(c) ?? std.json.Value.Null, cwd, mut pool)
+                        } else if c.name == "batch" {
+                            batch(state.options, c, mode)
+                        } else if c.name == "tool_search" {
+                            search_tools(c, state.options.enabled_tools)
+                        } else if state.checkpoint.active && (c.name == "write" || c.name == "edit") {
+                            checkpoint_change(mut state, c, cwd)
+                        } else if c.name == "subagent" {
                             run_subagent_call(mut state, c, cwd, approve, on_event)
                         } else {
                             bloodharness.tools.execute_with_custom(c, cwd, false, custom_tools)
@@ -471,7 +515,11 @@ pub fn run_turn(move state: AgentState, user_text: str, on_event: AgentEvent -> 
         let bytes = (room / 3) * 4
         let remaining = results.len()
         for r in results {
-            let shown = bloodharness.context.bound_result(r.content, bytes / remaining)
+            let input = calls.get_view(n - remaining)
+            let body = if input is .Some(call) && !r.is_error && r.name == "read" {
+                remembered(state.messages, call, r.content)
+            } else { r.content.clone() }
+            let shown = bloodharness.context.bound_result(body, bytes / remaining)
             bytes -= shown.len()
             remaining -= 1
             blocks.push(bloodharness.types.Block.tool_result(r.call_id, r.name, shown, r.is_error))
@@ -964,7 +1012,14 @@ fn run_subagent_call(mut state: AgentState, call: bloodharness.types.ToolCall, c
     } else {
         bloodharness.config.context_window_for(bloodharness.types.provider_name(child_provider), child_model)
     }
+    let child_budget = state.options.token_budget
+    if child_budget > 0 {
+        let spent = state.total_usage.total_tokens()
+        if spent >= child_budget { return bloodharness.tools.ToolCallOutcome.err("session token budget exhausted") }
+        child_budget -= spent
+    }
     let child_opts = AgentOptions {
+        token_budget: child_budget, sandbox: state.options.sandbox,
         cwd: state.options.cwd.clone(),
         max_turns: if agent.steps > 0 { agent.steps } else { state.options.max_turns },
         yolo: state.options.yolo,
@@ -1058,4 +1113,110 @@ fn push_unique(mut v: Vec<str>, item: str) {
     if !found {
         v.push(item.clone())
     }
+}
+
+fn resolve_search(call: bloodharness.types.ToolCall, enabled: Vec<str>) -> bloodharness.types.ToolCall {
+    if call.name == "tool_search" && enabled.contains("tool_search") && parse_args(call) is .Some(args) {
+        let name = arg_str(args, "name") ?? ""
+        if bloodharness.mcp.is_tool_name(name) && args.get_view("arguments") is .Some(input) && input.is_object() {
+            return bloodharness.types.ToolCall { id: call.id.clone(), name: name, arguments: std.json.encode(input) }
+        }
+    }
+    call.clone()
+}
+
+fn search_tools(call: bloodharness.types.ToolCall, enabled: Vec<str>) -> bloodharness.tools.ToolCallOutcome {
+    let .Some(args) = parse_args(call) else { return bloodharness.tools.ToolCallOutcome.err("invalid search") }
+    let .Some(q) = arg_str(args, "query") else { return bloodharness.tools.ToolCallOutcome.err("expected query or MCP name and arguments") }
+    let hits = Vec.new<str>()
+    for e in enabled {
+        if bloodharness.mcp.parse_tool_entry(e) is .Some(spec) {
+            let label = "${spec.name} ${spec.description}"
+            if std.text.lower(label).contains(std.text.lower(q)) {
+                hits.push(std.json.encode(spec))
+                if hits.len() == 5 { break }
+            }
+        }
+    }
+    bloodharness.tools.ToolCallOutcome.ok(std.text.join(hits, "\n"))
+}
+
+fn batch(opts: AgentOptions, call: bloodharness.types.ToolCall, mode: str) -> bloodharness.tools.ToolCallOutcome needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let .Some(args) = parse_args(call) else { return bloodharness.tools.ToolCallOutcome.err("invalid batch") }
+    let items = args.get("calls") ?? std.json.Value.Null
+    if !items.is_array() || items.len() == 0 || items.len() > 12 {
+        return bloodharness.tools.ToolCallOutcome.err("expected 1 to 12 calls")
+    }
+    let lines = Vec.new<str>()
+    let result = bloodharness.tools.ToolCallOutcome.ok("")
+    let i: u64 = 0
+    while i < items.len() {
+        let item = items.at(i) ?? std.json.Value.Null
+        i += 1
+        let name = arg_str(item, "name") ?? ""
+        if name != "read" && name != "grep" && name != "glob" && name != "ls" && name != "repo_map" {
+            return bloodharness.tools.ToolCallOutcome.err("batch only supports inspection tools")
+        }
+        let input = item.get("arguments") ?? std.json.Value.Null
+        let sub = bloodharness.types.ToolCall { id: "${call.id}_${i}", name: name.clone(), arguments: std.json.encode(input) }
+        if validation_error(sub, opts.custom_tools, opts.enabled_tools, opts.subagent_depth) is .Some(msg) {
+            return bloodharness.tools.ToolCallOutcome.err(msg)
+        }
+        let decision = bloodharness.tools.evaluate_permission(mode, opts.permission_rules, sub, opts.cwd, false)
+        if !(decision.action is .Allow) { return bloodharness.tools.ToolCallOutcome.err("batch item ${i} denied or requires approval") }
+        let pre = bloodharness.hooks.run_before_tool(opts.hooks, name, sub.arguments, opts.cwd)
+        if pre.blocked { return bloodharness.tools.ToolCallOutcome.err(pre.message) }
+        let raw = bloodharness.tools.execute(sub, opts.cwd, true)
+        let out = apply_after_hooks(opts.hooks, sub, raw, opts.cwd)
+        for file in out.read_files { push_unique(mut result.read_files, file) }
+        let filter = arg_str(item, "contains") ?? ""
+        let text = out.content.clone()
+        if out.is_error { result.is_error = true }
+        if !out.is_error && !filter.is_empty() {
+            let selected = Vec.new<str>()
+            for line in text.lines() { if line.contains(filter) { selected.push(line.clone()) } }
+            text = std.text.join(selected, "\n")
+        }
+        let shown = bloodharness.context.bound_result(text, 49152 / items.len())
+        lines.push("[${i} ${name}]\n${shown}")
+    }
+    result.content = std.text.join(lines, "\n")
+    result
+}
+
+// Recheck disk on every read. Only refer to exact results still present in this branch.
+pub fn remembered(ms: Vec<bloodharness.types.Message>, call: bloodharness.types.ToolCall, text: str) -> str {
+    if call.name == "read" && text.len() > 512 {
+        let i = ms.len()
+        while i > 1 {
+            i -= 1
+            if ms[i].role != .Tool { continue }
+            for b in ms[i].content {
+                if b is .ToolResult { name, content, call_id, is_error } && name == "read" && !is_error && content == text {
+                    for prior in ms[i-1].tool_calls() {
+                        if prior.id == call_id && prior.arguments == call.arguments {
+                            return "[Unchanged read. Reuse result ${call_id}.]"
+                        }
+                    }
+                }
+            }
+        }
+    }
+    text.clone()
+}
+
+fn checkpoint_change(mut state: AgentState, call: bloodharness.types.ToolCall, cwd: str) -> bloodharness.tools.ToolCallOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let args = parse_args(call) ?? std.json.Value.Null
+    let rel = arg_str(args, "path") ?? ""
+    if rel.is_empty() || rel.starts_with("/") || rel.contains("\\") || rel.contains(":") || rel.split("/").contains("..") {
+        return bloodharness.tools.ToolCallOutcome.err("checkpoint requires a project-relative path")
+    }
+    let path = std.path.normalize(std.path.join(cwd, rel))
+    if call.name == "write" && (arg_str(args, "content") ?? "").len() > 2097152 {
+        return bloodharness.tools.ToolCallOutcome.err("checkpoint file too large")
+    }
+    if bloodharness.checkpoint.prepare(mut state.checkpoint, path) is .Some(e) { return bloodharness.tools.ToolCallOutcome.err(e) }
+    let out = bloodharness.tools.execute(call, cwd, false)
+    if !out.is_error { bloodharness.checkpoint.record(mut state.checkpoint, path) }
+    out
 }

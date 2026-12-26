@@ -199,11 +199,7 @@ patterns where they help.
 
 ### MCP
 
-- **A fresh server is spawned per tool call.** `tools.execute` only has `Fs/Process/Env`
-  needs and no persistent client handle, so each `mcp__...` call runs initialize →
-  initialized → tools/list → tools/call → close. Stateful MCP servers do not retain session
-  state across calls, and each call pays server startup; on the 2 GB device this keeps at
-  most one child alive at a time. The transport seam is an exchange closure
+- **The agent owns a pool of live stdio children.** Discovery and standalone calls use temporary connections. A failed exchange evicts the connection. The transport seam is an exchange closure
   `(line, read, timeout_ns) -> Result<Option<str>, McpError>`: tests drive `run_session`
   with a fake queue, `connect_and_run` drives a real `IoChild`.
 - **MCP specs/instructions travel through `cfg.tools` as encoded entries**
@@ -263,8 +259,8 @@ patterns where they help.
   (`agent <name> is primary-mode and cannot be launched as a subagent`).
 - `subagent` is auto-enabled by default (the fifth default tool), because built-in `general`
   and `explore` always exist. `all_tools()` stays 7 and `is_builtin("subagent")` is true.
-- Subagent runs are synchronous (one tool result with final text + usage summary), not
-  background; child events are suppressed. The child gets a fresh in-memory session, the
+- The model-facing subagent tool is synchronous. See [workbench](workbench.md) for
+  parallel background workers. Model-facing child events are suppressed. The child gets a fresh in-memory session, the
   parent provider, the agent's model/provider override, `steps` as max turns, filtered tools,
   inherited hooks/custom tools/agents, and depth+1. Depth limit is enforced both by removing
   `subagent` from child tools and by an explicit `subagent depth limit reached (1)` error.

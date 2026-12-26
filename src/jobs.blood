@@ -1,0 +1,124 @@
+// Session-owned inspection workers. Each worker gets a fresh model history and
+// writes to a private file so a slow reader cannot fill an output pipe.
+namespace bloodharness.jobs
+
+pub linear struct Job {
+    id: str,
+    dir: str,
+    budget: u64,
+    child: std.sys.IoChild,
+}
+
+pub fn launch(mut jobs: Vec<Job>, opts: bloodharness.agent.AgentOptions, prompt: str, budget: u64) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Clock } {
+    if !(std.os.target() is .Linux) || opts.sandbox { return "workers require Linux outside --sandbox" }
+    if jobs.len() >= 6 { return "collect or cancel existing jobs first (6 slots)" }
+    let id = bloodharness.session.new_entry_id()
+    let base = bloodharness.config.paths().data_dir
+    let dir = std.path.join(base, "job-${id}")
+    try {
+        std.sys.Fs.make_dir_all(base)?
+        std.sys.Fs.create_dir_mode(dir, 448)?
+    } catch { std.sys.IoError { kind, .. } => return kind.message() }
+    let provider = bloodharness.types.provider_name(opts.provider)
+    let argv: Vec<str> = ["/proc/self/exe", "--mode", "verify", "--readonly", "--no-hooks", "--no-skills", "--no-mcp", "--no-commands",
+        "--provider", provider, "--model", opts.model.clone(), "--cwd", opts.cwd.clone(), "--token-budget", "${budget}", "--max-turns", "${opts.max_turns}"]
+    if !opts.base_url.is_empty() { argv.push("--base-url"); argv.push(opts.base_url.clone()) }
+    if !opts.reasoning_effort.is_empty() { argv.push("--reasoning"); argv.push(opts.reasoning_effort.clone()) }
+    argv.push("exec")
+    argv.push("Investigate this task independently using inspection tools. Report findings and evidence.\n${prompt}")
+    argv.push("--json")
+    let cmd = std.sys.argv_command(argv)
+    let io = std.sys.SpawnOptions.piped()
+    io.stdin = .Null
+    io.stdout = .File { path: std.path.join(dir, "events") }
+    io.stderr = .File { path: std.path.join(dir, "errors") }
+    io.own_group = true
+    let child = try { std.sys.spawn_io(cmd, io)? } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Fs.remove_tree(dir) ?? ()
+            return "launch failed: ${kind.message()}"
+        },
+    }
+    jobs.push_linear(Job { id: id.clone(), dir: dir, budget: budget, child: child })
+    "started ${id} · budget ${budget}"
+}
+
+fn report(dir: str, mut total: bloodharness.types.Usage) -> str needs { std.sys.Fs } {
+    let body = try { std.sys.Fs.read_text(std.path.join(dir, "events"))? } catch {
+        std.sys.IoError { .. } => "", std.Malformed { .. } => "",
+    }
+    let text = ""
+    for line in body.lines() {
+        let v = try { std.json.Value.parse(line)? } catch { std.json.Bad { .. } => continue }
+        let kind = v.get("type") ?? std.json.Value.Null
+        let tag = kind.as_str() ?? ""
+        if tag == "usage" {
+            let u = bloodharness.types.Usage {}
+            if v.get_view("input") is .Some(x) { u.input = x.as_u64() ?? 0 }
+            if v.get_view("output") is .Some(x) { u.output = x.as_u64() ?? 0 }
+            if v.get_view("cache_read") is .Some(x) { u.cache_read = x.as_u64() ?? 0 }
+            if v.get_view("cache_write") is .Some(x) { u.cache_write = x.as_u64() ?? 0 }
+            if v.get_view("total") is .Some(x) { u.total = x.as_u64() ?? 0 }
+            total = bloodharness.types.Usage.add(total, u)
+        } else if tag == "text_delta" && v.get_view("text") is .Some(chunk) {
+            text.push(chunk.as_str() ?? "")
+        }
+    }
+    let errors = try { std.sys.Fs.read_text(std.path.join(dir, "errors"))? } catch {
+        std.sys.IoError { .. } => "", std.Malformed { .. } => "",
+    }
+    bloodharness.context.bound_result("${text}\n${errors}", 16384)
+}
+
+pub fn command(mut jobs: Vec<Job>, mut state: bloodharness.agent.AgentState, name: str, args: str) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Clock } {
+    let lines = Vec.new<str>()
+    if name == "parallel" || name == "bg" {
+        let pos = args.find(" ") ?? 0
+        let budget = std.text.parse_u64(args[..pos]) ?? 0
+        if pos == 0 || budget == 0 { return "usage: /bg TOKENS prompt or /parallel TOTAL task | task" }
+        let tasks = args[pos..].clone().split(" | ")
+        if (name == "bg" && tasks.len() != 1) || (name == "parallel" && tasks.len() < 2) || tasks.len() + jobs.len() > 6 || budget < tasks.len() {
+            return "expected one background task or 2-6 parallel tasks with a shared budget"
+        }
+        for task in tasks { if task.trim().is_empty() { return "empty task" } }
+        for task in tasks {
+            lines.push(launch(mut jobs, state.options, task.trim(), budget / tasks.len()))
+        }
+        return std.text.join(lines, "\n")
+    }
+    let i: u64 = 0
+    while i < jobs.len() {
+        let id = jobs[i].id.clone()
+        if name != "jobs" && id != args { i += 1; continue }
+        let done = jobs[i].child.try_wait() ?? .None
+        if name == "jobs" || (done is .None && name != "cancel") {
+            let label = if done is .Some(_) { "finished" } else { "running" }
+            lines.push("${id} · ${label} · budget ${jobs[i].budget}")
+            i += 1
+            continue
+        }
+        let job = try { jobs.swap_remove(i)? } catch { std.NotFound { .. } => return "job not found" }
+        let Job { child, dir, .. } = move job
+        let status = if name == "cancel" {
+            std.sys.IoChild.abort(move child)
+            "cancelled"
+        } else {
+            let exit = std.sys.IoChild.close_exit(move child) ?? std.sys.Exit.Unknown
+            if exit is .Code { code } && code == 0 { "complete" } else { "failed" }
+        }
+        let usage = bloodharness.types.Usage {}
+        let result = report(dir, mut usage)
+        state.total_usage = bloodharness.types.Usage.add(state.total_usage, usage)
+        std.sys.Fs.remove_tree(dir) ?? ()
+        return "${id} · ${status} · ${usage.total} tokens\n${result}"
+    }
+    if lines.is_empty() { "no matching jobs" } else { std.text.join(lines, "\n") }
+}
+
+pub fn shutdown(move jobs: Vec<Job>) needs { std.sys.Process, std.sys.Fs } {
+    jobs.drain_with({ (move job: Job) -> () => {
+        let Job { child, dir, .. } = move job
+        std.sys.IoChild.abort(move child)
+        std.sys.Fs.remove_tree(dir) ?? ()
+    } })
+}

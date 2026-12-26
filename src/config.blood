@@ -40,6 +40,11 @@ pub struct Paths {
 }
 
 pub struct CliArgs {
+    pub workflow: str = "",
+    pub token_budget: u64 = 0,
+    pub sandbox: bool = false,
+    pub tui: bool = false,
+    pub plugins: Vec<str> = [],
     pub command: Command,
     pub provider: Option<str>,
     pub model: Option<str>,
@@ -108,6 +113,11 @@ pub fn FileConfig.empty() -> FileConfig {
 }
 
 pub struct Config {
+    pub workflow: str = "",
+    pub token_budget: u64 = 0,
+    pub sandbox: bool = false,
+    pub tui: bool = false,
+    pub plugins: Vec<str> = [],
     pub provider: str,
     pub model: str,
     pub cwd: str,
@@ -266,7 +276,12 @@ pub fn parse_args(args: [str]) -> CliArgs {
             }
             continue
         }
-        if a == "--provider" || a == "--model" || a == "--cwd" || a == "--base-url" || a == "--theme" || a == "--session" || a == "--fork" || a == "--tools" || a == "--max-turns" || a == "--reasoning" || a == "--permission" {
+        if a == "--sandbox" || a == "--tui" {
+            if a == "--sandbox" { cli.sandbox = true } else { cli.tui = true }
+            i += 1
+            continue
+        }
+        if a == "--mode" || a == "--token-budget" || a == "--plugin" || a == "--provider" || a == "--model" || a == "--cwd" || a == "--base-url" || a == "--theme" || a == "--session" || a == "--fork" || a == "--tools" || a == "--max-turns" || a == "--reasoning" || a == "--permission" {
             if i + 1 >= n {
                 cli.command = Command.Invalid { message: "${a} requires a value" }
                 return cli
@@ -280,6 +295,20 @@ pub fn parse_args(args: [str]) -> CliArgs {
                 cli.cwd = .Some(v)
             } else if a == "--base-url" {
                 cli.base_url = .Some(v)
+            } else if a == "--mode" {
+                if v != "plan" && v != "build" && v != "verify" {
+                    cli.command = Command.Invalid { message: "expected plan, build or verify" }
+                    return cli
+                }
+                cli.workflow = v.clone()
+            } else if a == "--plugin" {
+                cli.plugins.push(v.clone())
+            } else if a == "--token-budget" {
+                cli.token_budget = std.text.parse_u64(v) ?? 0
+                if cli.token_budget == 0 {
+                    cli.command = Command.Invalid { message: "positive token budget required" }
+                    return cli
+                }
             } else if a == "--theme" {
                 cli.theme = .Some(v)
             } else if a == "--session" {
@@ -655,6 +684,7 @@ pub fn resolve(cli: CliArgs, file: FileConfig, p: Paths, cwd: str) -> Config {
         mcp.enabled = false
     }
     let cfg = Config {
+        workflow: cli.workflow.clone(), token_budget: cli.token_budget, sandbox: cli.sandbox, tui: cli.tui, plugins: cli.plugins.clone(),
         provider: provider,
         model: model,
         cwd: cwd.clone(),
@@ -686,6 +716,35 @@ pub fn resolve(cli: CliArgs, file: FileConfig, p: Paths, cwd: str) -> Config {
         hooks: hooks,
         custom_tools: custom_tools,
         agents: agents,
+    }
+    if cfg.workflow == "plan" || cfg.workflow == "verify" {
+        cfg.no_skills = true
+        cfg.custom_tools = bloodharness.tools.CustomToolsConfig.empty()
+        cfg.tools = ["read", "grep", "glob", "ls", "batch", "repo_map"]
+        cfg.mcp.enabled = false
+        cfg.hooks = bloodharness.hooks.HooksConfig.empty()
+        cfg.no_hooks = true
+        cfg.no_commands = true
+        cfg.permission = "readonly"
+        cfg.readonly = true
+        cfg.yolo = false
+    }
+    if cfg.sandbox {
+        if cfg.workflow == "plan" || cfg.workflow == "verify" || cfg.cwd == "/" || !(bloodharness.platform.host_os() is .Linux) {
+            cfg.command = Command.Invalid { message: "--sandbox requires Linux, a project directory and build mode" }
+            return cfg
+        }
+        if !cfg.tools.contains("bash") {
+            cfg.command = Command.Invalid { message: "sandbox requires the bash tool" }
+            return cfg
+        }
+        cfg.tools = ["bash"]
+        cfg.custom_tools = bloodharness.tools.CustomToolsConfig.empty()
+        cfg.no_skills = true
+        cfg.no_hooks = true
+        cfg.no_commands = true
+        cfg.hooks = bloodharness.hooks.HooksConfig.empty()
+        cfg.mcp.enabled = false
     }
     validate(mut cfg)
     cfg
@@ -774,11 +833,16 @@ pub fn help_text() -> str {
     out.push("  --provider <openai|anthropic|openai-codex>")
     out.push("  --model <id>              model id (default per provider)")
     out.push("  --cwd <dir>               working directory (default: current)")
+    out.push("  --mode plan|build|verify  restrict planning and review to inspection tools")
+    out.push("  --token-budget N          stop before another request once usage reaches N")
+    out.push("  --tui                     full-screen terminal workspace")
+    out.push("  --sandbox                 Linux bubblewrap isolation for shell tools")
+    out.push("  --plugin manifest.json    load a trusted local plugin (repeatable)")
     out.push("  --max-turns <n>           max model requests per prompt (default 50)")
     out.push("  --permission <mode>       ask | auto | readonly | full (default: ask interactive, auto headless)")
     out.push("  --yolo                    alias for --permission full")
     out.push("  --readonly                alias for --permission readonly")
-    out.push("  --tools <list>            add opt-in tools: grep,glob,ls (or all)")
+    out.push("  --tools <list>            add opt-in tools: grep,glob,ls,batch,repo_map,tool_search")
     out.push("  --no-context-files        skip AGENTS.md project context")
     out.push("  --no-mcp                  disable MCP servers for this run")
     out.push("  --no-skills               disable skills discovery and the skill tool")

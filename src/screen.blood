@@ -1,0 +1,26 @@
+// Alternate terminal buffer with a scrolling transcript and pinned command area.
+namespace bloodharness.screen
+
+pub const EXIT: str = "\x1b[r\x1b[0m\x1b[?1049l"
+pub const CLEAR: str = "\x1b[2J\x1b[3;1H"
+
+pub fn height() -> u64 needs { std.sys.Fs, std.sys.Tty } {
+    let tty = try { std.sys.Fs.open("/dev/tty", .Read)? } catch { std.sys.IoError { .. } => return 24 }
+    let rows =
+        try { std.sys.Tty.winsize(tty)?.rows.to_u64() } catch { std.sys.IoError { .. } => 24 }
+    std.sys.Fs.close(move tty) ?? ()
+    if rows == 0 { 24 } else { rows }
+}
+
+pub fn start(rows: u64) -> str {
+    "\x1b[?1049h\x1b[2J\x1b[3;${rows - 3}r\x1b[3;1H"
+}
+
+pub fn panel(s: bloodharness.agent.AgentState, rows: u64, jobs: u64, workflow: str) -> str {
+    let n = bloodharness.stats.estimate_request(s.options.system_prompt, s.options.tool_specs, s.messages)
+    let mode = if workflow.is_empty() { "build" } else { workflow.clone() }
+    let title = " BLOOD  /  ${mode}  /  ${s.options.model}  /  ${s.options.permission} "
+    let info = " ctx ~${n}/${s.options.context_window}   cached ${s.total_usage.cache_read}   jobs ${jobs} "
+    let keys = " /help   /map   /jobs   /compact   /clear   /quit"
+    "\x1b7\x1b[?7l\x1b[H\x1b[48;5;88;97;1m\x1b[2K${title}\x1b[0m\x1b[2;1H\x1b[2K\x1b[2m${keys}\x1b[0m\x1b[${rows-2};1H\x1b[48;5;235;97m\x1b[2K${info}\x1b[0m\x1b[${rows-1};1H\x1b[J\x1b[?7h\x1b[91;1m > \x1b[0m"
+}

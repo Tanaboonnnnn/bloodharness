@@ -1214,3 +1214,68 @@ test "intra-turn compaction retains the task and latest pair and charges summary
         assert next.total_usage.total == 105
     }
 }
+
+test "batch filters inspection results and rejects writes" {
+    for name in ["read", "write"] {
+        let replies = Vec.new<bloodharness.provider.StubReply>()
+        let args = "{\"calls\":[{\"name\":\"${name}\",\"arguments\":{\"path\":\"a\"},\"contains\":\"alpha\"}]}"
+        replies.push(bloodharness.provider.StubReply.tool_call("b", "batch", args))
+        replies.push(bloodharness.provider.StubReply.text("done"))
+        provide { ScriptedProvider(replies, ""), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks } {
+            std.sys.Fs.make_dir_all("/work")?
+            std.sys.Fs.write_atomic("/work/a", std.bytes.of_str("alpha\nbeta\n"))?
+            let o = options()
+            o.enabled_tools.push("batch")
+            let events = Vec.new<bloodharness.agent.AgentEvent>()
+            let _ = bloodharness.agent.run_turn(mem_state(o), "inspect", { ev => events.push(ev.clone()) }, { _c => bloodharness.agent.Approval.Allow })
+            let r = first_tool_result(events) ?? ("", false)
+            if name == "read" {
+                assert !r.1 && r.0.contains("alpha") && !r.0.contains("beta")
+            } else {
+                assert r.1 && r.0.contains("inspection")
+            }
+        }
+    }
+}
+
+test "memory refers only to visible exact read results" {
+    let args = "{\"path\":\"a\"}"
+    let body = std.text.repeat("a", 700)
+    let ms = Vec.new<bloodharness.types.Message>()
+    let c = tc("new", "read", args)
+    assert bloodharness.agent.remembered(ms, c, body) == body
+    ms.push(bloodharness.types.Message.assistant([bloodharness.types.Block.tool_call("old", "read", args)]))
+    ms.push(bloodharness.types.Message.tool([bloodharness.types.Block.tool_result("old", "read", body, false)]))
+    assert bloodharness.agent.remembered(ms, c, body).contains("old")
+    assert bloodharness.agent.remembered(ms, c, "${body}x") == "${body}x"
+}
+
+test "checkpoint refuses conflicting group then restores and removes" {
+    provide { std.sys.MemFs } {
+        let g = bloodharness.checkpoint.Group { active: true }
+        std.sys.Fs.write_atomic("/a", std.bytes.of_str("old"))?
+        for path in ["/a", "/b"] {
+            assert bloodharness.checkpoint.prepare(mut g, path) is .None
+            std.sys.Fs.write_atomic(path, std.bytes.of_str("new"))?
+            bloodharness.checkpoint.record(mut g, path)
+        }
+        std.sys.Fs.write_atomic("/a", std.bytes.of_str("user"))?
+        assert bloodharness.checkpoint.rollback(mut g).contains("refused")
+        assert std.sys.Fs.read_text("/b")? == "new"
+        std.sys.Fs.write_atomic("/a", std.bytes.of_str("new"))?
+        assert bloodharness.checkpoint.rollback(mut g).contains("restored")
+        assert std.sys.Fs.read_text("/a")? == "old"
+        assert bloodharness.checkpoint.prepare(mut g, "/b") is .None
+        assert g.files[0].before is .None
+    }
+}
+
+test "tiny budget stops before the first request" {
+    provide { ScriptedProvider([], ""), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks } {
+        let o = options()
+        o.token_budget = 1
+        let events = Vec.new<bloodharness.agent.AgentEvent>()
+        let st = bloodharness.agent.run_turn(mem_state(o), "a long enough request", { ev => events.push(ev.clone()) }, { _c => bloodharness.agent.Approval.Deny })
+        assert st.turn == 0 && has_done(events, .Error)
+    }
+}

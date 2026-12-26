@@ -730,8 +730,12 @@ pub fn call_tool(exchange: (str, bool, u64) -> Result<Option<str>, McpError>, mu
 
 pub fn run_session(exchange: (str, bool, u64) -> Result<Option<str>, McpError>, server_name: str, server_norm: str, timeouts: McpTimeouts, mode: SessionMode) -> Result<SessionResult, McpError> {
     let client = Client.new(server_name)
-    let init = initialize(exchange, mut client, timeouts.startup_ms * 1_000_000)?
-    let tools = list_tools(exchange, mut client, server_name, server_norm, timeouts.catalog_ms * 1_000_000)?
+    resume_session(exchange, server_name, server_norm, timeouts, mode, mut client, .None)
+}
+
+fn resume_session(exchange: (str, bool, u64) -> Result<Option<str>, McpError>, server_name: str, server_norm: str, timeouts: McpTimeouts, mode: SessionMode, mut client: Client, previous: Option<SessionResult>) -> Result<SessionResult, McpError> {
+    let init = if previous is .Some(prev) { prev.init.clone() } else { initialize(exchange, mut client, timeouts.startup_ms * 1_000_000)? }
+    let tools = if previous is .Some(prev) { prev.tools.clone() } else { list_tools(exchange, mut client, server_name, server_norm, timeouts.catalog_ms * 1_000_000)? }
     let call: Option<ToolCallResult> = .None
     match mode {
         .ListTools => (),
@@ -855,7 +859,30 @@ fn close_child(move child: std.sys.IoChild) -> () needs { std.sys.Process } {
     std.sys.IoChild.abort(move child)
 }
 
+pub linear struct Connection {
+    key: str,
+    child: std.sys.IoChild,
+    client: Client,
+    previous: SessionResult,
+    buf: std.bytes.Bytes,
+    pending: std.VecDeque<str>,
+}
+
+pub fn shutdown(move pool: Vec<Connection>) needs { std.sys.Process } {
+    pool.drain_with({ (move conn: Connection) -> () => {
+        let Connection { child, .. } = move conn
+        close_child(move child)
+    } })
+}
+
 pub fn connect_and_run(server: McpServerConfig, server_norm: str, timeouts: McpTimeouts, mode: SessionMode, fallback_cwd: str) -> Result<SessionResult, McpError> needs { std.sys.Process, std.sys.Env } {
+    let pool = Vec.new_linear<Connection>()
+    let result = pooled(server, server_norm, timeouts, mode, fallback_cwd, mut pool)
+    shutdown(move pool)
+    result
+}
+
+fn pooled(server: McpServerConfig, server_norm: str, timeouts: McpTimeouts, mode: SessionMode, fallback_cwd: str, mut pool: Vec<Connection>) -> Result<SessionResult, McpError> needs { std.sys.Process, std.sys.Env } {
     if server.command.is_empty() {
         return .Err(McpError.Config { message: "server ${server.name} has no command" })
     }
@@ -872,17 +899,27 @@ pub fn connect_and_run(server: McpServerConfig, server_norm: str, timeouts: McpT
     if !std.sys.allows_native_spawn() {
         return .Err(McpError.Spawn { message: "native process spawn is not available" })
     }
-    let budget_ms = timeouts.startup_ms + timeouts.catalog_ms + timeouts.exec_ms + 5_000
-    std.sys.timeout(mut cmd, budget_ms * 1_000_000)
-    let spawned: Option<std.sys.IoChild> = try { .Some(std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?) } catch {
+    let parts: Vec<str> = [server_norm.clone(), server.cwd.clone(), fallback_cwd.clone(), std.json.encode(server.command), std.json.encode(cmd.env)]
+    let key = std.json.encode(parts)
+    let i: u64 = 0
+    while i < pool.len() {
+        if pool[i].key == key {
+            let old = try { pool.swap_remove(i)? } catch { std.NotFound { .. } => return .Err(McpError.Protocol { message: "connection missing" }) }
+            let Connection { child, client, previous, buf, pending, .. } = move old
+            return exchange_live(server, server_norm, timeouts, mode, mut pool, key, move child, move client, .Some(previous), move buf, move pending)
+        }
+        i += 1
+    }
+    let opts = std.sys.SpawnOptions.piped()
+    opts.stderr = .Null
+    let child = try { std.sys.spawn_io(cmd, opts)? } catch {
         std.sys.IoError { kind, .. } => return .Err(McpError.Spawn { message: kind.message() }),
     }
-    let .Some(child) = spawned else {
-        return .Err(McpError.Spawn { message: "could not spawn server" })
-    }
-    let buf = std.bytes.Bytes.new()
-    let pending = std.VecDeque.new<str>()
-    let result = run_session({ (line: str, read: bool, timeout_ns: u64) -> Result<Option<str>, McpError> => {
+    exchange_live(server, server_norm, timeouts, mode, mut pool, key, move child, Client.new(server.name), .None, std.bytes.Bytes.new(), std.VecDeque.new<str>())
+}
+
+fn exchange_live(server: McpServerConfig, server_norm: str, timeouts: McpTimeouts, mode: SessionMode, mut pool: Vec<Connection>, key: str, move child: std.sys.IoChild, move client: Client, previous: Option<SessionResult>, move buf: std.bytes.Bytes, move pending: std.VecDeque<str>) -> Result<SessionResult, McpError> needs { std.sys.Process } {
+    let result = resume_session({ (line: str, read: bool, timeout_ns: u64) -> Result<Option<str>, McpError> => {
         if !line.is_empty() {
             let payload = "${line}\n"
             try { std.sys.IoChild.write_all(mut child, std.bytes.of_str(payload))? } catch {
@@ -930,12 +967,12 @@ pub fn connect_and_run(server: McpServerConfig, server_norm: str, timeouts: McpT
             }
         }
         .Ok(got)
-    } }, server.name, server_norm, timeouts, mode)
-    let failed = result is .Err(_)
-    if failed {
-        std.sys.IoChild.abort(move child)
+    } }, server.name, server_norm, timeouts, mode, mut client, previous)
+    if result is .Ok(session) {
+        let saved = SessionResult { init: session.init.clone(), tools: session.tools.clone(), call: .None }
+        pool.push_linear(Connection { key: key.clone(), child: child, client: client, previous: saved, buf: buf, pending: pending })
     } else {
-        close_child(move child)
+        std.sys.IoChild.abort(move child)
     }
     result
 }
@@ -1030,6 +1067,13 @@ fn cli_disables_mcp() -> bool needs { std.sys.Env } {
 }
 
 pub fn execute_tool(blood_name: str, args: std.json.Value, cwd: str) -> bloodharness.tools.ToolCallOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let pool = Vec.new_linear<Connection>()
+    let out = execute_live(blood_name, args, cwd, mut pool)
+    shutdown(move pool)
+    out
+}
+
+pub fn execute_live(blood_name: str, args: std.json.Value, cwd: str, mut pool: Vec<Connection>) -> bloodharness.tools.ToolCallOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
     if cli_disables_mcp() {
         return bloodharness.tools.ToolCallOutcome.err("MCP is disabled")
     }
@@ -1053,7 +1097,7 @@ pub fn execute_tool(blood_name: str, args: std.json.Value, cwd: str) -> bloodhar
     }
     let timeouts = McpConfig.effective_timeouts(cfg, server)
     let mode = SessionMode.CallTool { blood_name: blood_name.clone(), arguments: args.clone() }
-    let result = connect_and_run(server, server_norm, timeouts, mode, cwd)
+    let result = pooled(server, server_norm, timeouts, mode, cwd, mut pool)
     match result {
         .Ok(session) => {
             if session.call is .Some(call) {

@@ -235,7 +235,7 @@ fn effective_tools(cfg: bloodharness.config.Config, tools: Vec<str>) -> Vec<str>
             out.push("skill")
         }
     }
-    if !contains_str(out, "subagent") {
+    if !cfg.sandbox && cfg.workflow != "plan" && cfg.workflow != "verify" && !contains_str(out, "subagent") {
         out.push("subagent")
     }
     out
@@ -245,7 +245,16 @@ fn system_prompt_for(cfg: bloodharness.config.Config, model: str, provider: str,
     let context = bloodharness.prompt.load_project_context(cfg.cwd, cfg.no_context_files)
     let catalog = skill_catalog(cfg)
     let agents = bloodharness.agents.discover_with(cfg.cwd, cfg.agents.agents)
-    bloodharness.prompt.build_with_agents(model, provider, cfg.cwd, tools, context, catalog, agents)
+    let prompt = bloodharness.prompt.build_with_agents(model, provider, cfg.cwd, tools, context, catalog, agents)
+    apply_workflow(cfg, mut prompt)
+    prompt
+}
+
+pub fn apply_workflow(cfg: bloodharness.config.Config, mut system_prompt: str) {
+    if cfg.sandbox { system_prompt.push("\nUse bash only. The project is mounted at /work. Network and host home are unavailable.") }
+    if cfg.workflow == "plan" { system_prompt.push("\nPlan mode. Inspect only. Return steps, risks and tests. Do not implement.") }
+    if cfg.workflow == "verify" { system_prompt.push("\nVerify mode. Inspect code and evidence. Report findings with paths and lines, distinguish untested assumptions.") }
+    if cfg.workflow == "build" { system_prompt.push("\nBuild mode. Implement the task, test it and report the result.") }
 }
 
 // System prompt + tool specs are built once at startup and kept in AgentOptions (prefix
@@ -256,10 +265,12 @@ pub fn build_options(cfg: bloodharness.config.Config, session_id: str) -> bloodh
     let catalog = skill_catalog(cfg)
     let agents = bloodharness.agents.discover_with(cfg.cwd, cfg.agents.agents)
     let system_prompt = bloodharness.prompt.build_with_agents(cfg.model, cfg.provider, cfg.cwd, tools, context, catalog, agents)
+    apply_workflow(cfg, mut system_prompt)
     let specs = bloodharness.tools.specs(tools)
     let kind = bloodharness.types.provider_from_name(cfg.provider) ?? .OpenAi
     let insecure = cfg.base_url.starts_with("http://") || cfg.base_url.contains("127.0.0.1") || cfg.base_url.contains("localhost")
     bloodharness.agent.AgentOptions {
+        token_budget: cfg.token_budget, sandbox: cfg.sandbox,
         cwd: cfg.cwd.clone(),
         max_turns: cfg.max_turns,
         yolo: cfg.yolo,
@@ -584,6 +595,13 @@ priv fn approve_tool(mut reader: LineReader, t: bloodharness.theme.Theme, call: 
 fn help_text(custom: Vec<bloodharness.commands.Command>) -> str {
     let lines = Vec.new<str>()
     lines.push("commands:")
+    lines.push("  /map [query]              search repository symbols")
+    lines.push("  /clear                    clear the full-screen transcript")
+    lines.push("  /bg TOKENS prompt         run an inspection worker in the background")
+    lines.push("  /parallel TOTAL a | b     split tokens between inspection workers")
+    lines.push("  /jobs /result ID /cancel ID   list, collect, or stop workers")
+    lines.push("  /checkpoint [discard]     track built-in writes in memory or discard the group")
+    lines.push("  /rollback                 restore tracked files unless changed externally")
     lines.push("  /help                    show this help")
     lines.push("  /model [id]              show or set the model")
     lines.push("  /models [n|refresh]      list models for the provider, refresh, or select one by number")
@@ -983,6 +1001,26 @@ fn handle_slash(move state: bloodharness.agent.AgentState, name: str, args: str,
         } })
         return SlashResult { state: next, quit: false }
     }
+    if name == "map" && !cfg.sandbox {
+        let out = bloodharness.tools.repo_map(cfg.cwd, args)
+        let _ = write_out("${out.content}\n")
+        return SlashResult { state: state, quit: false }
+    }
+    if name == "checkpoint" || name == "rollback" {
+        let msg = if name == "rollback" {
+            bloodharness.checkpoint.rollback(mut state.checkpoint)
+        } else if args == "discard" {
+            state.checkpoint = bloodharness.checkpoint.Group {}
+            "checkpoint discarded"
+        } else if state.checkpoint.active {
+            "checkpoint active, use /rollback or /checkpoint discard"
+        } else {
+            state.checkpoint.active = true
+            "tracking this session's built-in edit/write until rollback, discard or session change"
+        }
+        let _ = write_out("${msg}\n")
+        return SlashResult { state: state, quit: false }
+    }
     if name == "context" {
         let est = bloodharness.stats.estimate_request(state.options.system_prompt, state.options.tool_specs, state.messages)
         let window = state.options.context_window
@@ -1306,7 +1344,7 @@ fn handle_slash(move state: bloodharness.agent.AgentState, name: str, args: str,
     SlashResult { state: state, quit: false }
 }
 
-pub fn run(cfg: bloodharness.config.Config) -> u8 needs { bloodharness.provider.Provider, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Signals, std.tasks.Tasks, http.Client } {
+pub fn run(cfg: bloodharness.config.Config) -> u8 needs { std.sys.Tty, bloodharness.provider.Provider, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Signals, std.tasks.Tasks, http.Client } {
     let t = bloodharness.theme.make(cfg.theme, std.sys.Stdio.is_tty(1), true)
     let reader = LineReader.new()
     let resolved = resolve_session_interactive(cfg, mut reader)
@@ -1322,6 +1360,11 @@ pub fn run(cfg: bloodharness.config.Config) -> u8 needs { bloodharness.provider.
         std.sys.Stdio.eprintln("${bloodharness.theme.error_line(t, start_hook.message)}")
         return 1
     }
+    let full = cfg.tui && std.sys.Stdio.is_tty(1) && std.sys.Stdio.is_tty(0)
+    let rows = if full { bloodharness.screen.height() } else { 24 }
+    if rows < 10 { full = false }
+    if full { let _ = write_out(bloodharness.screen.start(rows)) }
+    defer { if full { let _ = write_out(bloodharness.screen.EXIT) } }
     let width = terminal_width()
     let theme_mode = cfg.theme.clone()
     let show_thinking = cfg.show_thinking
@@ -1330,9 +1373,18 @@ pub fn run(cfg: bloodharness.config.Config) -> u8 needs { bloodharness.provider.
     let running = true
     let exit_code: u8 = 0
     let pending_skill = ""
+    let jobs = Vec.new_linear<bloodharness.jobs.Job>()
+    let pool = Vec.new_linear<bloodharness.mcp.Connection>()
     while running {
-        let boxed = t.enabled
-        if boxed {
+        let boxed = t.enabled && !full
+        if full {
+            let size = bloodharness.screen.height()
+            if size >= 10 && size != rows {
+                rows = size
+                let _ = write_out("\x1b[3;${rows - 3}r\x1b[3;1H")
+            }
+            let _ = write_out(bloodharness.screen.panel(state, rows, jobs.len(), cfg.workflow))
+        } else if boxed {
             let est = bloodharness.stats.estimate_request(state.options.system_prompt, state.options.tool_specs, state.messages)
             let status = bloodharness.theme.context_status(t, est, state.options.context_window, state.messages.len(), state.session.header.id)
             let _ = write_out("${bloodharness.theme.box_top(t, box_w)}\n\n${bloodharness.theme.box_bottom(t, box_w)}\n${status}\n")
@@ -1341,6 +1393,7 @@ pub fn run(cfg: bloodharness.config.Config) -> u8 needs { bloodharness.provider.
             let _ = write_out(bloodharness.theme.prompt_marker(t))
         }
         let input = read_prompt(mut reader)
+        if full { let _ = write_out("\x1b8") }
         match input {
             .Eof => {
                 if boxed {
@@ -1360,6 +1413,8 @@ pub fn run(cfg: bloodharness.config.Config) -> u8 needs { bloodharness.provider.
                     let _ = write_out("\x1b[1A\r\x1b[2K${bloodharness.theme.box_line(t, box_w, text.clone())}\n\r\x1b[2K${bloodharness.theme.box_bottom(t, box_w)}\n\n")
                 }
                 let trimmed = text.trim()
+                if full && trimmed == "/clear" { let _ = write_out(bloodharness.screen.CLEAR); continue }
+                if full { let _ = write_out("\x1b[91m>\x1b[0m ${trimmed}\n") }
                 if trimmed.is_empty() {
                     continue
                 }
@@ -1367,6 +1422,20 @@ pub fn run(cfg: bloodharness.config.Config) -> u8 needs { bloodharness.provider.
                 if is_slash(trimmed) {
                     let name = slash_name(trimmed)
                     let args = slash_args(trimmed)
+                    if name == "bg" || name == "parallel" || name == "jobs" || name == "result" || name == "cancel" {
+                        let msg = bloodharness.jobs.command(mut jobs, mut state, name, args)
+                        let _ = write_out("${msg}\n")
+                        continue
+                    }
+                    let switching = name == "new" || name == "resume" || name == "fork"
+                    if switching && (jobs.len() > 0 || state.checkpoint.active) {
+                        let _ = write_out("collect or cancel jobs and roll back or discard the checkpoint before switching sessions\n")
+                        continue
+                    }
+                    if (name == "mcp" && args.trim() == "reload") || switching {
+                        bloodharness.mcp.shutdown(move pool)
+                        pool = Vec.new_linear<bloodharness.mcp.Connection>()
+                    }
                     let slash = handle_slash(move state, name, args, cfg, t, theme_mode.clone(), show_thinking)
                     state = slash.state
                     if !slash.theme_mode.is_empty() {
@@ -1405,7 +1474,7 @@ pub fn run(cfg: bloodharness.config.Config) -> u8 needs { bloodharness.provider.
                 let at_line_start = false
                 state.turn = 0
                 state.aborted = false
-                state = bloodharness.agent.run_turn(move state, turn_text.clone(), { ev: bloodharness.agent.AgentEvent => {
+                state = bloodharness.agent.run_live(move state, turn_text.clone(), mut pool, { ev: bloodharness.agent.AgentEvent => {
                         match ev {
                             .TurnStart { .. } => (),
                             .TextDelta { text: chunk_text } => {
@@ -1490,5 +1559,7 @@ pub fn run(cfg: bloodharness.config.Config) -> u8 needs { bloodharness.provider.
             },
         }
     }
+    bloodharness.jobs.shutdown(move jobs)
+    bloodharness.mcp.shutdown(move pool)
     exit_code
 }

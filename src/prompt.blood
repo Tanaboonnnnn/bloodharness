@@ -123,6 +123,7 @@ pub fn rules_section(enabled: Vec<str>) -> str {
 }
 
 pub fn mcp_instructions_section(enabled: Vec<str>) -> str {
+    if enabled.contains("tool_search") { return "Use tool_search to discover and invoke MCP tools." }
     let servers = Vec.new<(str, str)>()
     let has_tools = false
     for entry in enabled {
