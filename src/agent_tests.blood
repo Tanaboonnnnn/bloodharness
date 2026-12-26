@@ -1196,3 +1196,21 @@ test "permission auto still runs before_tool hooks" {
         assert !std.sys.Fs.exists(std.path.join(dir, "note.md"))?
     }
 }
+
+test "intra-turn compaction retains the task and latest pair and charges summary" {
+    let reply = bloodharness.provider.StubReply.text("progress").with_usage(bloodharness.types.Usage { input: 90, output: 5, cache_read: 10, total: 105 })
+    provide { bloodharness.provider.StubProvider(reply), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        let st = mem_state(options())
+        st.messages.push(bloodharness.types.Message.user("keep this request"))
+        for id in ["one", "two"] {
+            st.messages.push(bloodharness.types.Message.assistant([bloodharness.types.Block.tool_call(id, "read", "{}")]))
+            st.messages.push(bloodharness.types.Message.tool([bloodharness.types.Block.tool_result(id, "read", long_text(), false)]))
+        }
+        let next = bloodharness.agent.compact(move st, "", { _ev => () })
+        assert next.messages.len() == 3
+        assert next.messages[0].text().contains("keep this request")
+        assert next.messages[1].tool_calls()[0].id == "two"
+        assert next.messages[2].tool_results()[0].call_id == "two"
+        assert next.total_usage.total == 105
+    }
+}

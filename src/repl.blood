@@ -1016,16 +1016,20 @@ fn handle_slash(move state: bloodharness.agent.AgentState, name: str, args: str,
         let base_prompt = bloodharness.prompt.base_prompt_with_agents(state.options.model, pname, cfg.cwd, state.options.enabled_tools, catalog, agents)
         let prompt_tokens = bloodharness.stats.estimate_tokens(base_prompt)
         let tools_tokens = bloodharness.stats.estimate_tokens(std.json.encode(tool_specs))
-        let mcp_tokens = bloodharness.stats.estimate_tokens(std.json.encode(mcp_specs))
+        let mcp_tokens = if mcp_specs.is_empty() { 0 } else { bloodharness.stats.estimate_tokens(std.json.encode(mcp_specs)) }
         let skills_tokens = bloodharness.stats.estimate_tokens(catalog)
-        let overhead = prompt_tokens + tools_tokens + mcp_tokens + skills_tokens
+        let overhead = prompt_tokens + tools_tokens + mcp_tokens
         let lines = Vec.new<str>()
         lines.push("session: ${state.session.header.id}")
         lines.push("model: ${state.options.model} (${pname})")
         lines.push("turns: ${turns}")
         lines.push("tokens: in ${u.input} · out ${u.output} · cache read ${u.cache_read} · cache write ${u.cache_write}")
+        let all_input = u.input + u.cache_read + u.cache_write
+        if all_input > 0 {
+            lines.push("cached input: ${u.cache_read * 100 / all_input}% of ${all_input} tokens (including summaries and subagents)")
+        }
         lines.push("context: ${bloodharness.theme.format_thousands(est)}/${bloodharness.theme.format_thousands(window)} tokens (${pct}%) · ${state.messages.len()} messages")
-        lines.push("overhead: ${overhead} tokens (prompt ${prompt_tokens} · tools ${tools_tokens} · skills ${skills_tokens} · mcp ${mcp_tokens})")
+        lines.push("overhead: ${overhead} tokens (prompt ${prompt_tokens} · tools ${tools_tokens} · mcp ${mcp_tokens} · skills ${skills_tokens} included in prompt)")
         let _ = write_out("${std.text.join(lines, "\n")}\n")
         return SlashResult { state: state, quit: false }
     }
@@ -1439,9 +1443,9 @@ pub fn run(cfg: bloodharness.config.Config) -> u8 needs { bloodharness.provider.
                                 }
                                 at_line_start = true
                             },
-                            .Usage { usage: u, context_tokens: c } => {
-                                last_usage = u.clone()
-                                last_context = c
+                            .Usage { usage: u, context_tokens: c, source } => {
+                                last_usage = bloodharness.types.Usage.add(last_usage, u)
+                                if source == "main" { last_context = c }
                             },
                             .Compaction { tokens_before: b, tokens_after: a, .. } => {
                                 if !at_line_start {

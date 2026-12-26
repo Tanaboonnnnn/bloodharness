@@ -8,8 +8,6 @@ pub const DEFAULT_PROVIDER: str = "openai"
 pub const DEFAULT_MAX_TURNS: u64 = 50
 pub const DEFAULT_MAX_TOKENS: u64 = 8192
 pub const DEFAULT_CONTEXT_WINDOW: u64 = 128_000
-pub const COMPACT_RESERVE_TOKENS: u64 = 16_384
-pub const COMPACT_KEEP_TOKENS: u64 = 20_000
 pub const DEFAULT_THEME: str = "blood"
 
 pub enum Command {

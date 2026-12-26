@@ -3,10 +3,9 @@
 
 namespace bloodharness.context_tests
 
-test "compaction triggers at window minus reserve" {
-    assert !bloodharness.context.should_compact(128000 - 16384, 128000)
-    assert bloodharness.context.should_compact(128000 - 16384 + 1, 128000)
-    assert bloodharness.context.should_compact(1, 16384)
+test "input budget scales with window and output" {
+    assert bloodharness.context.input_limit(128000, 8192, .OpenAi, "") == 117760
+    assert bloodharness.context.input_limit(16384, 8192, .OpenAi, "") == 7168
 }
 
 test "cut index lands on user or plain assistant boundaries" {
@@ -273,4 +272,43 @@ test "compaction message uses the prefix and context window lookup" {
     assert m.text().starts_with(bloodharness.types.COMPACTION_PREFIX)
     assert bloodharness.context.context_window_for("openai", "gpt-5.2") > 0
     assert bloodharness.context.context_window_for("openai", "no-such-model") == 128000
+}
+
+test "budget accounts for thinking and bounds UTF8 tool batches" {
+    assert bloodharness.context.input_limit(32768, 8192, .Anthropic, "max") == 13440
+    assert bloodharness.context.input_limit(32768, 8192, .OpenAi, "") == 22528
+    assert bloodharness.context.input_limit(8192, 8192, .OpenAi, "") == 0
+    let text = std.text.repeat("ไทย", 100)
+    assert bloodharness.context.bound_result(text, 80).len() <= 80
+    assert bloodharness.context.bound_result(text, 0).is_empty()
+    assert bloodharness.context.bound_result("ok", 2) == "ok"
+}
+
+test "single task compacts only completed call result groups" {
+    let ms: Vec<bloodharness.types.Message> = [bloodharness.types.Message.user("task"), call_msg("a"), result_msg("a", false)]
+    assert bloodharness.context.group_cut(ms) == 0
+    ms.push(call_msg("b"))
+    ms.push(result_msg("b", false))
+    assert bloodharness.context.group_cut(ms) == 3
+}
+
+test "local compaction only elides successful observations still in context" {
+    let value = std.text.repeat("a", 5000)
+    let old = Vec.new<bloodharness.types.Message>()
+    old.push(bloodharness.types.Message.user("fix bug"))
+    old.push(call_msg("a"))
+    old.push(bloodharness.types.Message.tool([bloodharness.types.Block.tool_result("a", "read", value, false)]))
+    let recent = Vec.new<bloodharness.types.Message>()
+    recent.push(call_msg("b"))
+    recent.push(result_msg("b", false))
+    assert bloodharness.context.local_summary(old, recent, .None) is .None
+    recent.push(call_msg("c"))
+    recent.push(bloodharness.types.Message.tool([bloodharness.types.Block.tool_result("c", "read", value, false)]))
+    let text = bloodharness.context.local_summary(old, recent, .Some("prior")) ?? ""
+    assert text.contains("fix bug")
+    assert text.contains("prior")
+    assert text.contains("retained tool call c")
+    assert !text.contains(value)
+    old.push(result_msg("err", true))
+    assert bloodharness.context.local_summary(old, recent, .None) is .None
 }

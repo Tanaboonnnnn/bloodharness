@@ -57,7 +57,7 @@ test "compute_with_features splits skills catalog" {
     assert s.skill_count == 2
     assert s.skills_bytes == 37
     assert s.skills_tokens == (s.skills_bytes + 3) / 4
-    assert s.overhead_tokens == s.prompt_tokens + s.tools_tokens + s.mcp_tools_tokens + s.skills_tokens
+    assert s.overhead_tokens == s.prompt_tokens + s.tools_tokens + s.mcp_tools_tokens
     assert bloodharness.stats.format_human(s).contains("skills catalog:")
     let s2 = bloodharness.stats.compute("hello", builtin)
     assert s2.skill_count == 0 && s2.skills_bytes == 0 && s2.skills_tokens == 0

@@ -173,7 +173,7 @@ fn run_openai_stream(mut stream: http.HttpStream, cancel: Option<std.tasks.Cance
     result
 }
 
-fn run_anthropic_stream(mut stream: http.HttpStream, cancel: Option<std.tasks.CancelToken>, on_event: bloodharness.types.StreamEvent -> ()) -> bloodharness.types.ChatResult needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { bloodharness.types.ProviderError } {
+fn run_anthropic_stream(mut stream: http.HttpStream, requested_model: str, cancel: Option<std.tasks.CancelToken>, on_event: bloodharness.types.StreamEvent -> ()) -> bloodharness.types.ChatResult needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { bloodharness.types.ProviderError } {
     let parser = http.SseParser.new()
     let st = bloodharness.wire_anthropic.AnthropicStream.new()
     let emitted_error = false
@@ -219,6 +219,8 @@ fn run_anthropic_stream(mut stream: http.HttpStream, cancel: Option<std.tasks.Ca
             break
         }
     }
+    // Use the requested alias as replay scope, even when the server reports a dated model.
+    st.model = requested_model.clone()
     let result = bloodharness.wire_anthropic.AnthropicStream.finish(st)
     if result.error is .Some(err) && !emitted_error {
         on_event(bloodharness.types.StreamEvent.Error {
@@ -231,7 +233,7 @@ fn run_anthropic_stream(mut stream: http.HttpStream, cancel: Option<std.tasks.Ca
     result
 }
 
-fn run_codex_stream(mut stream: http.HttpStream, cancel: Option<std.tasks.CancelToken>, on_event: bloodharness.types.StreamEvent -> ()) -> bloodharness.types.ChatResult needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { bloodharness.types.ProviderError } {
+fn run_codex_stream(mut stream: http.HttpStream, requested_model: str, cancel: Option<std.tasks.CancelToken>, on_event: bloodharness.types.StreamEvent -> ()) -> bloodharness.types.ChatResult needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { bloodharness.types.ProviderError } {
     let parser = http.SseParser.new()
     let st = bloodharness.wire_codex.CodexStream.new()
     let emitted_error = false
@@ -277,6 +279,8 @@ fn run_codex_stream(mut stream: http.HttpStream, cancel: Option<std.tasks.Cancel
             break
         }
     }
+    // Use the requested alias as replay scope, even when the server reports a dated model.
+    st.model = requested_model.clone()
     let result = bloodharness.wire_codex.CodexStream.finish(st)
     if result.error is .Some(err) && !emitted_error {
         on_event(bloodharness.types.StreamEvent.Error {
@@ -321,8 +325,8 @@ pub layer HttpProvider: Provider needs { http.Client, http.Tls, std.sys.Net, std
         on_event(bloodharness.types.StreamEvent.Start { model: req.model.clone() })
         match req.provider {
             .OpenAi => run_openai_stream(mut stream, cancel, on_event)?,
-            .Anthropic => run_anthropic_stream(mut stream, cancel, on_event)?,
-            .OpenAiCodex => run_codex_stream(mut stream, cancel, on_event)?,
+            .Anthropic => run_anthropic_stream(mut stream, req.model, cancel, on_event)?,
+            .OpenAiCodex => run_codex_stream(mut stream, req.model, cancel, on_event)?,
         }
     }
 }

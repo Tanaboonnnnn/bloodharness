@@ -14,6 +14,7 @@ pub fn estimate_block(b: bloodharness.types.Block) -> u64 {
     match b {
         .Text { text } => estimate_tokens(text),
         .Thinking { text } => estimate_tokens(text),
+        .Replay { .. } => 0,
         .ToolCall { id, name, arguments } => estimate_tokens(name) + estimate_tokens(arguments) + 4,
         .ToolResult { call_id, name, content, is_error } => estimate_tokens(content) + estimate_tokens(name) + 4,
     }
@@ -71,7 +72,7 @@ pub fn compute_with_features(prompt: str, tools: Vec<bloodharness.types.ToolSpec
     let skills_bytes = skills_catalog.len()
     let skills_tokens = estimate_tokens(skills_catalog)
     Stats {
-        overhead_tokens: prompt_tokens + tools_tokens + mcp_tools_tokens + skills_tokens,
+        overhead_tokens: prompt_tokens + tools_tokens + mcp_tools_tokens,
         prompt_bytes: prompt_bytes,
         prompt_tokens: prompt_tokens,
         tools_bytes: tools_bytes,

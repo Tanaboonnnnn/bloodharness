@@ -354,3 +354,12 @@ test "openai request maps reasoning effort and omits none or unset" {
     let v5 = std.json.Value.parse(bloodharness.wire_openai.build_request(req, auth).body)?
     assert !has_key(v5, "reasoning_effort")
 }
+
+test "openai routing key stays off compatible gateways" {
+    let req = sample_req()
+    let auth = bloodharness.types.ProviderAuth.api_key("mock")
+    assert !bloodharness.wire_openai.build_request(req, auth).body.contains("prompt_cache_key")
+    req.options.base_url = ""
+    let v = std.json.Value.parse(bloodharness.wire_openai.build_request(req, auth).body)?
+    assert jstr(v, "prompt_cache_key") == "sess"
+}

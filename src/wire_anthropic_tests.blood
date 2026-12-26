@@ -447,3 +447,21 @@ test "anthropic request maps reasoning effort to thinking budget and bumps max_t
     let v6 = std.json.Value.parse(bloodharness.wire_anthropic.build_request(req, auth).body)?
     assert ju64(v6, "max_tokens") == 8192
 }
+
+test "anthropic automatic caching and signed thinking replay" {
+    let req = sample_req()
+    let auth = bloodharness.types.ProviderAuth.api_key("mock")
+    req.options.base_url = "https://gateway.example"
+    assert !bloodharness.wire_anthropic.build_request(req, auth).body.contains("cache_control")
+    req.options.base_url = ""
+    req.options.reasoning_effort = "low"
+    let s = bloodharness.wire_anthropic.AnthropicStream.new()
+    let _ = s.feed("content_block_start", r#"{"index":0,"content_block":{"type":"thinking","thinking":"abc"}}"#)
+    let _ = s.feed("content_block_delta", r#"{"index":0,"delta":{"type":"signature_delta","signature":"sig_mock"}}"#)
+    let _ = s.feed("content_block_stop", r#"{"index":0}"#)
+    s.text = "reply"
+    req.messages.push(s.finish().message.clone())
+    let body = bloodharness.wire_anthropic.build_request(req, auth).body
+    assert body.contains("sig_mock")
+    assert body.contains("cache_control")
+}

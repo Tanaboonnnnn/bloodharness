@@ -43,7 +43,7 @@ pub enum AgentEvent {
     ThinkingDelta { text: str },
     ToolCall { id: str, name: str, arguments: str },
     ToolResult { id: str, name: str, content: str, is_error: bool, diff: str },
-    Usage { usage: bloodharness.types.Usage, context_tokens: u64 },
+    Usage { usage: bloodharness.types.Usage, context_tokens: u64, source: str },
     Compaction { tokens_before: u64, tokens_after: u64, summary: str },
     Retry { attempt: u64, delay_ms: u64, reason: str },
     PermissionReview { text: str },
@@ -76,6 +76,10 @@ pub struct AgentState {
 
 pub fn new_state(options: AgentOptions, session: bloodharness.session.Session, messages: Vec<bloodharness.types.Message>) -> AgentState {
     let entry_ids = align_entry_ids(session, messages)
+    let prior: Option<str> = .None
+    for e in bloodharness.session.active_branch(session) {
+        if e.kind == "compaction" { prior = e.summary.clone() }
+    }
     AgentState {
         messages: messages.clone(),
         entry_ids: entry_ids,
@@ -87,7 +91,7 @@ pub fn new_state(options: AgentOptions, session: bloodharness.session.Session, m
         overflow_retries: 0,
         read_files: Vec.new(),
         modified_files: Vec.new(),
-        last_summary: .None,
+        last_summary: prior,
         last_context_tokens: 0,
     }
 }
@@ -107,7 +111,7 @@ pub fn provider_options(state: AgentState) -> bloodharness.types.ProviderOptions
 // Emits `Compaction` on success, `Error { message: "nothing to compact" }` when cut == 0, or
 // `Error { message: "compaction failed: ..." }` when the summary call fails.
 pub fn compact(move state: AgentState, instructions: str, on_event: AgentEvent -> ()) -> AgentState needs { bloodharness.provider.Provider, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Env } {
-    let outcome = compact_in_place(mut state, instructions)
+    let outcome = compact_in_place(mut state, instructions, false, on_event)
     if outcome.status == 0 {
         on_event(AgentEvent.Compaction { tokens_before: outcome.tokens_before, tokens_after: outcome.tokens_after, summary: outcome.summary.clone() })
         if !outcome.persist_error.is_empty() {
@@ -122,6 +126,17 @@ pub fn compact(move state: AgentState, instructions: str, on_event: AgentEvent -
         on_event(AgentEvent.Error { message: "compaction failed: ${outcome.error}" })
     }
     state
+}
+
+fn record_extra(mut state: AgentState, usage: bloodharness.types.Usage, source: str, on_event: AgentEvent -> ()) {
+    state.total_usage = bloodharness.types.Usage.add(state.total_usage, usage)
+    if usage.total_tokens() > 0 {
+        on_event(AgentEvent.Usage { usage: usage.clone(), context_tokens: usage.input + usage.cache_read + usage.cache_write, source: source.clone() })
+    }
+}
+
+fn input_limit(state: AgentState) -> u64 {
+    bloodharness.context.input_limit(state.options.context_window, state.options.max_tokens, state.options.provider, state.options.reasoning_effort)
 }
 
 pub fn run_turn(move state: AgentState, user_text: str, on_event: AgentEvent -> (), approve: bloodharness.types.ToolCall -> Approval) -> AgentState needs { bloodharness.provider.Provider, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks } {
@@ -150,6 +165,8 @@ pub fn run_turn(move state: AgentState, user_text: str, on_event: AgentEvent -> 
         on_event(AgentEvent.Error { message: "failed to persist user message to session" })
     }
 
+    // Account for underestimation observed in this tool loop. Reset on compaction.
+    let correction: u64 = 0
     let stop: Option<bloodharness.types.StopReason> = .None
     while stop is .None {
         if state.turn >= state.options.max_turns {
@@ -159,9 +176,12 @@ pub fn run_turn(move state: AgentState, user_text: str, on_event: AgentEvent -> 
         }
 
         let context_tokens = bloodharness.stats.estimate_request(state.options.system_prompt, state.options.tool_specs, state.messages)
+        let raw_estimate = context_tokens
+        context_tokens += correction
         state.last_context_tokens = context_tokens
-        if bloodharness.context.should_compact(context_tokens, state.options.context_window) {
-            let outcome = compact_in_place(mut state, "")
+        let limit = input_limit(state)
+        if context_tokens > limit {
+            let outcome = compact_in_place(mut state, "", true, on_event)
             if outcome.status == 0 {
                 on_event(AgentEvent.Compaction { tokens_before: outcome.tokens_before, tokens_after: outcome.tokens_after, summary: outcome.summary.clone() })
                 if !outcome.persist_error.is_empty() {
@@ -172,10 +192,16 @@ pub fn run_turn(move state: AgentState, user_text: str, on_event: AgentEvent -> 
                 }
                 let new_ctx = bloodharness.stats.estimate_request(state.options.system_prompt, state.options.tool_specs, state.messages)
                 context_tokens = new_ctx
+                raw_estimate = new_ctx
                 state.last_context_tokens = new_ctx
             } else if outcome.status == 2 {
                 on_event(AgentEvent.Error { message: "compaction failed: ${outcome.error}" })
             }
+        }
+        if context_tokens > limit {
+            on_event(AgentEvent.Error { message: "input exceeds budget (${context_tokens}/${limit}). Reduce tool output, prompt or maxTokens." })
+            stop = .Some(.Error)
+            break
         }
         if poll_abort(mut state, watcher, source) {
             stop = .Some(.Aborted)
@@ -213,6 +239,9 @@ pub fn run_turn(move state: AgentState, user_text: str, on_event: AgentEvent -> 
                 assistant = .Some(res.clone())
                 break
             }
+            if sa.result is .Some(partial) {
+                record_extra(mut state, partial.usage, "failed_attempt", on_event)
+            }
             let err_msg = sa.error_message.clone()
             if sa.failure is .Some(e) && bloodharness.types.ProviderError.is_abort(e) {
                 state.aborted = true
@@ -223,7 +252,7 @@ pub fn run_turn(move state: AgentState, user_text: str, on_event: AgentEvent -> 
             if sa.overflow {
                 if state.overflow_retries == 0 {
                     state.overflow_retries = 1
-                    let outcome = compact_in_place(mut state, "")
+                    let outcome = compact_in_place(mut state, "", true, on_event)
                     if outcome.status == 0 {
                         on_event(AgentEvent.Compaction { tokens_before: outcome.tokens_before, tokens_after: outcome.tokens_after, summary: outcome.summary.clone() })
                         if !outcome.persist_error.is_empty() {
@@ -234,7 +263,12 @@ pub fn run_turn(move state: AgentState, user_text: str, on_event: AgentEvent -> 
                         }
                         let new_ctx = bloodharness.stats.estimate_request(state.options.system_prompt, state.options.tool_specs, state.messages)
                         context_tokens = new_ctx
+                        raw_estimate = new_ctx
                         state.last_context_tokens = new_ctx
+                        if new_ctx > limit || new_ctx >= outcome.tokens_before {
+                            failure_message = "context overflow: compaction did not free enough space"
+                            break
+                        }
                         continue
                     }
                     if outcome.status == 1 {
@@ -277,13 +311,15 @@ pub fn run_turn(move state: AgentState, user_text: str, on_event: AgentEvent -> 
         let assistant_msg = result.message.clone()
         let stop_reason = result.stop
         let usage = result.usage.clone()
+        let actual = usage.input + usage.cache_read + usage.cache_write
+        correction = if actual > raw_estimate { actual - raw_estimate } else { 0 }
         state.messages.push(assistant_msg.clone())
         if !persist_message(mut state, assistant_msg) {
             on_event(AgentEvent.Error { message: "failed to persist assistant message to session" })
         }
         let new_total = bloodharness.types.Usage.add(state.total_usage, usage.clone())
         state.total_usage = new_total
-        on_event(AgentEvent.Usage { usage: usage.clone(), context_tokens: context_tokens })
+        on_event(AgentEvent.Usage { usage: usage.clone(), context_tokens: context_tokens, source: "main" })
 
         let calls = assistant_msg.tool_calls()
         for c in calls {
@@ -414,7 +450,7 @@ pub fn run_turn(move state: AgentState, user_text: str, on_event: AgentEvent -> 
                     }
                     if allowed {
                         let out = if c.name == "subagent" {
-                            run_subagent_call(mut state, c, cwd, approve)
+                            run_subagent_call(mut state, c, cwd, approve, on_event)
                         } else {
                             bloodharness.tools.execute_with_custom(c, cwd, false, custom_tools)
                         }
@@ -429,8 +465,16 @@ pub fn run_turn(move state: AgentState, user_text: str, on_event: AgentEvent -> 
         }
 
         let blocks = Vec.new<bloodharness.types.Block>()
+        // Bound the whole batch before appending it, keeping call IDs paired.
+        let fixed = bloodharness.stats.estimate_request(state.options.system_prompt, state.options.tool_specs, Vec.new())
+        let room = if limit > fixed { limit - fixed } else { 0 }
+        let bytes = (room / 3) * 4
+        let remaining = results.len()
         for r in results {
-            blocks.push(bloodharness.types.Block.tool_result(r.call_id, r.name, r.content, r.is_error))
+            let shown = bloodharness.context.bound_result(r.content, bytes / remaining)
+            bytes -= shown.len()
+            remaining -= 1
+            blocks.push(bloodharness.types.Block.tool_result(r.call_id, r.name, shown, r.is_error))
         }
         let tool_msg = bloodharness.types.Message.tool(blocks)
         state.messages.push(tool_msg.clone())
@@ -577,33 +621,69 @@ struct CompactOutcome {
     hook_error: str,
 }
 
-fn compact_in_place(mut state: AgentState, instructions: str) -> CompactOutcome needs { bloodharness.provider.Provider, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Env } {
+fn compact_in_place(mut state: AgentState, instructions: str, automatic: bool, on_event: AgentEvent -> ()) -> CompactOutcome needs { bloodharness.provider.Provider, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Env } {
     let tokens_before = bloodharness.stats.estimate_request(state.options.system_prompt, state.options.tool_specs, state.messages)
-    let cut = bloodharness.context.cut_index(state.messages, bloodharness.context.KEEP_RECENT_TOKENS)
-    if cut == 0 {
+    let limit = input_limit(state)
+    let fixed = bloodharness.stats.estimate_request(state.options.system_prompt, state.options.tool_specs, Vec.new())
+    let available = if limit > fixed { limit - fixed } else { 0 }
+    if available < 2 {
         return CompactOutcome { status: 1, summary: "", tokens_before: tokens_before, tokens_after: tokens_before, error: "", persist_error: "", hook_error: "" }
     }
-    let to_summarize = state.messages.slice(0, cut)
+    let keep = std.num.min<u64>(bloodharness.context.KEEP_RECENT_TOKENS, available / 2)
+    let cut = bloodharness.context.cut_index(state.messages, keep)
+    let start: u64 = if state.last_summary is .Some(_) { 1 } else { 0 }
+    if cut <= start || (cut < state.messages.len() && bloodharness.stats.estimate_messages(state.messages.slice(cut, state.messages.len())) > available) {
+        let group = bloodharness.context.group_cut(state.messages)
+        if group > 0 { cut = group }
+    }
+    if cut <= start || cut >= state.messages.len() {
+        return CompactOutcome { status: 1, summary: "", tokens_before: tokens_before, tokens_after: tokens_before, error: "", persist_error: "", hook_error: "" }
+    }
+    let to_summarize = state.messages.slice(start, cut)
+    let cost = bloodharness.types.Usage {}
     let summary: Option<str> = .None
-    try {
-        let s = bloodharness.context.summarize(
-            state.options.provider,
-            state.options.model,
-            provider_options(state),
-            to_summarize,
-            state.last_summary,
-            state.read_files,
-            state.modified_files,
-            instructions,
-        )?
-        summary = .Some(s)
-    } catch {
-        e => {
-            return CompactOutcome { status: 2, summary: "", tokens_before: tokens_before, tokens_after: tokens_before, error: bloodharness.types.ProviderError.message(e), persist_error: "", hook_error: "" }
-        },
+    if automatic {
+        summary = bloodharness.context.local_summary(to_summarize, state.messages.slice(cut, state.messages.len()), state.last_summary)
+    }
+    let local = summary is .Some(_)
+    if !local {
+        try {
+            let s = bloodharness.context.summarize_metered(
+                state.options.provider,
+                state.options.model,
+                provider_options(state),
+                to_summarize,
+                state.last_summary,
+                state.read_files,
+                state.modified_files,
+                instructions,
+                automatic,
+                state.options.context_window,
+                mut cost,
+            )?
+            summary = .Some(s)
+        } catch {
+            e => {
+                record_extra(mut state, cost, "summary", on_event)
+                return CompactOutcome { status: 2, summary: "", tokens_before: tokens_before, tokens_after: tokens_before, error: bloodharness.types.ProviderError.message(e), persist_error: "", hook_error: "" }
+            },
+        }
+        record_extra(mut state, cost, "summary", on_event)
     }
     let .Some(sum) = summary else {
         return CompactOutcome { status: 2, summary: "", tokens_before: tokens_before, tokens_after: tokens_before, error: "summary failed", persist_error: "", hook_error: "" }
+    }
+    // An intra-turn cut replaces the original user message with the summary.
+    // Pin its exact wording when the latest task first crosses the cut.
+    if !local && state.messages[cut].has_tool_calls() {
+        let j = cut
+        while j > start {
+            j -= 1
+            if state.messages[j].role == .User {
+                sum = "Active request:\n${state.messages[j].text()}\n\n${sum}"
+                break
+            }
+        }
     }
     let old_len = state.messages.len()
     let old_entry_ids = state.entry_ids.clone()
@@ -621,6 +701,10 @@ fn compact_in_place(mut state: AgentState, instructions: str) -> CompactOutcome 
             new_msgs.push(m)
         }
         i += 1
+    }
+    let after = fixed + bloodharness.stats.estimate_messages(new_msgs)
+    if automatic && (after >= tokens_before || after > limit) {
+        return CompactOutcome { status: 2, summary: "", tokens_before: tokens_before, tokens_after: tokens_before, error: "summary would not fit or reduce context", persist_error: "", hook_error: "" }
     }
     let comp_entry: Option<bloodharness.session.SessionEntry> = try {
         .Some(bloodharness.session.append_compaction(mut state.session, sum, first_kept_id, tokens_before)?)
@@ -644,7 +728,7 @@ fn compact_in_place(mut state: AgentState, instructions: str) -> CompactOutcome 
         state.entry_ids = Vec.new()
     }
     state.last_summary = .Some(sum.clone())
-    let tokens_after = bloodharness.stats.estimate_request(state.options.system_prompt, state.options.tool_specs, state.messages)
+    let tokens_after = after
     let hook = bloodharness.hooks.run_event(state.options.hooks, "on_compaction", bloodharness.hooks.compaction_payload(tokens_before, tokens_after, sum), state.options.cwd)
     let hook_error = if hook.blocked { hook.message.clone() } else { "" }
     CompactOutcome { status: 0, summary: sum, tokens_before: tokens_before, tokens_after: tokens_after, error: "", persist_error: persist_error, hook_error: hook_error }
@@ -852,7 +936,7 @@ fn last_assistant_text(ms: Vec<bloodharness.types.Message>) -> str {
     ""
 }
 
-fn run_subagent_call(mut state: AgentState, call: bloodharness.types.ToolCall, cwd: str, approve: bloodharness.types.ToolCall -> Approval) -> bloodharness.tools.ToolCallOutcome needs { bloodharness.provider.Provider, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks } {
+fn run_subagent_call(mut state: AgentState, call: bloodharness.types.ToolCall, cwd: str, approve: bloodharness.types.ToolCall -> Approval, on_event: AgentEvent -> ()) -> bloodharness.tools.ToolCallOutcome needs { bloodharness.provider.Provider, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks } {
     if state.options.subagent_depth >= 1 {
         return bloodharness.tools.ToolCallOutcome.err("subagent depth limit reached (1): a subagent cannot spawn subagents")
     }
@@ -916,6 +1000,7 @@ fn run_subagent_call(mut state: AgentState, call: bloodharness.types.ToolCall, c
     } }, approve)
     let final_text = last_assistant_text(child_state2.messages)
     let usage = child_state2.total_usage.clone()
+    record_extra(mut state, usage, "subagent", on_event)
     let turns = child_state2.turn
     let summary = "subagent ${agent.name}: ${turns} turns, ${usage.input} in / ${usage.output} out / ${usage.total} total tokens"
     let content = if final_text.is_empty() {

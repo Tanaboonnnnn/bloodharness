@@ -32,6 +32,7 @@ pub struct CodexStream {
     pub model: str,
     pub text: str,
     pub thinking: str,
+    pub replay: Vec<str>,
     pub tool_calls: Vec<bloodharness.types.PartialToolCall>,
     pub usage: bloodharness.types.Usage,
     pub stop: bloodharness.types.StopReason,
@@ -43,7 +44,7 @@ pub struct CodexStream {
 
 pub fn CodexStream.new() -> CodexStream {
     CodexStream {
-        model: "", text: "", thinking: "", tool_calls: Vec.new(), usage: bloodharness.types.Usage {},
+        model: "", text: "", thinking: "", replay: Vec.new(), tool_calls: Vec.new(), usage: bloodharness.types.Usage {},
         stop: .Pending, response_id: "", done: false, error: .None, ended: Vec.new(),
     }
 }
@@ -268,6 +269,9 @@ pub fn CodexStream.feed(mut s: CodexStream, event_name: str, data: str) -> Vec<b
         return out
     }
     if ev == "response.output_item.done" {
+        if get_obj(v, "item") is .Some(item) && get_str(item, "type") == "reasoning" && !get_str(item, "encrypted_content").is_empty() {
+            s.replay.push(std.json.encode(item))
+        }
         let output_index = get_u64(v, "output_index")
         if get_obj(v, "item") is .Some(item) {
             if get_str(item, "type") == "function_call" {
@@ -361,8 +365,10 @@ pub fn CodexStream.feed(mut s: CodexStream, event_name: str, data: str) -> Vec<b
         return out
     }
     if ev == "response.failed" {
+        let overflow = false
         let msg = if get_obj(v, "response") is .Some(resp) {
             if get_obj(resp, "error") is .Some(err) {
+                overflow = get_str(err, "code") == "context_length_exceeded"
                 let m = get_str(err, "message")
                 if m.is_empty() { "response failed" } else { m }
             } else {
@@ -372,7 +378,10 @@ pub fn CodexStream.feed(mut s: CodexStream, event_name: str, data: str) -> Vec<b
             "response failed"
         }
         let retryable = is_retryable_message(msg)
-        let e = if retryable {
+        overflow = overflow || bloodharness.types.is_overflow_text(msg)
+        let e = if overflow {
+            bloodharness.types.ProviderError.Overflow { message: msg.clone() }
+        } else if retryable {
             bloodharness.types.ProviderError.Network { message: msg.clone() }
         } else {
             bloodharness.types.ProviderError.Protocol { message: msg.clone() }
@@ -380,7 +389,7 @@ pub fn CodexStream.feed(mut s: CodexStream, event_name: str, data: str) -> Vec<b
         s.error = .Some(e)
         s.stop = .Error
         s.done = true
-        out.push(bloodharness.types.StreamEvent.Error { message: msg, retryable: retryable, overflow: false })
+        out.push(bloodharness.types.StreamEvent.Error { message: msg, retryable: retryable, overflow: overflow })
         return out
     }
     if ev == "error" {
@@ -397,6 +406,9 @@ pub fn CodexStream.feed(mut s: CodexStream, event_name: str, data: str) -> Vec<b
 
 pub fn CodexStream.finish(s: CodexStream) -> bloodharness.types.ChatResult {
     let blocks = Vec.new<bloodharness.types.Block>()
+    for item in s.replay {
+        blocks.push(bloodharness.types.Block.Replay { provider: "openai-codex", model: s.model.clone(), json: item.clone() })
+    }
     if !s.thinking.is_empty() {
         blocks.push(bloodharness.types.Block.Thinking { text: s.thinking.clone() })
     }
@@ -457,6 +469,13 @@ pub fn build_request(req: bloodharness.types.ChatRequest, auth: bloodharness.typ
                 w.end_object()
             },
             .Assistant => {
+                for b in m.content {
+                    if b is .Replay { provider, model, json } && provider == "openai-codex" && (model.is_empty() || model == req.model) {
+                        if (try std.json.Value.parse(json)) is .Ok(item) {
+                            w.value(item)
+                        }
+                    }
+                }
                 let text = m.text()
                 if !text.is_empty() {
                     w.begin_object()

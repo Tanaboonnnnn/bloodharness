@@ -1,5 +1,8 @@
 # bloodharness benchmarks
 
+These historical measurements predate adaptive compaction. The v0.2.2 overhead totals
+counted the skill catalog twice. See [current accounting](architecture.md#token-budget).
+
 Measured on `tian-proxy` (Linux x86_64, 2 cores, ~2 GB RAM, no Node, no LLM API key) on
 2026-12-25 against bloodharness **v0.2.2** (`14d182f` + release commit, binary 5,161,648
 bytes). Token estimates use **chars/4** (ceil over UTF-8 bytes) everywhere.

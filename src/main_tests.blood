@@ -93,7 +93,7 @@ test "stats json splits skills catalog tokens" {
         let overhead = v.get("overhead_tokens")?.as_u64() ?? 0
         let prompt_tokens = v.get("prompt_tokens")?.as_u64() ?? 0
         let tools_tokens = v.get("tools_tokens")?.as_u64() ?? 0
-        assert overhead == prompt_tokens + tools_tokens + skills_tokens
+        assert overhead == prompt_tokens + tools_tokens
     }
 }
 

@@ -153,17 +153,15 @@ Provider details:
 
 - One formula everywhere: `estimate_tokens(text) = (len + 3) / 4` (UTF-8 bytes, ceil).
 - `stats --json` measures the base system prompt (no project context) + enabled built-in
-  tool declarations + MCP tool declarations + the skills catalog:
-  `overhead_tokens = prompt_tokens + tools_tokens + mcp_tools_tokens + skills_tokens`.
+  tool declarations + MCP tool declarations. The prompt already includes the skills catalog.
+  `overhead_tokens = prompt_tokens + tools_tokens + mcp_tools_tokens`.
   `tools_*`/`tool_count` cover built-in tools (including `skill`, `subagent` and custom
   tools); `mcp_tools_*` cover MCP tools; `skills_*` cover the catalog only.
 - Default: **859 tokens** (prompt 290 + tools 569, 5 tools including `subagent`).
-  - One skill (`release`, 60-char description): **1,095 tokens** (prompt 381 + tools 632 +
-    skills 82, 6 tools).
+  - One skill (`release`, 60-char description): **1,013 tokens** (prompt 381 including skills 82 + tools 632, 6 tools).
   - MCP mock server (2 tools + instructions): **1,029 tokens** (prompt 351 + tools 569 +
     mcp 109, 5 tools).
-  - One skill + MCP: **1,267 tokens** (prompt 444 + tools 632 + skills 82 + mcp 109, 6
-    tools) — the only configuration over the 1,200 soft target.
+  - One skill + MCP: **1,185 tokens** (prompt 444 including skills 82 + tools 632 + mcp 109, 6 tools).
   - `--tools all`: **1,280 tokens** (prompt 347 + tools 933, 8 tools).
 - Prefix freeze: the system prompt and tool declarations are built once per session and stored
   in `AgentOptions`; they stay byte-identical for every request until an explicit `/model`,
@@ -209,15 +207,21 @@ sorts newest-first; `sessions_for_cwd` filters by the header `cwd` for `/session
 
 ## Compaction
 
-- **Trigger:** `estimate_request(system, tools, messages) > contextWindow − 16384`.
-- **Cut:** walk back accumulating `estimate_message` until ≥ 20,000 tokens, then advance to the
-  next `User` message or plain `Assistant` message — never cut in the middle of a tool result,
-  and never leave an assistant tool call without its results.
-- **Summary:** one `Provider.stream` call with `SUMMARY_SYSTEM` and the serialized conversation
-  (`[User]:`, `[Assistant]:`, `[Assistant tool calls]:`, `[Tool result name]:`), the previous
-  summary when updating, and the read/modified file lists. Sections: Goal, Constraints &
-  Preferences, Progress (Done / In Progress / Blocked), Key Decisions, Next Steps, Critical
-  Context, plus `<read-files>` / `<modified-files>`.
+- **Trigger** — reserve the configured output (including any increase for Anthropic
+  thinking), then the smaller of 2,048 tokens or one eighth of remaining space. Within a
+  tool loop, carry forward a positive difference between reported input and the estimate.
+- **Cut** — target half the remaining input budget after system and tools, up to 20,000
+  tokens. Keep tool calls with their results. If an active task alone takes too much space,
+  retain the latest group and include the active request in the summary.
+- **Local first** — when successful reads and searches repeat retained output exactly,
+  preserve instructions and arguments and reference the matching result. Errors, mutations
+  and substantive replies require model summarization. Manual `/compact` uses the model.
+- **Summary** — include the previous summary once. Auto mode excerpts the first 3 KiB and
+  last 1 KiB of successful read/search outputs exceeding 8 KiB. Errors stay intact.
+  The summary request reserves up to 4,096 tokens. Reject an oversized summary request
+  before sending. Auto mode only commits a smaller transcript that fits the input budget.
+- **Replay** — provider-specific signed thinking or encrypted reasoning travels with
+  assistant messages in JSONL. Only the matching adapter and model replay these blocks.
 - **Persist:** a `compaction` entry (`summary`, `firstKeptEntryId`, `tokensBefore`); the model
   context becomes `[compaction_message] + kept`. A failed, empty or length-truncated summary
   is never persisted.

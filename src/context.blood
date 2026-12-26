@@ -1,18 +1,89 @@
-// Context management and compaction: trigger at contextWindow - 16384, keep ~20k recent
-// tokens, cut only at user/assistant boundaries (never tool results), structured summary with
-// the six sections plus read/modified file lists. Originals stay in the session file.
+// Budget the next request and compact completed groups. Originals stay in the session file.
 
 namespace bloodharness.context
 
-pub const RESERVE_TOKENS: u64 = 16_384
 pub const KEEP_RECENT_TOKENS: u64 = 20_000
 pub const SUMMARY_MAX_TOKENS: u64 = 4_096
 
 pub const SUMMARY_SYSTEM: str = "You summarize a coding session so another agent can continue the work. Be precise and concise. Output markdown with exactly these sections: ## Goal, ## Constraints & Preferences, ## Progress (### Done, ### In Progress, ### Blocked), ## Key Decisions, ## Next Steps, ## Critical Context. End with <read-files> and <modified-files> lists."
 
-pub fn should_compact(context_tokens: u64, context_window: u64) -> bool {
-    let limit = if context_window > RESERVE_TOKENS { context_window - RESERVE_TOKENS } else { 0 }
-    context_tokens > limit
+// Only elide successful observations that are byte-identical to a retained
+// result. Preserve requests, call arguments and the prior summary verbatim.
+pub fn local_summary(older: Vec<bloodharness.types.Message>, retained: Vec<bloodharness.types.Message>, previous: Option<str>) -> Option<str> {
+    let lines = Vec.new<str>()
+    if previous is .Some(prev) { lines.push(prev.clone()) }
+    let saved: u64 = 0
+    for m in older {
+        if m.role == .User {
+            lines.push("[User]: ${m.text()}")
+        } else if m.role == .Assistant {
+            if !m.text().is_empty() { return .None }
+            for call in m.tool_calls() {
+                if call.name != "read" && call.name != "grep" && call.name != "ls" && call.name != "glob" { return .None }
+                lines.push("${call.name}(${call.arguments})")
+            }
+        } else if m.role == .Tool {
+            for r in m.tool_results() {
+                if r.is_error || r.content.contains("[context limit:") { return .None }
+                let found = false
+                for recent in retained {
+                    for b in recent.content {
+                        if b is .ToolResult { name, content, is_error, call_id } && !is_error && r.name == name && r.content == content {
+                            lines.push("[Same output as retained tool call ${call_id}]")
+                            found = true
+                            break
+                        }
+                    }
+                    if found { break }
+                }
+                if !found { return .None }
+                saved += r.content.len()
+            }
+        } else { return .None }
+    }
+    if saved < 4096 { return .None }
+    let text = std.text.join(lines, "\n")
+    if text.len() > 8192 { return .None }
+    .Some(text)
+}
+
+// Use the same effective output limit as the wire adapter.
+pub fn input_limit(window: u64, max_tokens: u64, provider: bloodharness.types.ProviderKind, effort: str) -> u64 {
+    let output: u64 = if max_tokens == 0 { 8192 } else { max_tokens }
+    if provider == .Anthropic {
+        let thinking = bloodharness.wire_anthropic.thinking_budget(effort)
+        if output <= thinking {
+            output = thinking + 1024
+        }
+    }
+    if window <= output {
+        return 0
+    }
+    let margin = std.num.min<u64>(2048, (window - output) / 8)
+    window - output - margin
+}
+
+pub fn bound_result(text: str, cap: u64) -> str {
+    if text.len() <= cap { return text.clone() }
+    let marker = "\n[context limit: request a smaller range]"
+    if cap < marker.len() { return marker[..marker.floor_char_boundary(cap)].clone() }
+    let end = text.floor_char_boundary(cap - marker.len())
+    "${text[..end]}${marker}"
+}
+
+// Inside one long task, keep the newest call/result group intact.
+pub fn group_cut(ms: Vec<bloodharness.types.Message>) -> u64 {
+    let i = ms.len()
+    while i > 1 {
+        i -= 1
+        if ms[i].role == .User {
+            return 0
+        }
+        if ms[i].has_tool_calls() && ms[i - 1].role == .Tool {
+            return i
+        }
+    }
+    0
 }
 
 pub fn is_cut_boundary(ms: Vec<bloodharness.types.Message>, i: u64) -> bool {
@@ -63,6 +134,12 @@ pub fn cut_index(ms: Vec<bloodharness.types.Message>, keep_tokens: u64) -> u64 {
 }
 
 pub fn serialize_messages(ms: Vec<bloodharness.types.Message>) -> str {
+    serialize_history(ms, false)
+}
+
+// Old successful observations are reproducible. Keep both ends, including
+// continuation hints. Errors and user/assistant text always stay intact.
+fn serialize_history(ms: Vec<bloodharness.types.Message>, automatic: bool) -> str {
     let out = Vec.new<str>()
     for m in ms {
         match m.role {
@@ -84,7 +161,14 @@ pub fn serialize_messages(ms: Vec<bloodharness.types.Message>) -> str {
             .Tool => {
                 for r in m.tool_results() {
                     let tag = if r.is_error { "Tool error" } else { "Tool result" }
-                    out.push("[${tag} ${r.name}]: ${r.content}")
+                    let observation = r.name == "read" || r.name == "grep" || r.name == "glob" || r.name == "ls"
+                    if automatic && observation && !r.is_error && r.content.len() > 8192 {
+                        let first = r.content.floor_char_boundary(3072)
+                        let last = r.content.floor_char_boundary(r.content.len() - 1024)
+                        out.push("[${tag} ${r.name}]: ${r.content[..first]}\n[excerpt, re-read for omitted lines]\n${r.content[last..]}")
+                    } else {
+                        out.push("[${tag} ${r.name}]: ${r.content}")
+                    }
                 }
             },
             .System => out.push("[System]: ${m.text()}"),
@@ -94,6 +178,10 @@ pub fn serialize_messages(ms: Vec<bloodharness.types.Message>) -> str {
 }
 
 pub fn summary_prompt(ms: Vec<bloodharness.types.Message>, previous_summary: Option<str>, read_files: Vec<str>, modified_files: Vec<str>, instructions: str) -> str {
+    make_prompt(ms, previous_summary, read_files, modified_files, instructions, false)
+}
+
+fn make_prompt(ms: Vec<bloodharness.types.Message>, previous_summary: Option<str>, read_files: Vec<str>, modified_files: Vec<str>, instructions: str, automatic: bool) -> str {
     let out = Vec.new<str>()
     if previous_summary is .Some(prev) {
         out.push("Update the existing summary with the new conversation below. Keep the same sections and merge new facts.")
@@ -104,7 +192,7 @@ pub fn summary_prompt(ms: Vec<bloodharness.types.Message>, previous_summary: Opt
     if !instructions.is_empty() {
         out.push("Extra instructions: ${instructions}")
     }
-    out.push("<conversation>\n${serialize_messages(ms)}\n</conversation>")
+    out.push("<conversation>\n${serialize_history(ms, automatic)}\n</conversation>")
     let rf = if read_files.is_empty() { "(none)" } else { std.text.join(read_files, ", ") }
     let mf = if modified_files.is_empty() { "(none)" } else { std.text.join(modified_files, ", ") }
     out.push("Files read: ${rf}")
@@ -114,7 +202,16 @@ pub fn summary_prompt(ms: Vec<bloodharness.types.Message>, previous_summary: Opt
 }
 
 pub fn summarize(provider: bloodharness.types.ProviderKind, model: str, options: bloodharness.types.ProviderOptions, ms: Vec<bloodharness.types.Message>, previous_summary: Option<str>, read_files: Vec<str>, modified_files: Vec<str>, instructions: str) -> str needs { bloodharness.provider.Provider } fails { bloodharness.types.ProviderError } {
-    let prompt = summary_prompt(ms, previous_summary, read_files, modified_files, instructions)
+    let usage = bloodharness.types.Usage {}
+    summarize_metered(provider, model, options, ms, previous_summary, read_files, modified_files, instructions, false, bloodharness.config.context_window_for(bloodharness.types.provider_name(provider), model), mut usage)?
+}
+
+pub fn summarize_metered(provider: bloodharness.types.ProviderKind, model: str, options: bloodharness.types.ProviderOptions, ms: Vec<bloodharness.types.Message>, previous_summary: Option<str>, read_files: Vec<str>, modified_files: Vec<str>, instructions: str, automatic: bool, window: u64, mut usage: bloodharness.types.Usage) -> str needs { bloodharness.provider.Provider } fails { bloodharness.types.ProviderError } {
+    let prompt = make_prompt(ms, previous_summary, read_files, modified_files, instructions, automatic)
+    let cap = std.num.min<u64>(SUMMARY_MAX_TOKENS, window / 8)
+    if cap == 0 || bloodharness.stats.estimate_tokens(prompt) + bloodharness.stats.estimate_tokens(SUMMARY_SYSTEM) + 8 > input_limit(window, cap, provider, "") {
+        fail bloodharness.types.ProviderError.Overflow { message: "summary input exceeds context budget" }
+    }
     let req = bloodharness.types.ChatRequest {
         provider: provider,
         model: model.clone(),
@@ -123,7 +220,7 @@ pub fn summarize(provider: bloodharness.types.ProviderKind, model: str, options:
         tools: Vec.new(),
         options: bloodharness.types.ProviderOptions {
             base_url: options.base_url.clone(),
-            max_tokens: SUMMARY_MAX_TOKENS,
+            max_tokens: cap,
             temperature: .None,
             session_id: options.session_id.clone(),
             allow_insecure_http: options.allow_insecure_http,
@@ -131,6 +228,7 @@ pub fn summarize(provider: bloodharness.types.ProviderKind, model: str, options:
         },
     }
     let result = bloodharness.provider.Provider.stream(req, .None, { _ev => () })?
+    usage = result.usage.clone()
     if result.stop == .Length || result.stop == .Error || result.stop == .Aborted || result.error is .Some(_) {
         fail bloodharness.types.ProviderError.Protocol { message: "compaction summary failed (${bloodharness.types.stop_name(result.stop)})" }
     }

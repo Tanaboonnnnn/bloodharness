@@ -21,6 +21,8 @@ pub enum Role {
 pub enum Block {
     Text { text: str },
     Thinking { text: str },
+    // Opaque provider-specific state persisted with the message, never displayed.
+    Replay { provider: str, model: str, json: str },
     ToolCall { id: str, name: str, arguments: str },
     ToolResult { call_id: str, name: str, content: str, is_error: bool },
 }

@@ -395,7 +395,7 @@ test "exec json emits compaction before the request" {
             let _ = bloodharness.session.append_message(mut seeded, bloodharness.types.Message.user(long))?
             i += 1
         }
-        let code = bloodharness.cli.cmd_exec(cfg_window(["--no-context-files", "--resume", sid], 1000), "hi", true)
+        let code = bloodharness.cli.cmd_exec(cfg_window(["--no-context-files", "--resume", sid], 65536), "hi", true)
         assert code == 0
         let out = std.sys.Stdio.Capture.stdout_text()?
         let lines = json_lines(out)

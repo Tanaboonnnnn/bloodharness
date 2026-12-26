@@ -35,6 +35,7 @@ pub struct AnthropicStream {
     pub model: str,
     pub text: str,
     pub thinking: str,
+    pub replay: Vec<str>, pub current: str, pub signature: str,
     pub tool_calls: Vec<bloodharness.types.PartialToolCall>,
     pub usage: bloodharness.types.Usage,
     pub stop: bloodharness.types.StopReason,
@@ -45,7 +46,7 @@ pub struct AnthropicStream {
 
 pub fn AnthropicStream.new() -> AnthropicStream {
     AnthropicStream {
-        model: "", text: "", thinking: "", tool_calls: Vec.new(), usage: bloodharness.types.Usage {},
+        model: "", text: "", thinking: "", replay: Vec.new(), current: "", signature: "", tool_calls: Vec.new(), usage: bloodharness.types.Usage {},
         stop: .Pending, response_id: "", done: false, error: .None,
     }
 }
@@ -200,7 +201,11 @@ pub fn AnthropicStream.feed(mut s: AnthropicStream, event_name: str, data: str) 
                     s.text.push(text.clone())
                     out.push(bloodharness.types.StreamEvent.TextDelta { text: text })
                 }
+            } else if kind == "redacted_thinking" {
+                s.replay.push(std.json.encode(cb))
             } else if kind == "thinking" {
+                s.current = get_str(cb, "thinking")
+                s.signature = get_str(cb, "signature")
                 let text = get_str(cb, "thinking")
                 if !text.is_empty() {
                     s.thinking.push(text.clone())
@@ -235,7 +240,10 @@ pub fn AnthropicStream.feed(mut s: AnthropicStream, event_name: str, data: str) 
                     s.text.push(text.clone())
                     out.push(bloodharness.types.StreamEvent.TextDelta { text: text })
                 }
+            } else if kind == "signature_delta" {
+                s.signature.push(get_str(delta, "signature"))
             } else if kind == "thinking_delta" {
+                s.current.push(get_str(delta, "thinking"))
                 let text = get_str(delta, "thinking")
                 if !text.is_empty() {
                     s.thinking.push(text.clone())
@@ -254,6 +262,17 @@ pub fn AnthropicStream.feed(mut s: AnthropicStream, event_name: str, data: str) 
         return out
     }
     if ev == "content_block_stop" {
+        if !s.signature.is_empty() {
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_str("type", "thinking")
+            w.field_str("thinking", s.current)
+            w.field_str("signature", s.signature)
+            w.end_object()
+            s.replay.push(w.finish())
+            s.signature = ""
+            s.current = ""
+        }
         let index = get_u64(v, "index")
         if find_tool_call(s.tool_calls, index) is .Some(_) {
             out.push(bloodharness.types.StreamEvent.ToolCallEnd { index: index })
@@ -299,6 +318,9 @@ pub fn AnthropicStream.feed(mut s: AnthropicStream, event_name: str, data: str) 
 
 pub fn AnthropicStream.finish(s: AnthropicStream) -> bloodharness.types.ChatResult {
     let blocks = Vec.new<bloodharness.types.Block>()
+    for item in s.replay {
+        blocks.push(bloodharness.types.Block.Replay { provider: "anthropic", model: s.model.clone(), json: item.clone() })
+    }
     if !s.thinking.is_empty() {
         blocks.push(bloodharness.types.Block.Thinking { text: s.thinking.clone() })
     }
@@ -355,7 +377,7 @@ fn normalize_tool_id(id: str) -> str {
     out
 }
 
-fn thinking_budget(level: str) -> u64 {
+pub fn thinking_budget(level: str) -> u64 {
     if level == "low" {
         return 1024
     }
@@ -382,6 +404,13 @@ pub fn build_request(req: bloodharness.types.ChatRequest, auth: bloodharness.typ
     }
     w.field_u64("max_tokens", max_tokens)
     w.field_bool("stream", true)
+    // Custom gateways may reject top-level automatic caching.
+    if endpoint(req.options.base_url) == endpoint(DEFAULT_BASE_URL) && !req.tools.is_empty() {
+        w.key("cache_control")
+        w.begin_object()
+        w.field_str("type", "ephemeral")
+        w.end_object()
+    }
     w.key("system")
     w.begin_array()
     w.begin_object()
@@ -416,6 +445,15 @@ pub fn build_request(req: bloodharness.types.ChatRequest, auth: bloodharness.typ
                     w.field_str("role", "assistant")
                     w.key("content")
                     w.begin_array()
+                    if budget > 0 {
+                        for b in m.content {
+                            if b is .Replay { provider, model, json } && provider == "anthropic" && (model.is_empty() || model == req.model) {
+                                if (try std.json.Value.parse(json)) is .Ok(item) {
+                                    w.value(item)
+                                }
+                            }
+                        }
+                    }
                     if !text.is_empty() {
                         w.begin_object()
                         w.field_str("type", "text")

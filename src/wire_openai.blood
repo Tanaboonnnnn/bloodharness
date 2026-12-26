@@ -335,6 +335,9 @@ pub fn build_request(req: bloodharness.types.ChatRequest, auth: bloodharness.typ
     w.begin_object()
     w.field_str("model", req.model)
     w.field_bool("stream", true)
+    if endpoint(req.options.base_url) == endpoint(DEFAULT_BASE_URL) && !req.options.session_id.is_empty() && !req.tools.is_empty() {
+        w.field_str("prompt_cache_key", req.options.session_id)
+    }
     w.key("stream_options")
     w.begin_object()
     w.field_bool("include_usage", true)

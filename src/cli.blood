@@ -244,6 +244,7 @@ struct EvToolResult {
 
 @derive(std.Json)
 struct EvUsage {
+    source: str,
     @std.Json(rename: "type") kind: str,
     input: u64,
     output: u64,
@@ -381,8 +382,8 @@ pub fn cmd_exec(cfg: bloodharness.config.Config, prompt: str, json: bool) -> u8 
                 .ToolResult { id, name, content, is_error, diff } => {
                     let _ = write_line(std.json.encode(EvToolResult { kind: "tool_result", id: id.clone(), name: name.clone(), content: content.clone(), is_error: is_error, diff: diff.clone() }))
                 },
-                .Usage { usage, context_tokens } => {
-                    let _ = write_line(std.json.encode(EvUsage { kind: "usage", input: usage.input, output: usage.output, cache_read: usage.cache_read, cache_write: usage.cache_write, total: usage.total, context_tokens: context_tokens }))
+                .Usage { usage, context_tokens, source } => {
+                    let _ = write_line(std.json.encode(EvUsage { source: source.clone(), kind: "usage", input: usage.input, output: usage.output, cache_read: usage.cache_read, cache_write: usage.cache_write, total: usage.total, context_tokens: context_tokens }))
                 },
                 .Compaction { tokens_before, tokens_after, summary } => {
                     let _ = write_line(std.json.encode(EvCompaction { kind: "compaction", tokens_before: tokens_before, tokens_after: tokens_after, summary: summary.clone() }))

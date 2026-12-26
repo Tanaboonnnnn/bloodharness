@@ -4,7 +4,7 @@
 
 <p align="center">
   <a href="https://blood-lang.org"><img src="https://img.shields.io/badge/language-Blood%200.0.22-b91c1c?style=for-the-badge" alt="Language: Blood 0.0.22"></a>
-  <a href="#testing--verification"><img src="https://img.shields.io/badge/tests-344%20offline-16a34a?style=for-the-badge" alt="Tests: 344 offline"></a>
+  <a href="#testing--verification"><img src="https://img.shields.io/badge/tests-351%20offline-16a34a?style=for-the-badge" alt="Tests: 351 offline"></a>
   <a href="#what-it-is"><img src="https://img.shields.io/badge/pure-Blood-991b1b?style=for-the-badge" alt="Pure Blood"></a>
   <a href="#token-efficiency--footprint"><img src="https://img.shields.io/badge/overhead-859%20tokens-b22234?style=for-the-badge" alt="Overhead: 859 tokens"></a>
   <a href="#token-efficiency--footprint"><img src="https://img.shields.io/badge/binary-5.16%20MB-7f1d1d?style=for-the-badge" alt="Binary: 5.16 MB"></a>
@@ -128,14 +128,14 @@ soft target:
 | Metric | Target | Measured | How it is measured |
 |---|---|---|---|
 | Harness overhead (default 5 tools incl. `subagent`) | ≤ 1,200 tokens | **859 tokens** (prompt 290 + tools 569) | `./bloodharness stats --json` at the repo root |
-| Harness overhead (1 skill) | — | **1,095 tokens** (prompt 381 + tools 632 + skills 82, 6 tools) | one `release` skill with a 60-char description |
+| Harness overhead (1 skill) | — | **1,013 tokens** (prompt 381 including skills 82 + tools 632, 6 tools) | one `release` skill with a 60-char description |
 | Harness overhead (MCP, 2 mock tools) | — | **1,029 tokens** (prompt 351 + tools 569 + mcp 109, 5 tools) | mock MCP server with `echo` + `add` and instructions |
-| Harness overhead (1 skill + MCP) | — | **1,267 tokens** (prompt 444 + tools 632 + skills 82 + mcp 109, 6 tools) | both configured; the only case over the 1,200 soft target |
+| Harness overhead (1 skill + MCP) | — | **1,185 tokens** (prompt 444 including skills 82 + tools 632 + mcp 109, 6 tools) | both configured |
 | Harness overhead (`--tools all`, 8 tools) | — | **1,280 tokens** (prompt 347 + tools 933) | `--tools all` then `stats --json` |
 | Binary size | — | **~5.16 MB** (5,161,648 bytes) | `ls -l ./bloodharness` |
 | Startup (`--version`, median) | ≤ 50 ms | **~4 ms** (1.2–4.5 ms across runs, median of 5) | wall time of `./bloodharness --version` |
 | Peak RSS (headless `exec` vs. a local mock) | ≤ 25 MB | **~6 MB** (6.0–6.1 MB) | `wait4` `ru_maxrss` on the `exec` process |
-| Offline tests | — | **344** (debug and `--release`) | `blood test` |
+| Offline tests | — | **351** | `blood test` |
 
 What makes the numbers small:
 
@@ -148,8 +148,10 @@ What makes the numbers small:
 - **Compact tool schemas.** Five tools by default; `grep`, `glob`, `ls` cost tokens only when
   you ask for them with `--tools`.
 - **Prefix freeze.** The system prompt and tool declarations are built once per session and
-  stay byte-identical for every request until you change model or provider — so the
-  provider's prompt cache hits on every turn.
+  stay byte-identical for every request until you change model, provider or MCP tools.
+  Cache reuse depends on model, prefix length, routing and expiration. The official OpenAI
+  endpoint gets a session routing key and the official Anthropic endpoint gets automatic
+  cache control on tool-enabled requests. Custom gateways retain their existing payloads.
 - **Truncation at the source.** `read` caps at 2,000 lines / 50 KB with a continuation notice,
   `bash` keeps the last 50 KB in context and writes the full output to a temp file, `grep`
   returns 100 matches with 500-char lines.
@@ -205,8 +207,9 @@ cannot claim yet (no real-model eval on this device).
   compact-and-retry when the context overflows; `--max-turns` (default 50) per prompt; Ctrl-C
   aborts a turn without exiting the REPL; tool validation enforces the enabled tool set
   (`tool not enabled: <name>`).
-- **Compaction** — triggers at `contextWindow − 16,384` tokens, cuts back ~20,000 tokens at
-  user/assistant boundaries (never in the middle of a tool result), and asks the model for a
+- **Compaction** — reserves output space and a safety margin. It keeps recent call/result
+  groups together and can compact within one long task. Auto mode can replace exact duplicate
+  observations with local references. Otherwise it asks the model for a
   structured summary: Goal, Constraints & Preferences, Progress (Done / In Progress /
   Blocked), Key Decisions, Next Steps, Critical Context, plus read and modified files.
   `/compact [instructions]` runs it by hand; `on_compaction` hooks fire after a successful
@@ -317,7 +320,7 @@ Working from a source checkout requires Blood 0.0.22 and Clang 16+.
 ```sh
 source ./env.sh                 # toolchain paths on the reference machine
 blood check                     # type/effect check
-blood test                      # offline test suite (344 tests)
+blood test                      # offline test suite (351 tests)
 blood build bloodharness.main -o ./bloodharness
 
 ./bloodharness --version        # bloodharness 0.2.2
@@ -466,13 +469,18 @@ high)` when the current model reports levels; setting an unlisted effort is stil
 {"type":"thinking_delta","text":"..."}
 {"type":"tool_call","id":"call_1","name":"read","arguments":"{\"path\":\"a.txt\"}"}
 {"type":"tool_result","id":"call_1","name":"read","content":"...","is_error":false,"diff":""}
-{"type":"usage","input":10,"output":5,"cache_read":0,"cache_write":0,"total":15,"context_tokens":123}
+{"type":"usage","source":"main","input":10,"output":5,"cache_read":0,"cache_write":0,"total":15,"context_tokens":123}
 {"type":"compaction","tokens_before":130000,"tokens_after":21000,"summary":"..."}
 {"type":"retry","attempt":1,"delay_ms":2000,"reason":"..."}
 {"type":"error","message":"..."}
 {"type":"turn_end","stop":"stop"}
 {"type":"done","stop":"stop"}
 ```
+
+Usage events carry a `source` of `main`, `summary`, `subagent` (child total) or `failed_attempt`.
+The REPL's `/stats` reports the share of input tokens served from cache during this run.
+The denominator includes fresh input, cache reads and cache writes. Missing provider usage
+cannot be recovered from estimates.
 
 `stop` is one of `pending`, `stop`, `length`, `tool_use`, `error`, `aborted`.
 
@@ -1009,7 +1017,7 @@ session format and compaction rules.
 The test suite is fully offline: providers are exercised through `StubProvider`, the
 in-process loopback `http.App` test server and `http.Client.Stub`, filesystem needs through
 `MemFs`/`TempDir`, and time/randomness through Blood's test layers. No network, no real API
-keys. `blood test` runs **344 tests** (all passing in both debug and `--release` builds).
+keys. `blood test` runs **351 tests**.
 
 ```sh
 source ./env.sh
@@ -1044,11 +1052,13 @@ local scripted mock server. Blood language gotchas we hit building this are coll
   run in a plain terminal with ANSI colour; there are no panes or mouse support.
 - **MCP servers are spawned per tool call.** Stateful MCP servers do not retain session state
   across calls, and each call pays server startup; at most one child is alive at a time.
-- **Overhead with a skill and MCP both configured is 1,267 tokens**, above the 1,200 soft
-  target; the default (859), skill-only (1,095) and MCP-only (1,029) configurations are under.
+- **Context estimates** use UTF-8 bytes divided by four. The agent adds any observed
+  undercount within a tool loop. Very large prompts can still require smaller inputs.
+  A tool batch shares up to one third of the input space left after the fixed prefix.
+  Bounded results enter the transcript. JSON tool events retain the original tool output.
 - **Subagents are synchronous and depth-1.** A child runs to completion before the parent
   continues; nested subagents are refused.
-- **Compaction is LLM-summarized.** The summary is only persisted when the model returns a
+- **Model-assisted compaction.** The summary is only persisted when the model returns a
   complete, non-empty summary; a failed summary leaves the original context intact.
 - **In parallel tool execution, `read` and `ls` are the parallel ones.** `grep`, `glob` and
   mutating tools run sequentially in call order.

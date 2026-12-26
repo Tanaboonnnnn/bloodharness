@@ -405,3 +405,13 @@ test "codex request maps reasoning effort and omits none or unset" {
     let v5 = std.json.Value.parse(bloodharness.wire_codex.build_request(req, auth).body)?
     assert !has_key(v5, "reasoning")
 }
+
+test "codex replays encrypted reasoning and recognizes streamed overflow" {
+    let req = sample_req()
+    let s = bloodharness.wire_codex.CodexStream.new()
+    let _ = s.feed("response.output_item.done", r#"{"item":{"type":"reasoning","encrypted_content":"opaque_mock","summary":[]}}"#)
+    req.messages.push(s.finish().message.clone())
+    assert bloodharness.wire_codex.build_request(req, codex_auth()).body.contains("opaque_mock")
+    let _ = s.feed("response.failed", r#"{"response":{"error":{"code":"context_length_exceeded","message":"too long"}}}"#)
+    assert s.error is .Some(e) && bloodharness.types.ProviderError.is_overflow(e)
+}
