@@ -687,7 +687,7 @@ fn handle_slash(move state: bloodharness.agent.AgentState, name: str, args: str,
     }
     if name == "output" && !cfg.sandbox {
         let parts = args.split(" ")
-        let id = if parts.is_empty() { "" } else { parts[0].clone() }
+        let id = if parts.len() == 0 { "" } else { parts[0].clone() }
         let raw = if parts.len() < 2 { "0" } else { parts[1].clone() }
         let skip = std.text.parse_u64(raw) ?? 0
         if bloodharness.session.valid_id(id) && !state.session.path.is_empty() {
@@ -1481,10 +1481,18 @@ pub fn run(cfg: bloodharness.config.Config) -> u8 needs { std.sys.Tty, bloodharn
                 if is_slash(trimmed) {
                     let name = slash_name(trimmed)
                     let args = slash_args(trimmed)
-                    if name == "steer" && !cfg.sandbox {
+                    if name == "steer" {
+                        if cfg.sandbox || cfg.readonly || state.options.readonly {
+                            let _ = write_err("steering disabled by current mode\n")
+                            continue
+                        }
                         let p = args.find(" ") ?? 0
                         let response = bloodharness.runtime.send(args[..p], args[p..].trim())
                         let _ = write_out("${response}\n")
+                        continue
+                    }
+                    if name == "relay" && (cfg.sandbox || cfg.readonly || state.options.readonly) {
+                        let _ = write_err("relay disabled by current mode\n")
                         continue
                     }
                     if name == "team" || name == "collect" || name == "relay" || name == "bg" || name == "parallel" || name == "jobs" || name == "result" || name == "cancel" {
