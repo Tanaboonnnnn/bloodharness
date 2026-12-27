@@ -405,7 +405,7 @@ pub fn build_request(req: bloodharness.types.ChatRequest, auth: bloodharness.typ
     w.field_u64("max_tokens", max_tokens)
     w.field_bool("stream", true)
     // Custom gateways may reject top-level automatic caching.
-    if endpoint(req.options.base_url) == endpoint(DEFAULT_BASE_URL) && !req.tools.is_empty() {
+    if endpoint(req.options.base_url) == endpoint(DEFAULT_BASE_URL) && (!req.tools.is_empty() || req.system.len() >= 4096) {
         w.key("cache_control")
         w.begin_object()
         w.field_str("type", "ephemeral")

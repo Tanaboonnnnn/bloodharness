@@ -282,17 +282,17 @@ pub fn append(mut s: Session, entry: SessionEntry) -> SessionEntry needs { std.s
     if e.parent_id is .None {
         e.parent_id = s.leaf.clone()
     }
-    s.leaf = .Some(e.id.clone())
     let line = "${std.json.encode(e)}\n"
     if !s.path.is_empty() {
         let existing: Option<str> = try { .Some(std.sys.Fs.read_text(s.path)?) } catch {
-            std.sys.IoError { .. } => .None,
             std.Malformed { .. } => .None,
+            _ => ?,
         }
         let base = existing ?? ""
         let next = "${base}${line}"
         std.sys.Fs.write_atomic(s.path, std.bytes.of_str(next))?
     }
+    s.leaf = .Some(e.id.clone())
     s.entries.push(e.clone())
     e
 }

@@ -42,6 +42,9 @@ pub struct Paths {
 pub struct CliArgs {
     pub workflow: str = "",
     pub token_budget: u64 = 0,
+    pub strict_budget: bool = false,
+    pub budget_micros: u64 = 0,
+    pub rate_micros: u64 = 0,
     pub sandbox: bool = false,
     pub tui: bool = false,
     pub plugins: Vec<str> = [],
@@ -115,6 +118,9 @@ pub fn FileConfig.empty() -> FileConfig {
 pub struct Config {
     pub workflow: str = "",
     pub token_budget: u64 = 0,
+    pub strict_budget: bool = false,
+    pub budget_micros: u64 = 0,
+    pub rate_micros: u64 = 0,
     pub sandbox: bool = false,
     pub tui: bool = false,
     pub plugins: Vec<str> = [],
@@ -281,7 +287,8 @@ pub fn parse_args(args: [str]) -> CliArgs {
             i += 1
             continue
         }
-        if a == "--mode" || a == "--token-budget" || a == "--plugin" || a == "--provider" || a == "--model" || a == "--cwd" || a == "--base-url" || a == "--theme" || a == "--session" || a == "--fork" || a == "--tools" || a == "--max-turns" || a == "--reasoning" || a == "--permission" {
+        if a == "--strict-budget" { cli.strict_budget = true; i += 1; continue }
+        if a == "--mode" || a == "--budget-micros" || a == "--rate-micros" || a == "--token-budget" || a == "--plugin" || a == "--provider" || a == "--model" || a == "--cwd" || a == "--base-url" || a == "--theme" || a == "--session" || a == "--fork" || a == "--tools" || a == "--max-turns" || a == "--reasoning" || a == "--permission" {
             if i + 1 >= n {
                 cli.command = Command.Invalid { message: "${a} requires a value" }
                 return cli
@@ -303,6 +310,13 @@ pub fn parse_args(args: [str]) -> CliArgs {
                 cli.workflow = v.clone()
             } else if a == "--plugin" {
                 cli.plugins.push(v.clone())
+            } else if a == "--budget-micros" || a == "--rate-micros" {
+                let value = std.text.parse_u64(v) ?? 0
+                if value == 0 {
+                    cli.command = Command.Invalid { message: "positive integer required for price and budget" }
+                    return cli
+                }
+                if a == "--budget-micros" { cli.budget_micros = value } else { cli.rate_micros = value }
             } else if a == "--token-budget" {
                 cli.token_budget = std.text.parse_u64(v) ?? 0
                 if cli.token_budget == 0 {
@@ -684,6 +698,7 @@ pub fn resolve(cli: CliArgs, file: FileConfig, p: Paths, cwd: str) -> Config {
         mcp.enabled = false
     }
     let cfg = Config {
+        strict_budget: cli.strict_budget, budget_micros: cli.budget_micros, rate_micros: cli.rate_micros,
         workflow: cli.workflow.clone(), token_budget: cli.token_budget, sandbox: cli.sandbox, tui: cli.tui, plugins: cli.plugins.clone(),
         provider: provider,
         model: model,
@@ -716,6 +731,19 @@ pub fn resolve(cli: CliArgs, file: FileConfig, p: Paths, cwd: str) -> Config {
         hooks: hooks,
         custom_tools: custom_tools,
         agents: agents,
+    }
+    if cfg.budget_micros > 0 || cfg.rate_micros > 0 {
+        if cfg.rate_micros == 0 || cfg.budget_micros < cfg.rate_micros {
+            cfg.command = Command.Invalid { message: "provide --budget-micros and --rate-micros covering at least one token" }
+            return cfg
+        }
+        let cap = cfg.budget_micros / cfg.rate_micros
+        if cfg.token_budget == 0 || cfg.token_budget > cap { cfg.token_budget = cap }
+        cfg.strict_budget = true
+    }
+    if cfg.strict_budget && (cfg.token_budget == 0 || cfg.provider == "openai-codex") {
+        cfg.command = Command.Invalid { message: "strict mode requires a positive budget and a provider with output limits" }
+        return cfg
     }
     if cfg.workflow == "plan" || cfg.workflow == "verify" {
         cfg.no_skills = true
@@ -834,6 +862,8 @@ pub fn help_text() -> str {
     out.push("  --model <id>              model id (default per provider)")
     out.push("  --cwd <dir>               working directory (default: current)")
     out.push("  --mode plan|build|verify  restrict planning and review to inspection tools")
+    out.push("  --strict-budget           precharge every dispatch against --token-budget")
+    out.push("  --budget-micros N --rate-micros N   cap using worst-case microcurrency per token")
     out.push("  --token-budget N          stop before another request once usage reaches N")
     out.push("  --tui                     full-screen terminal workspace")
     out.push("  --sandbox                 Linux bubblewrap isolation for shell tools")

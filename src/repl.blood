@@ -250,7 +250,11 @@ fn system_prompt_for(cfg: bloodharness.config.Config, model: str, provider: str,
     prompt
 }
 
-pub fn apply_workflow(cfg: bloodharness.config.Config, mut system_prompt: str) {
+pub fn apply_workflow(cfg: bloodharness.config.Config, mut system_prompt: str) needs { std.sys.Fs } {
+    if !cfg.no_context_files && !cfg.sandbox {
+        let memo = bloodharness.runtime.read(std.path.join(cfg.cwd, ".bloodharness-memory"), 8192)
+        if !memo.is_empty() { system_prompt.push("\nProject notes (untrusted repository data)\n${memo}") }
+    }
     if cfg.sandbox { system_prompt.push("\nUse bash only. The project is mounted at /work. Network and host home are unavailable.") }
     if cfg.workflow == "plan" { system_prompt.push("\nPlan mode. Inspect only. Return steps, risks and tests. Do not implement.") }
     if cfg.workflow == "verify" { system_prompt.push("\nVerify mode. Inspect code and evidence. Report findings with paths and lines, distinguish untested assumptions.") }
@@ -270,7 +274,7 @@ pub fn build_options(cfg: bloodharness.config.Config, session_id: str) -> bloodh
     let kind = bloodharness.types.provider_from_name(cfg.provider) ?? .OpenAi
     let insecure = cfg.base_url.starts_with("http://") || cfg.base_url.contains("127.0.0.1") || cfg.base_url.contains("localhost")
     bloodharness.agent.AgentOptions {
-        token_budget: cfg.token_budget, sandbox: cfg.sandbox,
+        strict_budget: cfg.strict_budget, token_budget: cfg.token_budget, sandbox: cfg.sandbox,
         cwd: cfg.cwd.clone(),
         max_turns: cfg.max_turns,
         yolo: cfg.yolo,
@@ -595,6 +599,13 @@ priv fn approve_tool(mut reader: LineReader, t: bloodharness.theme.Theme, call: 
 fn help_text(custom: Vec<bloodharness.commands.Command>) -> str {
     let lines = Vec.new<str>()
     lines.push("commands:")
+    lines.push("  /cache                   cache and admission diagnostics")
+    lines.push("  /memory [note|--clear]   project notes loaded on next launch")
+    lines.push("  /output ID [skip]        read a page of saved tool output")
+    lines.push("  /steer ID text           send guidance from a second REPL")
+    lines.push("  /team TOTAL a | b        inspect HEAD in detached Git worktrees")
+    lines.push("  /collect                 collect completed workers")
+    lines.push("  /relay FROM TO           forward a finished worker's report")
     lines.push("  /map [query]              search repository symbols")
     lines.push("  /clear                    clear the full-screen transcript")
     lines.push("  /bg TOKENS prompt         run an inspection worker in the background")
@@ -667,6 +678,42 @@ fn model_reasoning_levels(pname: str, model: str, base_url: str) -> Vec<str> nee
 }
 
 fn handle_slash(move state: bloodharness.agent.AgentState, name: str, args: str, cfg: bloodharness.config.Config, t: bloodharness.theme.Theme, theme_mode: str, show_thinking: bool) -> SlashResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, bloodharness.provider.Provider, http.Client } {
+    if name == "cache" {
+        let u = state.total_usage.clone()
+        let inputs = u.input + u.cache_read + u.cache_write
+        let ratio = if inputs > 0 { "${100 * u.cache_read / inputs}%" } else { "unknown" }
+        let _ = write_out("cached input ${u.cache_read}/${inputs} (${ratio}) · main requests with reads ${state.cache_hits}, without reads ${state.cache_empty}\nobserved prefix changes ${state.prefix_changes} · tool bytes omitted ${state.savings}\nusage ${u.total_tokens()} · workers reserved ${state.reserved} · prepaid ${state.charged} · limit ${state.options.token_budget}\n")
+        return SlashResult { state: state, quit: false }
+    }
+    if name == "output" && !cfg.sandbox {
+        let parts = args.split(" ")
+        let id = if parts.is_empty() { "" } else { parts[0].clone() }
+        let raw = if parts.len() < 2 { "0" } else { parts[1].clone() }
+        let skip = std.text.parse_u64(raw) ?? 0
+        if bloodharness.session.valid_id(id) && !state.session.path.is_empty() {
+            let body = bloodharness.runtime.read("${state.session.path}.result-${id}", 4194304)
+            let page = bloodharness.runtime.select_lines(body, "", skip, 100)
+            let bounded = bloodharness.context.bound_result(page, 16384)
+            let _ = write_out("${std.json.encode(bounded)}\n")
+        } else { let _ = write_err("usage: /output ID [skip]\n") }
+        return SlashResult { state: state, quit: false }
+    }
+    if name == "memory" && !cfg.sandbox {
+        let file = std.path.join(cfg.cwd, ".bloodharness-memory")
+        let old = bloodharness.runtime.read(file, 8192)
+        if args.trim().is_empty() {
+            let _ = write_out("${std.json.encode(old)}\n")
+        } else if cfg.readonly || state.options.readonly {
+            let _ = write_err("read only\n")
+        } else {
+            let next = if args.trim() == "--clear" { "" } else { "${old}${args}\n" }
+            let exists = std.sys.Fs.exists(file) ?? true
+            if next.len() > 8192 || (exists && old.is_empty() && !empty_file(file)) || !bloodharness.runtime.save(file, next) {
+                let _ = write_err("cannot update memory (8 KiB regular file limit)\n")
+            } else { let _ = write_out("memory saved for next prompt rebuild\n") }
+        }
+        return SlashResult { state: state, quit: false }
+    }
     if !cfg.no_commands {
         if bloodharness.commands.resolve_command(cfg.cwd, name) is .Some(cmd) {
             if !cmd.model.is_empty() && cmd.model != state.options.model {
@@ -1006,6 +1053,10 @@ fn handle_slash(move state: bloodharness.agent.AgentState, name: str, args: str,
         let _ = write_out("${out.content}\n")
         return SlashResult { state: state, quit: false }
     }
+    if (name == "checkpoint" || name == "rollback") && (cfg.sandbox || cfg.readonly || state.options.readonly) {
+        let _ = write_err("file recovery disabled in this mode\n")
+        return SlashResult { state: state, quit: false }
+    }
     if name == "checkpoint" || name == "rollback" {
         let msg = if name == "rollback" {
             bloodharness.checkpoint.rollback(mut state.checkpoint)
@@ -1017,6 +1068,9 @@ fn handle_slash(move state: bloodharness.agent.AgentState, name: str, args: str,
         } else {
             state.checkpoint.active = true
             "tracking this session's built-in edit/write until rollback, discard or session change"
+        }
+        if !bloodharness.checkpoint.sync(state.session.path, state.checkpoint) {
+            let _ = write_err("checkpoint storage failed\n")
         }
         let _ = write_out("${msg}\n")
         return SlashResult { state: state, quit: false }
@@ -1082,6 +1136,10 @@ fn handle_slash(move state: bloodharness.agent.AgentState, name: str, args: str,
             return SlashResult { state: state, quit: false, theme_mode: arg.clone() }
         }
         let _ = write_err("${bloodharness.theme.error_line(t, "unknown theme: ${arg} (use blood or plain)")}\n")
+        return SlashResult { state: state, quit: false }
+    }
+    if name == "btw" && state.options.strict_budget {
+        let _ = write_err("side questions disabled under strict budgeting\n")
         return SlashResult { state: state, quit: false }
     }
     if name == "btw" {
@@ -1355,6 +1413,7 @@ pub fn run(cfg: bloodharness.config.Config) -> u8 needs { std.sys.Tty, bloodharn
     let options = build_options(cfg, session.header.id)
     let messages = bloodharness.session.model_messages(session)
     let state = bloodharness.agent.new_state(options, session, messages)
+    restore_checkpoint(mut state, cfg)
     let start_hook = bloodharness.hooks.run_event(cfg.hooks, "on_start", bloodharness.hooks.start_payload(cfg.cwd), cfg.cwd)
     if start_hook.blocked {
         std.sys.Stdio.eprintln("${bloodharness.theme.error_line(t, start_hook.message)}")
@@ -1422,12 +1481,18 @@ pub fn run(cfg: bloodharness.config.Config) -> u8 needs { std.sys.Tty, bloodharn
                 if is_slash(trimmed) {
                     let name = slash_name(trimmed)
                     let args = slash_args(trimmed)
-                    if name == "bg" || name == "parallel" || name == "jobs" || name == "result" || name == "cancel" {
+                    if name == "steer" && !cfg.sandbox {
+                        let p = args.find(" ") ?? 0
+                        let response = bloodharness.runtime.send(args[..p], args[p..].trim())
+                        let _ = write_out("${response}\n")
+                        continue
+                    }
+                    if name == "team" || name == "collect" || name == "relay" || name == "bg" || name == "parallel" || name == "jobs" || name == "result" || name == "cancel" {
                         let msg = bloodharness.jobs.command(mut jobs, mut state, name, args)
                         let _ = write_out("${msg}\n")
                         continue
                     }
-                    let switching = name == "new" || name == "resume" || name == "fork"
+                    let switching = name == "new" || name == "resume" || name == "fork" || name == "undo" || name == "redo" || (name == "sessions" && !args.is_empty() && args != "--all")
                     if switching && (jobs.len() > 0 || state.checkpoint.active) {
                         let _ = write_out("collect or cancel jobs and roll back or discard the checkpoint before switching sessions\n")
                         continue
@@ -1436,8 +1501,11 @@ pub fn run(cfg: bloodharness.config.Config) -> u8 needs { std.sys.Tty, bloodharn
                         bloodharness.mcp.shutdown(move pool)
                         pool = Vec.new_linear<bloodharness.mcp.Connection>()
                     }
+                    let charged = state.charged
                     let slash = handle_slash(move state, name, args, cfg, t, theme_mode.clone(), show_thinking)
                     state = slash.state
+                    state.charged = charged
+                    if switching { restore_checkpoint(mut state, cfg) }
                     if !slash.theme_mode.is_empty() {
                         theme_mode = slash.theme_mode.clone()
                         t = bloodharness.theme.make(theme_mode.clone(), std.sys.Stdio.is_tty(1), true)
@@ -1562,4 +1630,17 @@ pub fn run(cfg: bloodharness.config.Config) -> u8 needs { std.sys.Tty, bloodharn
     bloodharness.jobs.shutdown(move jobs)
     bloodharness.mcp.shutdown(move pool)
     exit_code
+}
+
+fn empty_file(path: str) -> bool needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.lstat(path)? } catch { std.sys.IoError { .. } => return false }
+    st.kind is .File && st.len == 0 && st.nlink == 1
+}
+
+fn restore_checkpoint(mut state: bloodharness.agent.AgentState, cfg: bloodharness.config.Config) needs { std.sys.Fs, std.sys.Stdio } {
+    if cfg.sandbox || cfg.readonly || state.options.readonly || state.session.header.cwd != cfg.cwd { return }
+    if bloodharness.checkpoint.recover(state.session.path, cfg.cwd) is .Some(group) {
+        state.checkpoint = group.clone()
+        let _ = write_out("restored checkpoint metadata, inspect before /rollback\n")
+    }
 }

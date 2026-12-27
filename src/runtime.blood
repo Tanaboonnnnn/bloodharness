@@ -76,3 +76,9 @@ pub fn send(session: str, body: str) -> str needs { std.sys.Fs, std.sys.Env } {
     if !read(path, 4096).is_empty() { return "inbox busy" }
     if save(path, body) { "queued for next model boundary" } else { "delivery failed" }
 }
+
+pub fn stalled(values: Vec<str>) -> bool {
+    let n = values.len()
+    if n >= 2 && values[n-1] == values[n-2] { return true }
+    n >= 4 && values[n-1] == values[n-3] && values[n-2] == values[n-4]
+}

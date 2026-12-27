@@ -803,7 +803,7 @@ fn schema(json: str) -> std.json.Value {
 
 pub fn spec_for(name: str) -> Option<bloodharness.types.ToolSpec> {
     if name == "batch" {
-        return .Some(bloodharness.types.ToolSpec { name: "batch", description: "Run up to 12 enabled inspection calls in order. Each has name and arguments. Optional contains filters matching lines.", parameters: schema(r#"{"type":"object","properties":{"calls":{"type":"array","minItems":1,"maxItems":12,"items":{"type":"object","properties":{"name":{"type":"string","enum":["read","grep","glob","ls","repo_map"]},"arguments":{"type":"object"},"contains":{"type":"string"}},"required":["name","arguments"]}}},"required":["calls"]}"#) })
+        return .Some(bloodharness.types.ToolSpec { name: "batch", description: "Up to 12 steps. Inspect with arguments, or filter/count a prior step via 1-based from (first 64 KiB). Optional contains, skip, take and emit=hide for intermediate steps.", parameters: schema(r#"{"type":"object","properties":{"calls":{"type":"array","minItems":1,"maxItems":12,"items":{"type":"object","properties":{"name":{"type":"string","enum":["read","grep","glob","ls","repo_map","filter","count"]},"arguments":{"type":"object"},"from":{"type":"integer"},"skip":{"type":"integer"},"take":{"type":"integer"},"emit":{"type":"string"},"contains":{"type":"string"}},"required":["name"]}}},"required":["calls"]}"#) })
     }
     if name == "repo_map" {
         return .Some(bloodharness.types.ToolSpec { name: "repo_map", description: "Index repository declarations with path and line. Optional query filters paths or symbols.", parameters: schema(r#"{"type":"object","properties":{"query":{"type":"string"}}}"#) })
@@ -1533,7 +1533,7 @@ pub fn run_shell(command: str, timeout_s: Option<u64>, cwd: str, sandbox: bool) 
     let label = bloodharness.platform.shell_label(os)
     let comspec = std.sys.Env.var_non_empty("COMSPEC")
     let cmd = if sandbox {
-        let argv: Vec<str> = ["/usr/bin/bwrap", "--die-with-parent", "--new-session", "--unshare-all",
+        let argv: Vec<str> = ["/usr/bin/bwrap", "--die-with-parent", "--new-session", "--unshare-all", "--disable-userns", "--cap-drop", "ALL",
             "--clearenv", "--setenv", "PATH", "/usr/bin:/bin", "--setenv", "HOME", "/tmp",
             "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib",
             "--symlink", "usr/lib64", "/lib64", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
