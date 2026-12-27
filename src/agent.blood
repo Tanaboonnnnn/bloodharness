@@ -216,7 +216,12 @@ pub fn run_live(move state: AgentState, user_text: str, mut pool: Vec<bloodharne
                     break
                 }
                 state.messages.push(msg)
-                std.sys.Fs.remove(inbox) ?? ()
+                let removed = try { std.sys.Fs.remove(inbox)?; true } catch { std.sys.IoError { .. } => false }
+                if !removed {
+                    on_event(AgentEvent.Error { message: "could not acknowledge steering message" })
+                    stop = .Some(.Error)
+                    break
+                }
                 signatures.clear()
                 fingerprints.clear()
             }
@@ -374,7 +379,7 @@ pub fn run_live(move state: AgentState, user_text: str, mut pool: Vec<bloodharne
                 break
             }
             if sa.retryable && retries < 3 {
-                if streamed { on_event(AgentEvent.Error { message: "stream interrupted, partial draft discarded before retry" }) }
+                if streamed { err_msg = "partial draft discarded, restarting request: ${err_msg}" }
                 retries += 1
                 let delay = bloodharness.provider.retry_delay_ms(retries)
                 on_event(AgentEvent.Retry { attempt: retries, delay_ms: delay, reason: err_msg.clone() })
@@ -431,6 +436,22 @@ pub fn run_live(move state: AgentState, user_text: str, mut pool: Vec<bloodharne
             break
         }
 
+        // Respect steering received during a stream before running any requested tools.
+        if !calls.is_empty() && stop_reason != .Length && !state.options.sandbox && !state.session.path.is_empty() && state.options.subagent_depth == 0 {
+            let waiting = bloodharness.runtime.read("${state.session.path}.inbox", 4096)
+            if !waiting.is_empty() {
+                let skipped = Vec.new<bloodharness.types.Block>()
+                for c in calls {
+                    let reason = "skipped due to new guidance"
+                    skipped.push(bloodharness.types.Block.tool_result(c.id, c.name, reason, true))
+                    on_event(AgentEvent.ToolResult { id: c.id.clone(), name: c.name.clone(), content: reason, is_error: true, diff: "" })
+                }
+                let msg = bloodharness.types.Message.tool(skipped)
+                state.messages.push(msg.clone())
+                let _ = persist_message(mut state, msg)
+                continue
+            }
+        }
         if !calls.is_empty() && stop_reason != .Length {
             let sig = bloodharness.runtime.signature(calls)
             if bloodharness.runtime.cycle(signatures, sig) && bloodharness.runtime.stalled(fingerprints) {
@@ -446,6 +467,10 @@ pub fn run_live(move state: AgentState, user_text: str, mut pool: Vec<bloodharne
                 on_event(AgentEvent.Error { message: "repeated tool cycle detected" })
                 stop = .Some(.Error)
                 break
+            }
+            if signatures.len() >= 6 {
+                signatures = signatures.slice(1, signatures.len())
+                fingerprints = fingerprints.slice(1, fingerprints.len())
             }
             signatures.push(sig)
         }
@@ -472,6 +497,10 @@ pub fn run_live(move state: AgentState, user_text: str, mut pool: Vec<bloodharne
         }
 
         if calls.len() == 0 {
+            if !state.options.sandbox && !state.session.path.is_empty() && state.options.subagent_depth == 0 && state.turn < state.options.max_turns {
+                let waiting = bloodharness.runtime.read("${state.session.path}.inbox", 4096)
+                if !waiting.is_empty() { continue }
+            }
             let final_stop: bloodharness.types.StopReason = if stop_reason == .Pending { .Stop } else { stop_reason }
             stop = .Some(final_stop)
             break
@@ -610,11 +639,11 @@ pub fn run_live(move state: AgentState, user_text: str, mut pool: Vec<bloodharne
             blocks.push(bloodharness.types.Block.tool_result(r.call_id, r.name, shown, r.is_error))
         }
         let tool_msg = bloodharness.types.Message.tool(blocks)
-        let parts = Vec.new<str>()
+        let marks = Vec.new<str>()
         for item in results {
-            parts.push(bloodharness.context.bound_result(item.content, 2048))
+            marks.push(bloodharness.context.bound_result(item.content, 2048))
         }
-        fingerprints.push(std.json.encode(parts))
+        fingerprints.push(std.json.encode(marks))
         state.messages.push(tool_msg.clone())
         if !persist_message(mut state, tool_msg) {
             on_event(AgentEvent.Error { message: "failed to persist tool message to session" })
@@ -788,6 +817,7 @@ fn compact_in_place(mut state: AgentState, instructions: str, automatic: bool, o
         return CompactOutcome { status: 2, summary: "", tokens_before: tokens_before, tokens_after: tokens_before, error: "strict mode permits only local compaction", persist_error: "", hook_error: "" }
     }
     if !local {
+        if automatic { to_summarize = bloodharness.context.micro(to_summarize) }
         try {
             let s = bloodharness.context.summarize_metered(
                 state.options.provider,

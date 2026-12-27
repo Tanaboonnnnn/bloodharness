@@ -1279,3 +1279,46 @@ test "tiny budget stops before the first request" {
         assert st.turn == 0 && has_done(events, .Error)
     }
 }
+
+test "batch count uses hidden intermediate" {
+    let replies = Vec.new<bloodharness.provider.StubReply>()
+    let args = r#"{"calls":[{"name":"read","arguments":{"path":"a"},"emit":"hide"},{"name":"count","from":1,"contains":"apple"}]}"#
+    replies.push(bloodharness.provider.StubReply.tool_call("a", "batch", args))
+    replies.push(bloodharness.provider.StubReply.text("done"))
+    provide { ScriptedProvider(replies, ""), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/work")?
+        std.sys.Fs.write_atomic("/work/a", std.bytes.of_str("apple\npear\napple\n"))?
+        let o = options()
+        o.enabled_tools.push("batch")
+        let events = Vec.new<bloodharness.agent.AgentEvent>()
+        let _ = bloodharness.agent.run_turn(mem_state(o), "count", { ev => events.push(ev.clone()) }, { _c => bloodharness.agent.Approval.Allow })
+        let r = first_tool_result(events) ?? ("", true)
+        assert !r.1 && r.0 == "[2 count]\n2"
+    }
+}
+
+test "strict credit refuses before sending" {
+    let replies = Vec.new<bloodharness.provider.StubReply>()
+    replies.push(bloodharness.provider.StubReply.text("unexpected"))
+    provide { ScriptedProvider(replies, ""), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks } {
+        let o = options()
+        o.strict_budget = true
+        o.token_budget = 800
+        let events = Vec.new<bloodharness.agent.AgentEvent>()
+        let st = bloodharness.agent.run_turn(mem_state(o), "test", { ev => events.push(ev.clone()) }, { _c => bloodharness.agent.Approval.Allow })
+        assert has_done(events, .Error) && st.charged == 0
+    }
+}
+
+test "interrupted mutation is repaired without redispatch" {
+    let replies = Vec.new<bloodharness.provider.StubReply>()
+    replies.push(bloodharness.provider.StubReply.text("inspect first"))
+    provide { ScriptedProvider(replies, ""), std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks } {
+        let s = mem_state(options())
+        s.messages.push(bloodharness.types.Message.assistant([bloodharness.types.Block.tool_call("lost", "write", "{}")]))
+        let events = Vec.new<bloodharness.agent.AgentEvent>()
+        let st = bloodharness.agent.run_turn(move s, "continue", { ev => events.push(ev.clone()) }, { _c => bloodharness.agent.Approval.Deny })
+        assert count_events(events, "tool_call") == 0
+        assert st.messages[1].tool_results()[0].is_error
+    }
+}

@@ -259,3 +259,33 @@ pub fn compaction_message(summary: str) -> bloodharness.types.Message {
 pub fn context_window_for(provider: str, model: str) -> u64 {
     bloodharness.config.context_window_for(provider, model)
 }
+
+pub fn micro(ms: Vec<bloodharness.types.Message>) -> Vec<bloodharness.types.Message> {
+    let out = Vec.new<bloodharness.types.Message>()
+    let known = Vec.new<str>()
+    let ids = Vec.new<str>()
+    for m in ms {
+        if m.role != .Tool { out.push(m.clone()); continue }
+        let blocks = Vec.new<bloodharness.types.Block>()
+        for b in m.content {
+            if b is .ToolResult { call_id, name, content, is_error } && !is_error && content.len() >= 1024 {
+                let found = false
+                for i in 0..known.len() {
+                    if known[i] == content {
+                        blocks.push(bloodharness.types.Block.tool_result(call_id, name, "[identical to ${ids[i]}]", false))
+                        found = true
+                        break
+                    }
+                }
+                if found { continue }
+                if known.len() < 32 {
+                    known.push(content.clone())
+                    ids.push(call_id.clone())
+                }
+            }
+            blocks.push(b.clone())
+        }
+        out.push(bloodharness.types.Message.tool(blocks))
+    }
+    out
+}
