@@ -323,10 +323,7 @@ pub fn run_live(move state: AgentState, user_text: str, mut pool: Vec<bloodharne
                 options: request_options.clone(),
             }
             let streamed = false
-            let sa = stream_attempt(req, watcher, source, { ev => {
-                if ev is .TextDelta { .. } || ev is .ThinkingDelta { .. } { streamed = true }
-                on_event(ev)
-            } })
+            let sa = observed_attempt(req, watcher, source, on_event, mut streamed)
             if sa.failure is .None && sa.result is .Some(res) {
                 if poll_abort(mut state, watcher, source) {
                     failure_aborted = true
@@ -685,6 +682,13 @@ struct StreamAttempt {
     retryable: bool,
     overflow: bool,
     error_message: str,
+}
+
+fn observed_attempt(req: bloodharness.types.ChatRequest, watcher: Option<std.sys.SignalWatcher>, source: std.tasks.CancelSource, on_event: AgentEvent -> (), mut streamed: bool) -> StreamAttempt needs { bloodharness.provider.Provider, std.sys.Signals } {
+    stream_attempt(req, watcher, source, { ev => {
+        if ev is .TextDelta { .. } || ev is .ThinkingDelta { .. } { streamed = true }
+        on_event(ev)
+    } })
 }
 
 fn stream_attempt(req: bloodharness.types.ChatRequest, watcher: Option<std.sys.SignalWatcher>, source: std.tasks.CancelSource, on_event: AgentEvent -> ()) -> StreamAttempt needs { bloodharness.provider.Provider, std.sys.Signals } {

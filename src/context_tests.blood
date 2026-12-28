@@ -310,5 +310,8 @@ test "local compaction only elides successful observations still in context" {
     assert text.contains("retained tool call c")
     assert !text.contains(value)
     old.push(result_msg("err", true))
+    let with_error = bloodharness.context.local_summary(old, recent, .None) ?? ""
+    assert with_error.contains("[Failed read] data")
+    old.push(bloodharness.types.Message.tool([bloodharness.types.Block.tool_result("long", "read", value, true)]))
     assert bloodharness.context.local_summary(old, recent, .None) is .None
 }
