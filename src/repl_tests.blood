@@ -1297,3 +1297,25 @@ test "plugin bundles reject duplicate names" {
     assert bloodharness.tools.is_custom_tool("ping", cfg.custom_tools.tools)
     assert bloodharness.plugins.install(mut cfg, p) is .Some(_)
 }
+
+test "money ceiling takes the tighter credit cap" {
+    let c = base_cfg(["--budget-micros", "60001", "--rate-micros", "3", "--token-budget", "22000"])
+    assert c.strict_budget && c.token_budget == 20000
+    let d = base_cfg(["--budget-micros", "10"])
+    assert d.command is .Invalid { .. }
+    let codex = base_cfg(["--provider", "openai-codex", "--strict-budget", "--token-budget", "20000"])
+    assert codex.command is .Invalid { .. }
+}
+
+test "project memory honours context opt out" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/work")?
+        std.sys.Fs.write_atomic("/work/.bloodharness-memory", std.bytes.of_str("use fixture A"))?
+        let a = ""
+        bloodharness.repl.apply_workflow(base_cfg([]), mut a)
+        assert a.contains("use fixture A")
+        let b = ""
+        bloodharness.repl.apply_workflow(base_cfg(["--no-context-files"]), mut b)
+        assert b.is_empty()
+    }
+}

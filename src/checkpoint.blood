@@ -1,6 +1,7 @@
 // Explicit, in-memory undo group for built-in write/edit. Never reset the Git tree.
 namespace bloodharness.checkpoint
 
+@derive(std.Json)
 pub struct Snapshot {
     pub path: str,
     pub before: Option<str>,
@@ -8,6 +9,7 @@ pub struct Snapshot {
     pub mode: u32,
 }
 
+@derive(std.Json)
 pub struct Group {
     pub active: bool = false,
     pub files: Vec<Snapshot> = [],
@@ -116,4 +118,25 @@ fn safe_parents(path: str) -> bool needs { std.sys.Fs } {
         }
         if !(st.kind is .Dir) { return false }
     }
+}
+
+pub fn sync(path: str, group: Group) -> bool needs { std.sys.Fs } {
+    if path.is_empty() { return true }
+    let file = "${path}.undo"
+    if !group.active {
+        return try { std.sys.Fs.remove(file)?; true } catch { std.sys.IoError { kind, .. } => kind == .NotFound }
+    }
+    bloodharness.runtime.save(file, std.json.encode(group))
+}
+
+pub fn recover(path: str, cwd: str) -> Option<Group> needs { std.sys.Fs } {
+    if path.is_empty() { return .None }
+    let content = bloodharness.runtime.read("${path}.undo", 134217728)
+    if content.is_empty() { return .None }
+    let g = try { std.json.decode<Group>(content)? } catch { std.json.Bad { .. } => return .None }
+    if !g.active || g.files.len() > 16 { return .None }
+    for s in g.files {
+        if !s.path.starts_with("${cwd}/") || std.path.normalize(s.path) != s.path || !safe_parents(s.path) || s.mode > 511 { return .None }
+    }
+    .Some(g)
 }

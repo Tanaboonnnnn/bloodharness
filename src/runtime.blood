@@ -1,0 +1,84 @@
+namespace bloodharness.runtime
+
+pub fn read(path: str, cap: u64) -> str needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.lstat(path)? } catch { std.sys.IoError { .. } => return "" }
+    if !(st.kind is .File) || st.len > cap || st.nlink > 1 { return "" }
+    try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } => "", std.Malformed { .. } => "" }
+}
+
+pub fn save(path: str, body: str) -> bool needs { std.sys.Fs } {
+    let file = try { std.sys.AtomicFile.create(path, 384)? } catch { std.sys.IoError { .. } => return false }
+    try { std.sys.AtomicFile.write_all(file, std.bytes.of_str(body))? } catch {
+        std.sys.IoError { .. } => {
+            std.sys.AtomicFile.abort(move file)
+            return false
+        },
+    }
+    try { std.sys.AtomicFile.commit(move file)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+// Reserve before dispatch. Zero free tokens must never become an unlimited request.
+pub fn free(limit: u64, spent: u64, held: u64) -> u64 {
+    if spent >= limit || held >= limit - spent { return 0 }
+    limit - spent - held
+}
+
+pub fn signature(calls: Vec<bloodharness.types.ToolCall>) -> str {
+    let parts = Vec.new<str>()
+    for c in calls {
+        parts.push(c.name.clone())
+        parts.push(c.arguments.clone())
+    }
+    std.json.encode(parts)
+}
+
+pub fn cycle(history: Vec<str>, next: str) -> bool {
+    let n = history.len()
+    if n >= 2 && history[n-1] == next && history[n-2] == next { return true }
+    n >= 5 && history[n-1] == history[n-3] && history[n-3] == history[n-5] && history[n-2] == next && history[n-4] == next
+}
+
+pub fn select_lines(body: str, contains: str, skip: u64, count: u64) -> str {
+    let lines = Vec.new<str>()
+    let seen: u64 = 0
+    for line in body.lines() {
+        if !contains.is_empty() && !line.contains(contains) { continue }
+        if seen >= skip { lines.push(line.clone()) }
+        seen += 1
+        if lines.len() >= count { break }
+    }
+    std.text.join(lines, "\n")
+}
+
+pub fn offload(path: str, body: str, cap: u64) -> str needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    if !path.is_empty() && body.len() > 16384 && body.len() <= 4194304 && cap >= 160 {
+        let id = bloodharness.session.new_entry_id()
+        if save("${path}.result-${id}", body) {
+            let refline = "[saved output ${id} · /output ${id}]\n"
+            let short = bloodharness.context.bound_result(body, std.num.min<u64>(8192, cap - refline.len()))
+            return "${refline}${short}"
+        }
+    }
+    bloodharness.context.bound_result(body, cap)
+}
+
+pub fn message_path(session: str) -> str needs { std.sys.Env } {
+    let file = bloodharness.session.session_path(session)
+    "${file}.inbox"
+}
+
+pub fn send(session: str, body: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    if !bloodharness.session.valid_id(session) || body.trim().is_empty() || body.len() > 4096 { return "expected a session id and 1–4096 bytes" }
+    let file = bloodharness.session.session_path(session)
+    let st = try { std.sys.Fs.lstat(file)? } catch { std.sys.IoError { .. } => return "session not found" }
+    if !(st.kind is .File) { return "session not found" }
+    let path = message_path(session)
+    if !read(path, 4096).is_empty() { return "inbox busy" }
+    if save(path, body) { "queued for next model boundary" } else { "delivery failed" }
+}
+
+pub fn stalled(values: Vec<str>) -> bool {
+    let n = values.len()
+    if n >= 2 && values[n-1] == values[n-2] { return true }
+    n >= 4 && values[n-1] == values[n-3] && values[n-2] == values[n-4]
+}

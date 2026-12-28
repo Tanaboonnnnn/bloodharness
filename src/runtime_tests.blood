@@ -1,0 +1,59 @@
+namespace bloodharness.runtime_tests
+
+test "admission saturates without unsigned wrap" {
+    assert bloodharness.runtime.free(100, 30, 25) == 45
+    assert bloodharness.runtime.free(100, 30, 80) == 0
+    assert bloodharness.runtime.free(100, 110, 80) == 0
+}
+
+test "cycle detector distinguishes progress from repeating observations" {
+    assert bloodharness.runtime.cycle(["A", "A"], "A")
+    assert bloodharness.runtime.cycle(["A", "B", "A", "B", "A"], "B")
+    assert !bloodharness.runtime.cycle(["A", "B"], "A")
+    assert !bloodharness.runtime.stalled(["old", "new"])
+    assert bloodharness.runtime.stalled(["old", "new", "old", "new"])
+}
+
+test "pipeline skip applies after selection" {
+    assert bloodharness.runtime.select_lines("a1\nb\na2\na3", "a", 1, 1) == "a2"
+}
+
+test "saved output preserves original bytes and respects display cap" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        let body = std.text.repeat("abc", 9500)
+        let shown = bloodharness.runtime.offload("/session", body, 512)
+        assert shown.len() <= 512 && shown.starts_with("[saved output ")
+        let parts = shown.split(" ")
+        let path = "/session.result-${parts[2]}"
+        assert bloodharness.runtime.read(path, 40000) == body
+        assert bloodharness.runtime.read(path, 100) == ""
+    }
+}
+
+test "checkpoint recovers only within its original worktree" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/repo")?
+        let group = bloodharness.checkpoint.Group { active: true }
+        assert bloodharness.checkpoint.prepare(mut group, "/repo/a") is .None
+        std.sys.Fs.write_atomic("/repo/a", std.bytes.of_str("created"))?
+        bloodharness.checkpoint.record(mut group, "/repo/a")
+        assert bloodharness.checkpoint.sync("/session", group)
+        assert bloodharness.checkpoint.recover("/session", "/other") is .None
+        let restored = bloodharness.checkpoint.recover("/session", "/repo") ?? bloodharness.checkpoint.Group {}
+        assert restored.active && restored.files.len() == 1
+        assert bloodharness.checkpoint.rollback(mut restored).contains("restored")
+        assert !std.sys.Fs.exists("/repo/a")?
+    }
+}
+
+test "micro preserves original messages and failures" {
+    let body = std.text.repeat("x", 5000)
+    let ms = Vec.new<bloodharness.types.Message>()
+    ms.push(bloodharness.types.Message.tool([bloodharness.types.Block.tool_result("a", "read", body, false)]))
+    ms.push(bloodharness.types.Message.tool([bloodharness.types.Block.tool_result("b", "read", body, false)]))
+    ms.push(bloodharness.types.Message.tool([bloodharness.types.Block.tool_result("c", "read", body, true)]))
+    let result = bloodharness.context.micro(ms)
+    assert result[1].tool_results()[0].content.contains("identical to a")
+    assert result[2].tool_results()[0].content == body
+    assert ms[1].tool_results()[0].content == body
+}
